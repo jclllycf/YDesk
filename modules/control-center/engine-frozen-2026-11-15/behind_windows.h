@@ -129,7 +129,15 @@ public:
 
 private:
     friend struct BehindWindowsLifecycleTest;
+    // In the shell mod (Quick Settings / Win+N column, often over 4-6 windows) every window under the
+    // column is a Windows Graphics Capture session started on the shell's UI thread: the mod's log
+    // shows 12 of 304 openings stalled >150 ms, up to 3.5 s with 4 windows behind. Only the top
+    // windows matter to the glass, so the mod captures at most three.
+#ifdef YDESK_IN_WINDHAWK
+    static constexpr size_t kMaxWindows = 3;
+#else
     static constexpr size_t kMaxWindows = 6;
+#endif
 
     struct Capture {
         HWND hwnd = nullptr;
@@ -169,6 +177,18 @@ private:
         c->hwnd = h;
         c->id = ++m_nextId;
         c->bounds = r;
+        ULONGLONG startedAt = GetTickCount64();
+        struct SlowOpen {
+            ULONGLONG began;
+            HWND window;
+            ~SlowOpen() {
+                if (ULONGLONG took = GetTickCount64() - began; took >= 200) {
+                    wchar_t cls[64]{};
+                    GetClassNameW(window, cls, 64);
+                    Log(L"behind: starting a window capture took %llu ms for %ls", took, cls);
+                }
+            }
+        } slowOpen{startedAt, h};
         try {
             auto factory = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>();
             winrt::com_ptr<interop::IGraphicsCaptureItemInterop> itemInterop;
