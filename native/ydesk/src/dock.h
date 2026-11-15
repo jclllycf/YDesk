@@ -42,6 +42,7 @@
 #include <windowsx.h>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -160,8 +161,26 @@ public:
         Refresh(); // Discover running windows off the UI thread, after the pins are visible.
         SetTimer(m_hwnd, kPollTimer, 33, nullptr);
         SetTimer(m_hwnd, kRefreshTimer, 10000, nullptr);  // safety net; shell events drive refresh
-        m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Dock::MouseHitTest, instance, 0);
-        Log(L"Dock: pre-dispatch hit testing %ls", m_mouseHook ? L"ready" : L"unavailable (poll fallback)");
+        // The system-wide mouse hook runs on its own thread: every pointer
+        // move on the whole desktop waits for the hook's thread, so it must
+        // never wait behind glass drawing, captures or DwmFlush on this one.
+        // It hit-tests a geometry snapshot this thread publishes (PublishZone).
+        PublishZone();
+        {
+            std::atomic<bool> ready{false};
+            m_mouseThread = std::thread([this, instance, &ready] {
+                m_mouseThreadId = GetCurrentThreadId();
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                MSG msg{};
+                PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+                m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Dock::MouseHitTest, instance, 0);
+                ready = true;
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+                if (m_mouseHook) UnhookWindowsHookEx(m_mouseHook);
+            });
+            while (!ready) Sleep(1);
+        }
+        Log(L"Dock: pre-dispatch hit testing %ls", m_mouseHook ? L"ready (own thread)" : L"unavailable (poll fallback)");
         SetTimer(m_hwnd, kFullscreenTimer, 1000, nullptr);
         m_last = Clock::now();
         Tick();
@@ -172,7 +191,17 @@ public:
         m_motionRouter.Stop();
         m_placement.Remember(GetForegroundWindow());
         m_placement.Save();
-        if (m_mouseHook) UnhookWindowsHookEx(m_mouseHook);
+        if (m_mouseThread.joinable()) {
+            // The hook thread may be inside a window-style change that is sent
+            // to this thread: keep servicing sent messages while it ends.
+            PostThreadMessageW(m_mouseThreadId, WM_QUIT, 0, 0);
+            HANDLE h = m_mouseThread.native_handle();
+            while (MsgWaitForMultipleObjects(1, &h, FALSE, INFINITE, QS_SENDMESSAGE) != WAIT_OBJECT_0) {
+                MSG ignore{};
+                PeekMessageW(&ignore, nullptr, 0, 0, PM_NOREMOVE);  // services sent messages
+            }
+            m_mouseThread.join();
+        }
         for (auto hook : m_eventHooks) {
             if (hook) UnhookWinEvent(hook);
         }
@@ -314,6 +343,7 @@ private:
     }
     int m_glassModeEpoch = -1;
     static constexpr UINT kBehindMessage = WM_APP + 4;
+    static constexpr UINT kPointerDownMessage = WM_APP + 31;  // from the mouse-hook thread: a button went down somewhere
     static constexpr UINT kWinXMessage = WM_APP + 6;  // Win+X, from the keyboard hook
     static constexpr UINT kWinDownMessage = WM_APP + 7;  // a Windows key went down: Start may open
     static constexpr UINT kStartMessage = WM_APP + 8;  // a lone Windows key: YDesk's Start
@@ -863,6 +893,7 @@ private:
                      m_windowRect.bottom - m_windowRect.top, SWP_NOACTIVATE);
         m_root.Size({static_cast<float>(m_windowRect.right - m_windowRect.left), static_cast<float>(m_windowRect.bottom - m_windowRect.top)});
         PublishDockTop();
+        PublishZone();
     }
 
     // Where the dock's top edge is on screen (full size or shrunk, as it is
@@ -988,6 +1019,7 @@ private:
         m_root.Scale({m_viewScale, m_viewScale, 1});
         m_root.Offset({0, m_viewDrop, 0});
         auto onScreen = ToScreen(left, top);
+        PublishZone();
         m_glass->Layout(left, top, total, height, {m_windowRect.left, m_windowRect.top}, windowWidth, m_viewScale, onScreen.x, onScreen.y);
 
         float x = left + pad;
@@ -1120,6 +1152,7 @@ private:
         bool hide = stage == Stage::Hidden;
         if (hide != m_hiddenForFullscreen) {
             m_hiddenForFullscreen = hide;
+            PublishZone();
             m_behind->SetSuspended(hide || m_launcherOpen);
             ShowWindow(m_hwnd, hide ? SW_HIDE : SW_SHOWNOACTIVATE);
             if (!hide) SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1170,15 +1203,42 @@ private:
         if (want != ex) SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, want);
     }
 
+    // The interactive zone in screen pixels, as last laid out (UI thread
+    // writes, the mouse-hook thread reads).
+    struct Zone {
+        RECT rect{};
+        bool active = false;  // false: hidden for full screen, or a drag is in progress (leave the style alone)
+    };
+    void PublishZone() {
+        Zone z;
+        z.active = !m_hiddenForFullscreen && !m_drag.pressed;
+        float extra = m_hover.value > 0.01f || m_pointerInside ? Px(m_metrics.icon * (m_metrics.maxScale - 1) + 8) : 0;
+        auto a = ToScreen(m_pill.x, m_pill.y - extra), b = ToScreen(m_pill.x + m_pill.width, m_pill.y + m_pill.height);
+        z.rect = {static_cast<LONG>(std::floor(a.x)), static_cast<LONG>(std::floor(a.y)), static_cast<LONG>(std::ceil(b.x)), static_cast<LONG>(std::ceil(b.y))};
+        std::lock_guard lock(m_zoneMutex);
+        m_zone = z;
+    }
+
+    // Runs on the mouse-hook thread. Hit-tests before Windows dispatches the
+    // click, not up to 60 ms later in OnPoll. Never consumes or replays input.
     static LRESULT CALLBACK MouseHitTest(int code, WPARAM wp, LPARAM lp) {
-        if (code == HC_ACTION && s_instance && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN))
-            KillTimer(s_instance->m_hwnd, kJumpTimer);
-        // Hit-test before Windows dispatches the click, not up to 60ms later in OnPoll.
-        // Never consume/replay input; a click outside the shelf still passes through.
-        if (code == HC_ACTION && s_instance && !s_instance->m_drag.pressed &&
-            (wp == WM_MOUSEMOVE || wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN)) {
-            auto const& mouse = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lp);
-            s_instance->SetClickThrough(!s_instance->InInteractiveZone(mouse.pt));
+        Dock* self = s_instance;
+        if (code == HC_ACTION && self) {
+            if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN)
+                PostMessageW(self->m_hwnd, kPointerDownMessage, 0, 0);  // (the jump-list hold timer belongs to the UI thread)
+            if (wp == WM_MOUSEMOVE || wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
+                Zone z;
+                {
+                    std::lock_guard lock(self->m_zoneMutex);
+                    z = self->m_zone;
+                }
+                if (z.active) {
+                    auto const& mouse = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lp);
+                    // Only an actual change of state touches the window (a style
+                    // change is sent to the UI thread); plain moves return at once.
+                    self->SetClickThrough(!PtInRect(&z.rect, mouse.pt));
+                }
+            }
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
@@ -1316,6 +1376,7 @@ private:
 
     // ---- input --------------------------------------------------------------
     void OnPoll() {
+        PublishZone();  // (what the mouse-hook thread hit-tests against)
         POINT p{};
         GetCursorPos(&p);
         bool inside = InInteractiveZone(p);
@@ -1379,6 +1440,7 @@ private:
         m_drag.downX = x;
         m_drag.downY = y;
         SetCapture(m_hwnd);
+        PublishZone();  // (the mouse hook leaves the style alone while a press is held)
     }
 
     void OnRelease(float x) {
@@ -1395,6 +1457,7 @@ private:
             if (press.entry && (press.entry == EntryAt(x) || std::fabs(x - press.downX) < Px(12))) OnClick(press.entry);
         }
         FlushRebuild();
+        PublishZone();
     }
 
     void BeginDrag() {
@@ -2065,6 +2128,7 @@ private:
                 if (!m_releasing && m_drag.pressed) {
                     if (m_drag.active) Drop(); else m_drag = {};
                     FlushRebuild();
+                    PublishZone();
                 }
                 return 0;
             case WM_RBUTTONUP: {
@@ -2101,6 +2165,9 @@ private:
             case WM_SETTINGCHANGE:
                 PlaceWindow();
                 WakeAnimation();
+                return 0;
+            case kPointerDownMessage:
+                KillTimer(m_hwnd, kJumpTimer);
                 return 0;
             case kGlassMessage: {
                 PerfScope perf(L"Dock: glass redraw message");
@@ -2220,6 +2287,10 @@ private:
     ULONGLONG m_activationUntil = 0;
     std::map<std::wstring, ULONGLONG> m_launchPending;
     HHOOK m_mouseHook = nullptr;
+    std::thread m_mouseThread;
+    std::atomic<DWORD> m_mouseThreadId{0};
+    std::mutex m_zoneMutex;
+    Zone m_zone;
     Press m_drag;
     float m_dragX = 0, m_dragY = 0;
     bool m_releasing = false;

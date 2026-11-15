@@ -155,6 +155,7 @@ private:
     }
 
     void Poll() {
+        PerfScope perf(L"NotificationGlass::Poll");
         HWND nc = NotificationCenter();
         if (!OnScreen(nc)) {
             m_away = false;
@@ -227,8 +228,11 @@ private:
         // Do not ask the native cards to clear their fallback on the same tick
         // that creates the surfaces. A later composition frame must come first.
         auto now = GetTickCount64();
+        // (Poll runs again every 33 ms while the glass comes up, so one more
+        // poll is already a composition frame later: 20 ms is enough, 60 ms
+        // kept the dark fallback cards on screen for two extra frames.)
         if (!m_presentedAt) m_presentedAt = now;
-        else if (now - m_presentedAt >= 60 && (m_wallpaper.Surface() || m_behind->Ready()))
+        else if (now - m_presentedAt >= 20 && (m_wallpaper.Surface() || m_behind->Ready()))
             SetPropW(m_hwnd,L"YDesk.NotificationGlassReadyAt",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(now)));
         m_shown = true;
     }

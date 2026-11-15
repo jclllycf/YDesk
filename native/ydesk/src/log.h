@@ -114,7 +114,7 @@ inline bool PerfOn() {
 struct PerfSlot {
     wchar_t const* name = nullptr;  // a string literal: compared by address
     unsigned code = 0;              // window message (WM_TIMER: 0x10000 | timer id), 0 for named work
-    unsigned long long count = 0, micros = 0;
+    unsigned long long count = 0, micros = 0, worst = 0;
 };
 // Named work (scopes) is reported with its own time; window messages are
 // reported per message as a breakdown and are not added to the busy total
@@ -129,6 +129,7 @@ inline void PerfAdd(wchar_t const* name, unsigned long long micros, unsigned cod
             s.code = code;
             s.count++;
             s.micros += micros;
+            s.worst = std::max(s.worst, micros);
             break;
         }
     }
@@ -144,7 +145,8 @@ inline void PerfAdd(wchar_t const* name, unsigned long long micros, unsigned cod
             Log(L"perf:   %-36ls %-8ls %6.1f/s  %7.3f ms each  %5.2f%%", s.name,
                 s.code ? (s.code & 0x10000 ? (L"T" + std::to_wstring(s.code & 0xFFFF)).c_str() : (L"0x" + [&] { wchar_t b[8]; swprintf(b, 8, L"%04X", s.code); return std::wstring(b); }()).c_str()) : L"",
                 s.count / seconds, s.micros / 1000.0 / s.count, share);
-        s.count = s.micros = 0;
+        if (s.worst >= 30000) Log(L"perf:     ^ worst single %ls %.0f ms", s.name, s.worst / 1000.0);
+        s.count = s.micros = s.worst = 0;
     }
     windowStart = now;
 }

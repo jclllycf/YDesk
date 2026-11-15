@@ -27,6 +27,7 @@
 #include <shcore.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -145,11 +146,11 @@ public:
     }
     void Tick() {  // the owner's timers
         ReadClock();
-        ReadInput();
+        AskInput(Job::Input);  // on the worker, and not while someone is typing
     }
     void PowerChanged() { ReadBattery(); }
     void ForegroundChanged(HWND front) {
-        ReadInput();
+        AskInput(Job::InputNow);
         ReadApp(front);
     }
 
@@ -186,7 +187,27 @@ public:
     }
 
 private:
-    enum class Job { Network, MediaStart, Media, Toggle, Next, Previous };
+    enum class Job { Network, MediaStart, Media, Toggle, Next, Previous, Input, InputNow };
+
+    // The IME indicator asks the foreground app's IME window synchronously
+    // (WM_IME_CONTROL). That used to run on YDesk's UI thread every second:
+    // up to 120 ms of stall for the shell (and its mouse hook) and two sent
+    // messages into the app being typed in. Now it runs on the worker, is
+    // queued at most once, and the periodic check skips while keys or the
+    // mouse were used in the last 800 ms (the mode only changes by the user's
+    // own toggle, read as soon as typing pauses).
+    void AskInput(Job job) {
+        {
+            std::lock_guard lock(m_mutex);
+            if (std::find(m_jobs.begin(), m_jobs.end(), job) != m_jobs.end()) return;
+            m_jobs.push_back(job);
+        }
+        m_wake.notify_one();
+    }
+    static bool UserActiveRecently() {
+        LASTINPUTINFO input{sizeof(input)};
+        return GetLastInputInfo(&input) && GetTickCount() - input.dwTime < 800;
+    }
 
     void Post(StatusPart part) { PostMessageW(m_owner, m_message, static_cast<WPARAM>(part), 0); }
 
@@ -371,7 +392,9 @@ private:
                 m_jobs.pop_front();
             }
             try {
-                if (job == Job::Network) {
+                if (job == Job::InputNow || (job == Job::Input && !UserActiveRecently())) {
+                    ReadInput();
+                } else if (job == Job::Network) {
                     ReadNetwork();
                 } else if (job == Job::MediaStart) {
                     manager = media::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
