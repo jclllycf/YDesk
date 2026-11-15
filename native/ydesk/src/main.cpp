@@ -20,6 +20,7 @@
 #include "backdrop_beacon.h"
 #include "notification_glass.h"
 #include "settings_panel.h"
+#include "provider_status.h"
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.System.h>
@@ -204,6 +205,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else return ERROR_INVALID_PARAMETER;
         WritePrivateProfileStringW(L"glass", L"dock", ydesk::EngineName(engine), ydesk::SettingsPath().c_str());
         if (HWND dock = FindWindowW(ydesk::Dock::kClassName, nullptr)) PostMessageW(dock, ydesk::Dock::kPresetMessage, static_cast<WPARAM>(engine), 0);
+        return 0;
+    }
+    if (HasArg(L"--providers")) {
+        // Read-only report of PowerToys and Windhawk (provider_status.h), written as UTF-8 JSON.
+        auto file = ArgText(L"--providers");
+        if (file.empty()) return ERROR_INVALID_PARAMETER;
+        std::string utf8 = ydesk::Utf8(ydesk::ProviderStatusReport(ydesk::ReadProviders()));
+        HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return GetLastError();
+        DWORD written = 0;
+        WriteFile(f, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        CloseHandle(f);
         return 0;
     }
     if (HasArg(L"--browser-wheel")) {

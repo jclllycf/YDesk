@@ -7,6 +7,7 @@
 #include "launchpad_material.h"
 #include "liquid_glass.h"
 #include "productivity_tools.h"
+#include "provider_status.h"
 #include "settings_model.h"
 #include "text_frost.h"
 #include <windowsx.h>
@@ -109,6 +110,7 @@ private:
     int m_page = 0, m_toolGroup = 1, m_focus = -1, m_pressed = -1;
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
     bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
+    std::wstring m_providerSummary;
     unsigned long long m_powerPrivate = 0, m_adapterPrivate = 0;
     size_t m_powerProcesses = 0, m_adapterProcesses = 0;
     int m_wheelState = -1, m_folderState = -1;
@@ -230,6 +232,8 @@ private:
         m_behind->Update(m_hwnd, {panel.left - 8, panel.top - 8, panel.right + 8, panel.bottom + 8});
     }
     void RefreshProviders() {
+        // The read-only provider summary (provider_status.h): version, running, how many enabled.
+        m_providerSummary = ProviderSummary(ReadProviders(), _wcsnicmp(ToolText(L"en", L"zh"), L"zh", 2) == 0);
         auto directory = PowerToysDirectory();
         m_powerInstalled = !directory.empty(); m_powerRunning = m_powerInstalled && ToolProcessRunning(directory + L"PowerToys.exe");
         m_wheelState = BrowserWheelState();
@@ -350,8 +354,9 @@ private:
     }
     void BuildTools() {
         Note(ToolText(L"Integrated tools", L"便捷操作"), BundledPowerToysDirectory().empty() ?
-            ToolText(L"The installed providers supply these tools. Runtime management appears on the Runtime page.", L"当前由已安装的原组件提供功能，可在“运行管理”查看接入状态。") :
+            ToolText(L"The installed providers (PowerToys, Windhawk) supply these tools; YDesk only opens them and reports their state below.", L"这些功能由已安装的 PowerToys、Windhawk 提供，YDesk 只负责打开并在下方显示其状态。") :
             ToolText(L"Original tool implementations are included in YDesk. Runtime shows which copy is running and lets you take over an existing instance.", L"YDesk 已携带原功能实现。在“运行管理”查看实际运行归属并接管已有实例。"), 104);
+        if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 84);
         Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :

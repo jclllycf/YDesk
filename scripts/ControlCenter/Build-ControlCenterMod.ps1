@@ -12,13 +12,16 @@
 #   6. modules/control-center/mod/glass.cpp           YDesk's glass and motion
 # then compiles it with Windhawk's own toolchain and flags (scripts/NativeDock/Build-NativeDockMod.ps1)
 # into .local/control-center/build. Nothing is installed.
-param([switch]$GenerateOnly)
+# -EngineSource <dir>: take the inlined glass-engine headers from this folder instead of native/ydesk/src.
+# The exe's headers change often (threads, counters) and a Windhawk mod inside the shell must not pick those up
+# unseen: build the mod from a frozen, reviewed copy of the engine headers.
+param([switch]$GenerateOnly, [string]$EngineSource, [string]$OutDir)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $modDir = Join-Path $root 'modules/control-center/mod'
 $upstreamFile = Join-Path $root 'modules/control-center/upstream/windows-11-notification-center-styler.wh.cpp'
-$ydeskSrc = Join-Path $root 'native/ydesk/src'
-$out = Join-Path $root '.local/control-center'
+$ydeskSrc = if ($EngineSource) { [IO.Path]::GetFullPath($EngineSource) } else { Join-Path $root 'native/ydesk/src' }
+$out = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $root '.local/control-center' }
 $generated = Join-Path $out 'ydesk-control-center.wh.cpp'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
