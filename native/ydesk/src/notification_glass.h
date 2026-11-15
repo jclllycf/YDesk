@@ -86,6 +86,7 @@ private:
         bool operator==(Card const& o) const { return EqualRect(&r, &o.r) && radius == o.radius; }
     };
     std::vector<Card> m_lastCards;
+    ULONGLONG m_standInUntil = 0, m_openedAt = 0;
     HWINEVENTHOOK m_uncloak = nullptr;
     struct Piece {
         std::unique_ptr<LiquidGlass> glass;
@@ -182,7 +183,14 @@ private:
         // are written a few frames later). The last opening's cards stand in for
         // those frames, so the glass is there from the first one; the real ones
         // replace them as soon as they are written.
-        if (cards.empty() && !m_shown && !m_lastCards.empty()) cards = m_lastCards;
+        if (cards.empty() && !m_shown && !m_lastCards.empty()) {
+            cards = m_lastCards;
+            m_standInUntil = GetTickCount64() + 700;
+        }
+        // The stand-in is kept for as long as the real cards are late: dropping it at the
+        // first poll without a card file made the glass flash away and back (user's
+        // recording, 2026-11-15: panel, one empty frame, panel).
+        if (cards.empty() && m_shown && GetTickCount64() < m_standInUntil) cards = m_lastCards;
         if (cards.empty()) return Hide();
         if (m_shown || cards != m_lastCards) m_lastCards = cards;
         bool changed = cards.size() != m_pieces.size();
@@ -245,7 +253,10 @@ private:
             SetWindowPos(m_hwnd, nc, window.left, window.top, ww, wh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             m_placedAt = GetTickCount64();
         }
-        if (!m_shown) SetTimer(m_hwnd, 1, 33, nullptr);
+        if (!m_shown) m_openedAt = GetTickCount64();
+        // Every frame while it opens (the dark fallback cards leave as soon as the stamp
+        // below is newer than the mod's opening), then back to 33 ms.
+        SetTimer(m_hwnd, 1, GetTickCount64() - m_openedAt < 700 ? 16 : 33, nullptr);
         // Do not ask the native cards to clear their fallback on the same tick
         // that creates the surfaces. A later composition frame must come first.
         auto now = GetTickCount64();

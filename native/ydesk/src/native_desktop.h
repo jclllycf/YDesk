@@ -21,6 +21,7 @@
 
 #include <filesystem>
 #include <string>
+#include <thread>
 
 namespace ydesk {
 
@@ -56,25 +57,33 @@ public:
             m_original = GetPrivateProfileIntW(L"taskbar", L"state", ABS_ALWAYSONTOP, path.c_str());
             Log(L"Native desktop: a previous YDesk left the taskbar covered; its original state (%u) is kept", m_original);
         }
-        SetState(ABS_AUTOHIDE | (m_original & ABS_ALWAYSONTOP));
-        if (TrayCompare()) {
-            // (comparing the trays: Windows' taskbar left visible, auto-hidden; restored as ever on quit)
-            ShowAll(true);
-            m_applied = true;
-            Log(L"Native desktop: tray comparison: taskbar left visible (auto-hide on; it was %u)", m_original);
-            return;
+        // The taskbar's auto-hide setting and visibility are changed in Explorer's
+        // process, which answers one request at a time and was measured (log,
+        // 2026-11-15) taking 6.7 s over this while YDesk's own app bars were being
+        // registered: with this on the UI thread the Dock did not answer the pointer
+        // for those seconds after every start (20 s after login). It runs on a
+        // worker now; the hook and timer that keep the taskbar hidden are set at once.
+        bool compare = TrayCompare();
+        UINT original = m_original;
+        if (!compare) {
+            s_self = this;
+            // Shown again (or created again by a new Explorer): hidden again at once.
+            m_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &NativeCover::Shown, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            m_timer = SetTimer(nullptr, 0, 2000, &NativeCover::Check);  // and a slow check, in case an event is missed
         }
-        ShowAll(false);
-        s_self = this;
-        // Shown again (or created again by a new Explorer): hidden again at once.
-        m_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &NativeCover::Shown, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        m_timer = SetTimer(nullptr, 0, 2000, &NativeCover::Check);  // and a slow check, in case an event is missed
         m_applied = true;
-        Log(L"Native desktop: covered (taskbar hidden, auto-hide on; it was %u)", m_original);
+        m_worker = std::thread([compare, original] {
+            ULONGLONG began = GetTickCount64();
+            SetState(ABS_AUTOHIDE | (original & ABS_ALWAYSONTOP));
+            ShowAll(compare);  // (comparing the trays: Windows' taskbar left visible, auto-hidden; restored as ever on quit)
+            if (compare) Log(L"Native desktop: tray comparison: taskbar left visible (auto-hide on; it was %u)", original);
+            else Log(L"Native desktop: covered (taskbar hidden, auto-hide on; it was %u), %llu ms off the UI thread", original, GetTickCount64() - began);
+        });
     }
 
     // YDesk is quitting: the native desktop as it was.
     void Release() {
+        if (m_worker.joinable()) m_worker.join();  // (finish hiding before putting it back)
         if (!m_applied) return;
         m_applied = false;
         if (m_hook) UnhookWinEvent(m_hook);
@@ -130,6 +139,7 @@ private:
     HWINEVENTHOOK m_hook = nullptr;
     UINT_PTR m_timer = 0;
     bool m_applied = false;
+    std::thread m_worker;
     static inline NativeCover* s_self = nullptr;
 };
 

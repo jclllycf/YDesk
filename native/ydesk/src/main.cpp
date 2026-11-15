@@ -308,15 +308,19 @@ int RunShell(HINSTANCE instance) {
         }
         startupStage(L"status bar shown");
         ydesk::Launchpad apps(gpu, wallpaper, instance);
+        startupStage(L"Apps created");
         // YDesk's glass under Windows' own Quick Settings (Windows keeps every function).
         std::unique_ptr<ydesk::NativePanelSkin> panelSkin;
         if (ydesk::SkinQuickSettings()) panelSkin = std::make_unique<ydesk::NativePanelSkin>(gpu, wallpaper, instance);
+        startupStage(L"Quick Settings skin created");
         // How light the screen is where Win+N opens, for the control-centre mod in its sandbox.
         ydesk::BackdropBeacon backdropBeacon;
         // YDesk's glass under Win+N's cards (its sandbox cannot draw glass).
         ydesk::NotificationGlass notificationGlass(gpu, wallpaper, instance);
+        startupStage(L"Win+N glass created");
         // YDesk's own Start, in place of Windows Start ([start] own=0 turns it off).
         ydesk::StartPanel start(gpu, wallpaper, instance);
+        startupStage(L"Start created");
         // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
@@ -396,7 +400,9 @@ int RunShell(HINSTANCE instance) {
         };
         // All YDesk while it runs: the Windows taskbar hidden (and back as it was when YDesk quits).
         ydesk::NativeCover cover;
+        startupStage(L"handlers wired");
         if (ydesk::CoverNativeDesktop()) cover.Apply();
+        startupStage(L"Windows taskbar covered");
         if (ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"startup");
         RegisterHotKey(nullptr, kQuitHotkey, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'Q');
 
