@@ -5,10 +5,15 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][string]$Output,
     [string[]]$Libraries = @('ole32', 'oleaut32', 'runtimeobject', 'dwmapi', 'user32', 'gdi32', 'shell32', 'coremessaging'),
-    # The LLVM-mingw toolchain: -CompilerRoot, else $env:YDESK_LLVM_MINGW (a standalone
-    # llvm-mingw release), else the copy shipped with a local Windhawk install. That last
-    # one is a build-time convenience only: YDesk never needs Windhawk to run.
-    [string]$CompilerRoot = $(if ($env:YDESK_LLVM_MINGW) { $env:YDESK_LLVM_MINGW } else { 'C:\Program Files\Windhawk\Compiler' }),
+    # The LLVM-mingw toolchain: -CompilerRoot, else $env:YDESK_LLVM_MINGW, else the project's own
+    # copy in .tools\llvm-mingw (an llvm-mingw release; clang 20.1.x is what the code is built
+    # and tested with; .tools is not in Git), else, as a last resort only, the copy that ships
+    # with a local Windhawk install. YDesk never needs Windhawk to build or to run.
+    [string]$CompilerRoot = $(
+        $own = Join-Path $PSScriptRoot '..\..\.tools\llvm-mingw'
+        if ($env:YDESK_LLVM_MINGW) { $env:YDESK_LLVM_MINGW }
+        elseif (Test-Path (Join-Path $own 'bin\clang++.exe')) { [IO.Path]::GetFullPath($own) }
+        else { 'C:\Program Files\Windhawk\Compiler' }),
     [switch]$Console
 )
 $ErrorActionPreference = 'Stop'
