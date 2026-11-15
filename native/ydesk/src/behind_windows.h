@@ -15,6 +15,7 @@
 
 #include <functional>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace ydesk {
@@ -170,6 +171,10 @@ private:
 
     std::unique_ptr<Capture> Open(HWND h, RECT r) {
         Busy busy(L"behind windows: starting a window capture");
+        struct SlowOpen {
+            ULONGLONG began = GetTickCount64();
+            ~SlowOpen() { if (ULONGLONG took = GetTickCount64() - began; took >= 200) Log(L"behind: starting a window capture took %llu ms (UI thread)", took); }
+        } slowOpen;
         auto c = std::make_unique<Capture>();
         c->hwnd = h;
         c->id = ++m_nextId;
@@ -222,15 +227,29 @@ private:
         return TRUE;
     }
 
+    // Closing a window capture can wait on the compositor for a long time (the
+    // log shows 0.6 to 3 s inside one Dock message, the whole UI thread, and
+    // with it every hook and animation, stopped meanwhile). The handler is
+    // detached here, on the UI thread, so no more frames reach us; the slow
+    // Close itself then runs on a short-lived worker.
     static void Close(Capture& c) {
-        // The window may be gone already; closing then can fail, harmlessly.
         try {
-            if (c.pool) {
-                c.pool.FrameArrived(c.token);
-                if (c.session) c.session.Close();
-                c.pool.Close();
-            }
+            if (c.pool) c.pool.FrameArrived(c.token);
         } catch (winrt::hresult_error const&) {
+        }
+        if (c.pool || c.session) {
+            std::thread([session = std::move(c.session), pool = std::move(c.pool)] {
+                try {
+                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                    ULONGLONG began = GetTickCount64();
+                    // The window may be gone already; closing then can fail, harmlessly.
+                    if (session) session.Close();
+                    if (pool) pool.Close();
+                    ULONGLONG took = GetTickCount64() - began;
+                    if (took >= 200) Log(L"behind: closing a window capture took %llu ms (off the UI thread)", took);
+                } catch (winrt::hresult_error const&) {
+                }
+            }).detach();
         }
         c.session = nullptr;
         c.pool = nullptr;

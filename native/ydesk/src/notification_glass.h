@@ -65,9 +65,14 @@ public:
         // opening for a few frames (user 11:05: "win+a打开的瞬间的背景会有明显的撕裂感").
         s_self = this;
         m_front = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &NotificationGlass::Front, 0, 0, WINEVENT_OUTOFCONTEXT);
+        // Win+N's window coming out of hiding starts the glass at once, not at the
+        // keyboard-focus change (or the next timer tick) that used to follow it.
+        m_uncloak = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, &NotificationGlass::Uncloaked, 0, 0,
+                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     ~NotificationGlass() {
         if (m_front) UnhookWinEvent(m_front);
+        if (m_uncloak) UnhookWinEvent(m_uncloak);
         s_self = nullptr;
         if (m_hwnd) DestroyWindow(m_hwnd);
     }
@@ -78,7 +83,10 @@ private:
     struct Card {
         RECT r{};
         float radius = 26;
+        bool operator==(Card const& o) const { return EqualRect(&r, &o.r) && radius == o.radius; }
     };
+    std::vector<Card> m_lastCards;
+    HWINEVENTHOOK m_uncloak = nullptr;
     struct Piece {
         std::unique_ptr<LiquidGlass> glass;
         Card at;
@@ -136,6 +144,13 @@ private:
         }
         return yes;
     }
+    static void CALLBACK Uncloaked(HWINEVENTHOOK, DWORD, HWND hwnd, LONG object, LONG child, DWORD, DWORD) {
+        auto* self = s_self;
+        if (!self || object != OBJID_WINDOW || child != CHILDID_SELF || self->m_shown) return;
+        wchar_t cls[40]{};
+        if (!GetClassNameW(hwnd, cls, 40) || wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0) return;
+        if (hwnd == NotificationCenter()) PostMessageW(self->m_hwnd, WM_APP + 0x63, 0, 0);
+    }
     static void CALLBACK Front(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
         auto* self = s_self;
         if (!self) return;
@@ -163,7 +178,13 @@ private:
         }
         if (m_away) return Hide();
         auto cards = ReadCards();
+        // Opening: Win+N's window is up but its cards are not measured yet (they
+        // are written a few frames later). The last opening's cards stand in for
+        // those frames, so the glass is there from the first one; the real ones
+        // replace them as soon as they are written.
+        if (cards.empty() && !m_shown && !m_lastCards.empty()) cards = m_lastCards;
         if (cards.empty()) return Hide();
+        if (m_shown || cards != m_lastCards) m_lastCards = cards;
         bool changed = cards.size() != m_pieces.size();
         for (size_t i = 0; !changed && i < cards.size(); i++) changed = !EqualRect(&cards[i].r, &m_pieces[i].at.r);
         RECT all = cards[0].r;
