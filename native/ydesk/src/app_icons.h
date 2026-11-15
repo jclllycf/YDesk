@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "icon_sources.h"
+#include "strings.h"
 namespace ydesk {
 // An icon's pixels (BGRA, top row first), whatever kind of bitmap it came as.
 struct IconPixels {
@@ -39,6 +40,38 @@ inline bool IsPlatedIcon(HBITMAP bitmap) {
     int in = std::max(1, px.width / 32), w = px.width, h = px.height;
     auto opaque = [&](int x, int y) { return (px.At(x, y) >> 24) > 200; };
     return opaque(in, in) && opaque(w - 1 - in, in) && opaque(in, h - 1 - in) && opaque(w - 1 - in, h - 1 - in);
+}
+
+// Whether a picture already is a tile: its own rounded square (or a square), opaque
+// well into all four corners, which a circle, a bare glyph or a free-form logo is not
+// (a squircle of radius 0.235 covers the point 12 % in from both edges; a circle does not).
+inline bool IsTileIcon(HBITMAP bitmap) {
+    auto px = ReadIconPixels(bitmap);
+    if (px.bgra.empty() || px.width < 8 || px.height < 8) return false;
+    int w = px.width, h = px.height, ax = w * 12 / 100, ay = h * 12 / 100;
+    auto opaque = [&](int x, int y) { return (px.At(x, y) >> 24) > 200; };
+    return opaque(ax, ay) && opaque(w - 1 - ax, ay) && opaque(ax, h - 1 - ay) && opaque(w - 1 - ax, h - 1 - ay) && opaque(w / 2, h / 2);
+}
+
+// Whether the drawn part of a bare glyph is pale (a white logo): white on a white plate is lost.
+inline bool IsPaleGlyph(HBITMAP bitmap) {
+    auto px = ReadIconPixels(bitmap);
+    if (px.bgra.empty()) return false;
+    double sum = 0, weight = 0;
+    for (uint32_t p : px.bgra) {
+        double a = (p >> 24) / 255.0;
+        if (a < 0.25) continue;
+        sum += a * (0.2126 * ((p >> 16) & 0xFF) + 0.7152 * ((p >> 8) & 0xFF) + 0.0722 * (p & 0xFF)) / 255.0;
+        weight += a;
+    }
+    return weight > 0 && sum / weight > 0.80;
+}
+
+// [dock] unify_icons=1 (default): icons that are not already a tile sit on the same soft
+// white squircle plate, so the Dock reads as one set. 0 leaves every icon as its app made it.
+inline bool DockUnifyIcons() {
+    static bool const on = GetPrivateProfileIntW(L"dock", L"unify_icons", 1, SettingsPath().c_str()) != 0;
+    return on;
 }
 
 // An app with only small icons comes back at jumbo size as its small icon in

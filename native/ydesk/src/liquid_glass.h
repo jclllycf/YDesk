@@ -18,6 +18,7 @@
 #include <d2d1effects.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -59,7 +60,17 @@ inline GlassEngine ConfiguredGlassEngine() {
 // every surface classic. The name label and tips keep the default engine:
 // at their size (about 32 dips tall) Studio's 20-dip edge and ~70-dip bend
 // cover the whole capsule, and the name on it would not read (lab, 2026-11-07).
+// Set at run time by a preset change (`ydesk.exe --preset ...`); -1: the configured one.
+inline std::atomic<int>& DockEngineOverride() {
+    static std::atomic<int> value{-1};
+    return value;
+}
+inline GlassEngine ConfiguredDockGlassEngine();
 inline GlassEngine DockGlassEngine() {
+    int over = DockEngineOverride().load();
+    return over >= 0 ? static_cast<GlassEngine>(over) : ConfiguredDockGlassEngine();
+}
+inline GlassEngine ConfiguredDockGlassEngine() {
     static GlassEngine const engine = [] {
         if (ConfiguredGlassEngine() == GlassEngine::Classic) return GlassEngine::Classic;
         wchar_t value[16]{};

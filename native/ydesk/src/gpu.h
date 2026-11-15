@@ -81,7 +81,9 @@ public:
     // A 32-bit HBITMAP with alpha (as the shell hands out icons) as a surface.
     // `plated`: a small (old-style) icon, set on a soft squircle plate of
     // white glass at about 60% size, so it sits with the large app icons.
-    wuc::CompositionDrawingSurface SurfaceFromBitmap(HBITMAP bitmap, int size, bool plated = false) const {
+    // `darkPlate`: for a pale glyph (white logo), a smoky plate instead of the white one.
+    // `glyphShare`: the glyph's size on the plate (0.6 for old small icons, more for full art).
+    wuc::CompositionDrawingSurface SurfaceFromBitmap(HBITMAP bitmap, int size, bool plated = false, bool darkPlate = false, float glyphShare = 0.6f) const {
         auto surface = NewSurface(size, size);
         winrt::com_ptr<IWICBitmap> wic;
         if (FAILED(m_wic->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, wic.put()))) return surface;
@@ -98,6 +100,10 @@ public:
                 float inset = full * 0.04f, radius = full * 0.235f;
                 D2D1_ROUNDED_RECT plate{D2D1::RectF(inset, inset, full - inset, full - inset), radius, radius};
                 D2D1_GRADIENT_STOP stops[] = {{0.0f, D2D1::ColorF(1, 1, 1, 0.96f)}, {1.0f, D2D1::ColorF(0.91f, 0.93f, 0.96f, 0.96f)}};
+                if (darkPlate) {
+                    stops[0] = {0.0f, D2D1::ColorF(0.34f, 0.36f, 0.42f, 0.97f)};
+                    stops[1] = {1.0f, D2D1::ColorF(0.16f, 0.17f, 0.22f, 0.97f)};
+                }
                 winrt::com_ptr<ID2D1GradientStopCollection> collection;
                 dc->CreateGradientStopCollection(stops, 2, collection.put());
                 winrt::com_ptr<ID2D1LinearGradientBrush> fill;
@@ -106,7 +112,7 @@ public:
                 winrt::com_ptr<ID2D1SolidColorBrush> edge;
                 dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.08f), edge.put());
                 dc->DrawRoundedRectangle(plate, edge.get(), std::max(1.0f, full / 96));
-                float glyph = full * 0.6f, at = (full - glyph) / 2;
+                float glyph = full * glyphShare, at = (full - glyph) / 2;
                 dest = D2D1::RectF(at, at, at + glyph, at + glyph);
             }
             dc->DrawBitmap(d2dBitmap.get(), dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,

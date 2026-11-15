@@ -193,6 +193,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         // If YDesk was stopped, start normally and open its settings once ready.
     }
+    if (HasArg(L"--preset")) {
+        // Look presets for the Dock shelf, live and remembered: jelly (the original clear jelly,
+        // the field engine) or glass (Liquid Glass Studio's optics). Settings are written first, so
+        // a stopped YDesk starts with the chosen look.
+        auto name = ArgText(L"--preset");
+        ydesk::GlassEngine engine;
+        if (name == L"jelly") engine = ydesk::GlassEngine::Field;
+        else if (name == L"glass") engine = ydesk::GlassEngine::Studio;
+        else return ERROR_INVALID_PARAMETER;
+        WritePrivateProfileStringW(L"glass", L"dock", ydesk::EngineName(engine), ydesk::SettingsPath().c_str());
+        if (HWND dock = FindWindowW(ydesk::Dock::kClassName, nullptr)) PostMessageW(dock, ydesk::Dock::kPresetMessage, static_cast<WPARAM>(engine), 0);
+        return 0;
+    }
     if (HasArg(L"--browser-wheel")) {
         auto mode = ArgText(L"--browser-wheel");
         if (mode != L"on" && mode != L"off") return ERROR_INVALID_PARAMETER;

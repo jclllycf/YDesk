@@ -67,6 +67,7 @@ class Dock {
 public:
     static constexpr wchar_t kClassName[] = L"YDeskDock";
     static constexpr UINT kSettingsMessage = WM_APP + 91;
+    static constexpr UINT kPresetMessage = WM_APP + 97;  // wParam: GlassEngine of the shelf (a look preset)
 
     Dock(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance) : m_gpu(gpu) {
         WNDCLASSEXW wc{sizeof(wc)};
@@ -92,6 +93,7 @@ public:
         m_target.Root(m_root);
         m_behind = std::make_unique<BehindWindows>(gpu);
         auto shelf = DockShelfStyle();
+        m_wallpaper = &wallpaper;
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), shelf, m_scale, DockGlassEngine());
         FollowGlassMode();
         // The name label is a small piece of the same Dock glass (a capsule).
@@ -237,6 +239,28 @@ public:
     bool RestoreNativeTray(TrayIcon const& icon) {
         return m_trayWindows.RestoreNative(tray_windows::Native(icon.hwnd, icon.uid, icon.guid, icon.hasGuid));
     }
+    // A look preset for the shelf, live: the glass engine is rebuilt and put back under the icons.
+    // (The name label and the other surfaces keep their own material.) A rebuild that fails
+    // leaves the old shelf.
+    void ApplyShelfEngine(GlassEngine engine) {
+        if (!m_glass || !m_wallpaper || m_glass->Engine() == engine) return;
+        try {
+            auto fresh = std::make_unique<LiquidGlass>(m_gpu, *m_wallpaper, m_behind.get(), DockShelfStyle(), m_scale, engine);
+            // (Studio or Field fell back to Classic by themselves if the GPU could not do them.)
+            m_root.Children().Remove(m_glass->Visual());
+            m_glass = std::move(fresh);
+            m_root.Children().InsertAtBottom(m_glass->Visual());
+            m_glassModeEpoch = -1;
+            FollowGlassMode();
+            Layout();
+            QueueGlass();
+            WakeAnimation();
+            Log(L"Dock: shelf preset applied: %ls", EngineName(m_glass->Engine()));
+        } catch (winrt::hresult_error const& e) {
+            Log(L"Dock: shelf preset failed %08X; the previous shelf stays", static_cast<unsigned>(e.code()));
+        }
+    }
+
     void ReloadPreferences() {
         m_shrinkWhenMaximized = ReadShrinkWhenMaximized();
         m_appBarRect = {};
@@ -662,7 +686,9 @@ private:
         // A minimized document: the icon Windows gives its type.
         HBITMAP typeIcon = e.app.kind == 7 && e.app.iconPath.starts_with(L".") ? LoadFileTypeIcon(e.app.iconPath, 256) : nullptr;
         if (HBITMAP bitmap = typeIcon ? typeIcon : LoadAppIcon(e.app, 256)) {
-            auto surface = m_gpu.SurfaceFromBitmap(bitmap, px);
+            // A bare glyph (circle, logo, folder) goes on the common plate; a tile stays as it is.
+            bool plate = DockUnifyIcons() && (e.app.kind == 0 || e.app.kind == 8) && !IsTileIcon(bitmap);
+            auto surface = m_gpu.SurfaceFromBitmap(bitmap, px, plate, plate && IsPaleGlyph(bitmap), 0.68f);
             DeleteObject(bitmap);
             auto brush = c.CreateSurfaceBrush(surface);
             brush.Stretch(wuc::CompositionStretch::Uniform);
@@ -2212,6 +2238,9 @@ private:
             case kSettingsMessage:
                 if (onSettings) onSettings();
                 return 0;
+            case kPresetMessage:
+                ApplyShelfEngine(static_cast<GlassEngine>(wp));
+                return 0;
             case tray_windows::kState:
                 m_trayWindows.State(static_cast<UINT>(wp), lp);
                 SetTimer(m_hwnd, kSoonRefreshTimer, 150, nullptr);
@@ -2236,6 +2265,7 @@ private:
 
     static inline Dock* s_instance = nullptr;
     Gpu const& m_gpu;
+    WallpaperSource* m_wallpaper = nullptr;
     HWND m_hwnd = nullptr;
     float m_scale = 1;
     DockMetrics m_metrics;
