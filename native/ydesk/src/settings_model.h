@@ -1,0 +1,133 @@
+// Validated, transactional edits to YDesk's own preferences. Unrelated keys and
+// provider files are never rewritten from a canned configuration.
+#pragma once
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ydesk {
+struct SettingDefinition {
+    wchar_t const *id, *section, *key, *fallback;
+    bool restart;
+};
+inline constexpr SettingDefinition kYDeskSettings[] = {
+    {L"glass.mode", L"glass", L"mode", L"0", false},
+    {L"glass.strength", L"glass", L"strength", L"100", true},
+    {L"glass.adaptive", L"glass", L"adaptive", L"1", true},
+    {L"glass.rainbow", L"glass", L"rainbow", L"100", true},
+    {L"dock.maximized", L"dock", L"maximized", L"shrink", false},
+    {L"statusbar.enabled", L"statusbar", L"enabled", L"1", true},
+    {L"statusbar.reserve", L"statusbar", L"reserve", L"1", true},
+    {L"statusbar.tray", L"statusbar", L"tray", L"1", true},
+    {L"start.own", L"start", L"own", L"1", true},
+    {L"desktop.cover", L"desktop", L"cover", L"1", true},
+    {L"skin.quicksettings", L"skin", L"quicksettings", L"1", true},
+    {L"ui.language", L"ui", L"language", L"en-US", true},
+    {L"productivity.enabled", L"productivity", L"enabled", L"0", true},
+};
+inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
+    for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;
+    return nullptr;
+}
+inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value) {
+    if (!FindYDeskSetting(id)) return false;
+    if (id == L"ui.language") return value == L"en-US" || value == L"zh-CN";
+    if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
+    if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
+    if (id == L"glass.strength" || id == L"glass.rainbow") {
+        if (value.empty() || value.size() > 3 || (value.size() > 1 && value.front() == L'0')) return false;
+        int n = 0;
+        for (wchar_t ch : value) { if (ch < L'0' || ch > L'9') return false; n = n * 10 + ch - L'0'; }
+        return n <= (id == L"glass.strength" ? 200 : 300);
+    }
+    return value == L"0" || value == L"1";
+}
+
+class SettingsModel {
+public:
+    explicit SettingsModel(std::wstring path) : m_path(std::move(path)) { Reload(); }
+    void Reload() {
+        m_saved.clear();
+        for (auto const& setting : kYDeskSettings) m_saved[setting.id] = Read(m_path, setting);
+        m_draft = m_saved;
+    }
+    std::wstring Value(std::wstring const& id) const {
+        auto it = m_draft.find(id); return it == m_draft.end() ? L"" : it->second;
+    }
+    bool Set(std::wstring const& id, std::wstring value) {
+        if (!ValidYDeskSetting(id, value)) return false;
+        m_draft[id] = std::move(value); return true;
+    }
+    bool Dirty() const { return m_saved != m_draft; }
+    void Discard() { m_draft = m_saved; }
+    bool RestartNeeded() const {
+        for (auto const& setting : kYDeskSettings)
+            if (setting.restart && m_saved.at(setting.id) != m_draft.at(setting.id)) return true;
+        return false;
+    }
+    // Saves only changed values. A same-key external edit is a conflict; other
+    // changes are merged from the latest disk file immediately before saving.
+    bool Save(std::vector<std::wstring>& changed, DWORD& error) {
+        changed.clear(); error = ERROR_SUCCESS;
+        for (auto const& setting : kYDeskSettings) {
+            auto const& value = m_draft.at(setting.id);
+            if (value == m_saved.at(setting.id)) continue;
+            if (!ValidYDeskSetting(setting.id, value)) { error = ERROR_INVALID_DATA; return false; }
+            if (Read(m_path, setting) != m_saved.at(setting.id)) { error = ERROR_SHARING_VIOLATION; return false; }
+            changed.emplace_back(setting.id);
+        }
+        if (changed.empty()) return true;
+        auto temp = m_path + L".settings-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".tmp";
+        WIN32_FILE_ATTRIBUTE_DATA before{};
+        bool exists = GetFileAttributesExW(m_path.c_str(), GetFileExInfoStandard, &before) != FALSE;
+        if (exists) {
+            if (!CopyFileW(m_path.c_str(), temp.c_str(), TRUE)) { error = GetLastError(); return false; }
+        } else {
+            DWORD absent = GetLastError();
+            if (absent != ERROR_FILE_NOT_FOUND) { error = absent; return false; }
+            HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
+            const wchar_t bom = 0xFEFF; DWORD written{};
+            bool ok = WriteFile(file, &bom, sizeof(bom), &written, nullptr) && written == sizeof(bom);
+            if (!ok) error = GetLastError();
+            CloseHandle(file);
+            if (!ok) { DeleteFileW(temp.c_str()); return false; }
+        }
+        auto fail = [&](DWORD code) {
+            error = code;
+            // CopyFile preserves the source's read-only attribute. It must not
+            // prevent cleanup of our private failed-write snapshot.
+            SetFileAttributesW(temp.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(temp.c_str()); changed.clear(); return false;
+        };
+        // CopyFile may have observed a newer file than the first conflict check.
+        // Revalidate the snapshot we are actually editing before touching it.
+        for (auto const& id : changed)
+            if (Read(temp, *FindYDeskSetting(id)) != m_saved.at(id)) return fail(ERROR_SHARING_VIOLATION);
+        for (auto const& id : changed) {
+            auto const& setting = *FindYDeskSetting(id);
+            if (!WritePrivateProfileStringW(setting.section, setting.key, m_draft.at(id).c_str(), temp.c_str())) return fail(GetLastError());
+            if (Read(temp, setting) != m_draft.at(id)) return fail(ERROR_WRITE_FAULT);
+        }
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, temp.c_str());
+        WIN32_FILE_ATTRIBUTE_DATA current{};
+        bool nowExists = GetFileAttributesExW(m_path.c_str(), GetFileExInfoStandard, &current) != FALSE;
+        if (exists != nowExists || (exists && (CompareFileTime(&before.ftLastWriteTime, &current.ftLastWriteTime) ||
+                before.nFileSizeHigh != current.nFileSizeHigh || before.nFileSizeLow != current.nFileSizeLow))) return fail(ERROR_SHARING_VIOLATION);
+        if (!MoveFileExW(temp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return fail(GetLastError());
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, m_path.c_str());
+        Reload(); return true;
+    }
+private:
+    static std::wstring Read(std::wstring const& path, SettingDefinition const& setting) {
+        wchar_t value[1024]{};
+        GetPrivateProfileStringW(setting.section, setting.key, setting.fallback, value, 1024, path.c_str());
+        return value;
+    }
+    std::wstring m_path;
+    std::map<std::wstring, std::wstring> m_saved, m_draft;
+};
+} // namespace ydesk

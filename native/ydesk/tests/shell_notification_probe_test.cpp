@@ -1,0 +1,76 @@
+#include "../src/shell_notification_probe.h"
+#include "../src/recycle_bin_probe.h"
+#include <cassert>
+#include <cstdio>
+static std::atomic<bool> releaseQuery{false}, finished{false};
+static std::atomic<int> calls{0};
+static std::atomic<int> completedCalls{0};
+static HRESULT WINAPI SlowQuery(QUERY_USER_NOTIFICATION_STATE* value) {
+    ++calls;
+    while (!releaseQuery) Sleep(1);
+    *value = QUNS_RUNNING_D3D_FULL_SCREEN;
+    finished = true;
+    ++completedCalls;
+    return S_OK;
+}
+static void Wait(std::atomic<bool>& flag) {
+    auto deadline = GetTickCount64() + 3000;
+    while (!flag && GetTickCount64() < deadline) Sleep(1);
+    assert(flag);
+}
+static HRESULT WINAPI SlowBin(LPCWSTR, LPSHQUERYRBINFO bin) {
+    ++calls;
+    while (!releaseQuery) Sleep(1);
+    bin->i64NumItems = 2;
+    finished = true;
+    return S_OK;
+}
+int wmain() {
+    {
+        ydesk::ShellNotificationProbe probe(SlowQuery);
+        auto began = GetTickCount64();
+        assert(!probe.Sample());
+        for (int i = 0; i < 1000; ++i) assert(!probe.Sample());
+        assert(GetTickCount64() - began < 100); // a blocked shell query cannot block the UI caller
+        auto deadline = GetTickCount64() + 2000;
+        while (calls == 0 && GetTickCount64() < deadline) Sleep(1);
+        assert(calls == 1);
+        releaseQuery = true; Wait(finished); Sleep(20);
+        assert(probe.Sample());
+        assert(!probe.Sample(GetTickCount64() + 5000)); // stale fullscreen state expires
+        auto completedDeadline = GetTickCount64() + 3000;
+        while (completedCalls < 2 && GetTickCount64() < completedDeadline) Sleep(1);
+        assert(completedCalls == 2);
+    }
+    Sleep(30);
+    releaseQuery = false; finished = false; calls = 0;
+    auto probe = std::make_unique<ydesk::ShellNotificationProbe>(SlowQuery);
+    probe->Sample();
+    auto deadline = GetTickCount64() + 2000;
+    while (calls == 0 && GetTickCount64() < deadline) Sleep(1);
+    assert(calls == 1);
+    auto began = GetTickCount64();
+    probe.reset();
+    assert(GetTickCount64() - began < 100); // shutdown never joins an unresponsive Shell call
+    releaseQuery = true; Wait(finished); Sleep(20);
+    puts("PASS blocked Shell query leaves caller responsive, one query in flight, stale state expires, destruction during query is safe");
+    releaseQuery = false; finished = false; calls = 0;
+    auto bin = std::make_unique<ydesk::RecycleBinProbe>(SlowBin);
+    began = GetTickCount64();
+    for (int i=0;i<1000;++i) assert(bin->Sample()==-1);
+    assert(GetTickCount64()-began<100);
+    deadline = GetTickCount64()+2000;
+    while(calls==0 && GetTickCount64()<deadline) Sleep(1);
+    assert(calls==1);
+    releaseQuery=true; Wait(finished); Sleep(20);
+    assert(bin->Sample()==1);
+    releaseQuery=false; finished=false;
+    bin->Sample(GetTickCount64()+4000);
+    deadline=GetTickCount64()+2000;
+    while(calls<2 && GetTickCount64()<deadline) Sleep(1);
+    assert(calls==2);
+    began=GetTickCount64(); bin.reset();
+    assert(GetTickCount64()-began<100);
+    releaseQuery=true; Wait(finished); Sleep(20);
+    puts("PASS recycle-bin query cannot block window discovery or destruction, one request, cached result");
+}

@@ -1,0 +1,630 @@
+// One lazily-created settings window, using Start's live window backdrop and
+// tinted PanelStyle material. No resident polling or separate web runtime.
+#pragma once
+#include "adaptive_material.h"
+#include "behind_windows.h"
+#include "glass_menu.h"
+#include "launchpad_material.h"
+#include "liquid_glass.h"
+#include "productivity_tools.h"
+#include "settings_model.h"
+#include "text_frost.h"
+#include <windowsx.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ydesk {
+class SettingsPanel {
+public:
+    SettingsPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance)
+        : m_gpu(gpu), m_wallpaper(wallpaper), m_instance(instance), m_model(SettingsPath()) {}
+    ~SettingsPanel() {
+        *m_alive = false;
+        if (m_behind) { m_behind->onChange = {}; m_behind->SetSuspended(true); m_behind->Clear(); }
+        if (m_hwnd) DestroyWindow(m_hwnd);
+    }
+    SettingsPanel(SettingsPanel const&) = delete;
+    SettingsPanel& operator=(SettingsPanel const&) = delete;
+    std::function<void(std::wstring const&)> onChanged;
+    std::function<void()> onRestart, onEditApps, onArrangeTray;
+    HWND Hwnd() const { return m_hwnd; }
+    bool Visible() const { return m_shown; }
+    void Show(std::wstring page = L"") {
+        if (!m_shown) { if (!m_model.Dirty()) m_model.Reload(); m_focus = -1; }
+        if (!page.empty()) {
+            static wchar_t const* pages[] = {L"general", L"appearance", L"dock", L"statusbar", L"tools"};
+            for (int i = 0; i < 5; ++i) if (page == pages[i]) m_page = i;
+        }
+        EnsureWindow();
+        m_previous = GetForegroundWindow() != m_hwnd ? GetForegroundWindow() : m_previous;
+        RefreshProviders();
+        try {
+            Place();
+            m_shown = true;
+            Render();
+        } catch (...) {
+            // A failed first frame must not leave hidden WGC sessions active.
+            m_shown = false;
+            ShowWindow(m_hwnd, SW_HIDE);
+            if (m_behind) m_behind->SetSuspended(true);
+            PostMessageW(m_hwnd, kReleaseBackdrop, 0, 0);
+            throw;
+        }
+        ShowWindow(m_hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(m_hwnd);
+        SetFocus(m_hwnd);
+    }
+    void Hide() {
+        if (!m_shown) return;
+        // Drafts survive programmatic hiding (for example opening a tool).
+        HandBack(m_hwnd, m_previous);
+        m_shown = false;
+        ShowWindow(m_hwnd, SW_HIDE);
+        // Stop copying immediately. Release sessions on our next UI message,
+        // outside any activation/capture callback that initiated Hide().
+        if (m_behind) m_behind->SetSuspended(true);
+        PostMessageW(m_hwnd, kReleaseBackdrop, 0, 0);
+    }
+private:
+#ifdef YDESK_PREVIEW
+    friend struct SettingsPanelLifecycleTest;
+#endif
+    enum class RowKind { Setting, Action, Group, Tool, Note };
+    struct Row {
+        RowKind kind = RowKind::Note;
+        std::wstring id, title, detail;
+        ProductivityTool const* tool = nullptr;
+        std::function<void()> action;
+        float height = 76;
+    };
+    struct Hit {
+        D2D1_RECT_F rect{};
+        std::function<void(int)> activate;
+        float contentY = -1;
+        bool adjustable = false;
+    };
+    static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62;
+    static constexpr float kPad = 20, kTitle = 70, kFooter = 82;
+    Gpu const& m_gpu;
+    WallpaperSource& m_wallpaper;
+    HINSTANCE m_instance{};
+    HWND m_hwnd{}, m_previous{};
+    SettingsModel m_model;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+    std::unique_ptr<BehindWindows> m_behind;
+    std::unique_ptr<LiquidGlass> m_glass;
+    std::unique_ptr<TextFrost> m_frost;
+    winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget m_target{nullptr};
+    wuc::ContainerVisual m_root{nullptr}, m_content{nullptr}, m_body{nullptr};
+    wuc::SpriteVisual m_veil{nullptr};
+    wuc::CompositionRoundedRectangleGeometry m_veilShape{nullptr};
+    FolderRim m_rim;
+    Backdrop m_backdrop;
+    std::vector<Hit> m_hits;
+    std::vector<Row> m_rows;
+    RECT m_window{};
+    float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
+    int m_page = 0, m_toolGroup = 1, m_focus = -1, m_pressed = -1;
+    bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
+    bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
+    unsigned long long m_powerPrivate = 0, m_adapterPrivate = 0;
+    size_t m_powerProcesses = 0, m_adapterProcesses = 0;
+    int m_wheelState = -1, m_folderState = -1;
+    std::wstring m_error, m_providerNotice;
+
+    float Px(float n) const { return n * m_scale; }
+    float BodyH() const { return m_height - kTitle - kFooter; }
+    void EnsureWindow() {
+        if (m_hwnd) return;
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.hInstance = m_instance; wc.lpfnWndProc = StaticProc; wc.lpszClassName = L"YDeskSettings";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+        HWND created = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW, wc.lpszClassName,
+            ToolText(L"YDesk Settings", L"YDesk 设置"), WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, m_instance, this);
+        if (!created) winrt::throw_last_error();
+        // Publish the HWND only after every graphics object and listener exists.
+        // On a device/COM allocation failure, locals release before this guard
+        // destroys the hidden HWND, leaving the next Show free to retry.
+        struct PendingWindow {
+            HWND hwnd;
+            ~PendingWindow() { if (hwnd) DestroyWindow(hwnd); }
+        } pending{created};
+        DWORD corner = 1; DwmSetWindowAttribute(created, 33, &corner, sizeof(corner));
+        auto const& c = m_gpu.Compositor();
+        winrt::com_ptr<interop::ICompositorDesktopInterop> desktop;
+        winrt::check_hresult(winrt::get_unknown(c)->QueryInterface(interop::IID_ICompositorDesktopInterop, desktop.put_void()));
+        winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget target{nullptr};
+        winrt::check_hresult(desktop->CreateDesktopWindowTarget(created, FALSE, winrt::put_abi(target)));
+        auto root = c.CreateContainerVisual(); target.Root(root);
+        auto content = c.CreateContainerVisual(), body = c.CreateContainerVisual();
+        std::weak_ptr<bool> alive = m_alive;
+        auto queue = [this, alive] {
+            auto life = alive.lock();
+            if (life && *life && m_shown && !m_queued) { m_queued = true; PostMessageW(m_hwnd, kRedraw, 0, 0); }
+        };
+        auto behind = std::make_unique<BehindWindows>(m_gpu);
+        behind->SetSuspended(true);
+        behind->onChange = queue;
+        m_wallpaper.Listen(queue);
+        m_target = std::move(target); m_root = std::move(root);
+        m_content = std::move(content); m_body = std::move(body);
+        m_behind = std::move(behind);
+        m_hwnd = created;
+        pending.hwnd = nullptr;
+    }
+    void Place() {
+        if (m_placing) return;
+        m_placing = true;
+        struct Reset { bool& value; ~Reset() { value = false; } } reset{m_placing};
+        bool wasVisible = IsWindowVisible(m_hwnd) != FALSE;
+        if (wasVisible) ShowWindow(m_hwnd, SW_HIDE);
+        POINT cursor{}; GetCursorPos(&cursor);
+        MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi);
+        // Put the HWND on the selected monitor before reading its actual DPI.
+        SetWindowPos(m_hwnd, nullptr, mi.rcWork.left, mi.rcWork.top, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
+        m_scale = std::max(1.0f, GetDpiForWindow(m_hwnd) / 96.0f);
+        m_width = std::min(800.0f, (mi.rcWork.right - mi.rcWork.left) / m_scale - 32);
+        m_height = std::min(660.0f, (mi.rcWork.bottom - mi.rcWork.top) / m_scale - 32);
+        m_nav = m_width < 650 ? 142 : 178;
+        LONG w = static_cast<LONG>(Px(m_width + 2 * kPad)), h = static_cast<LONG>(Px(m_height + 2 * kPad));
+        // Margins are inside the work area as well, above the Dock and below the status bar.
+        w = std::min(w, mi.rcWork.right - mi.rcWork.left);
+        h = std::min(h, mi.rcWork.bottom - mi.rcWork.top);
+        m_width = w / m_scale - 2 * kPad; m_height = h / m_scale - 2 * kPad;
+        LONG x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
+        LONG y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+        m_window = {x, y, x + w, y + h};
+        SetWindowPos(m_hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+        m_root.Size({static_cast<float>(w), static_cast<float>(h)});
+        m_root.Children().RemoveAll();
+        // Match Start exactly: no Apps wallpaper-only override or extra blur.
+        m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaper, m_behind.get(), PanelStyle(30), m_scale);
+        m_root.Children().InsertAtTop(m_glass->Visual());
+        auto const& c = m_gpu.Compositor();
+        m_veil = c.CreateSpriteVisual();
+        m_veilShape = c.CreateRoundedRectangleGeometry();
+        m_veil.Clip(c.CreateGeometricClip(m_veilShape));
+        m_veil.Offset({Px(kPad), Px(kPad), 0});
+        m_veil.Size({Px(m_width), Px(m_height)});
+        m_veilShape.Size({Px(m_width), Px(m_height)});
+        m_veilShape.CornerRadius({Px(30), Px(30)});
+        m_root.Children().InsertAtTop(m_veil);
+        m_rim = {};
+        if (!m_glass->OwnsRim()) {
+            m_rim.Make(c, Px(1.2f));
+            m_rim.Place(Px(kPad), Px(kPad), Px(m_width), Px(m_height), Px(30));
+            m_root.Children().InsertAtTop(m_rim.visual);
+        }
+        m_root.Children().InsertAtTop(m_content);
+        m_frost = std::make_unique<TextFrost>(m_gpu, m_scale);
+        m_content.Offset({Px(kPad), Px(kPad), 0});
+        UpdateBackdrop();
+        m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {x, y}, static_cast<float>(w), 1,
+            x + Px(kPad), y + Px(kPad));
+        if (wasVisible && m_shown) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+    }
+    RECT PanelScreen() const {
+        return {m_window.left + static_cast<LONG>(Px(kPad)), m_window.top + static_cast<LONG>(Px(kPad)),
+            m_window.right - static_cast<LONG>(Px(kPad)), m_window.bottom - static_cast<LONG>(Px(kPad))};
+    }
+    void ApplyMaterial() {
+        // Same solve, veil and text protection as StartPanel::Show; keep the
+        // sampled look stable until this panel is opened/moved again.
+        auto look = SolveGlass(Glass::Tinted, m_backdrop);
+        m_veil.Brush(m_gpu.Compositor().CreateColorBrush(Argb(look.veil)));
+        m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
+        m_glass->SetDepth(look.depth);
+        m_frost->SetAmount(Px(look.frost));
+        m_halo = look.halo;
+    }
+    void UpdateBackdrop() {
+        RECT panel = PanelScreen();
+        // Read only while the settings window is not on the sampled pixels.
+        DwmFlush();
+        m_backdrop = ReadBackdrop(panel);
+        ApplyMaterial();
+        m_behind->SetSuspended(false);
+        m_behind->Update(m_hwnd, {panel.left - 8, panel.top - 8, panel.right + 8, panel.bottom + 8});
+    }
+    void RefreshProviders() {
+        auto directory = PowerToysDirectory();
+        m_powerInstalled = !directory.empty(); m_powerRunning = m_powerInstalled && ToolProcessRunning(directory + L"PowerToys.exe");
+        m_wheelState = BrowserWheelState();
+        DWORD disabled{}, size = sizeof(disabled);
+        m_folderState = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Windhawk\\Engine\\Mods\\explorer-details-better-file-sizes",
+            L"Disabled", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &disabled, &size) == ERROR_SUCCESS ? !disabled : -1;
+        if (!BundledAdapterDirectory().empty()) m_folderState = IntegratedAdapterState(L"explorer-details-better-file-sizes");
+        m_powerPrivate = 0; m_adapterPrivate = 0;
+        auto powers = RuntimeProcesses(directory), adapters = RuntimeProcesses(BundledAdapterDirectory());
+        m_powerProcesses = powers.size(); m_adapterProcesses = adapters.size();
+        for (auto const& p : powers) m_powerPrivate += p.privateBytes;
+        for (auto const& p : adapters) m_adapterPrivate += p.privateBytes;
+        m_windhawkRunning = false;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W entry{sizeof(entry)};
+            if (Process32FirstW(snapshot, &entry)) do {
+                if (!_wcsicmp(entry.szExeFile, L"windhawk.exe")) { m_windhawkRunning = true; break; }
+            } while (Process32NextW(snapshot, &entry));
+            CloseHandle(snapshot);
+        }
+        if (!BundledAdapterDirectory().empty()) m_windhawkRunning = !RuntimeProcesses(BundledAdapterDirectory() + L"windhawk.exe", true).empty();
+    }
+    void Plate(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned color) {
+        auto const& c = m_gpu.Compositor(); auto v = c.CreateSpriteVisual();
+        v.Brush(c.CreateColorBrush(Argb(color)));
+        auto shape = c.CreateRoundedRectangleGeometry(); shape.Size({Px(w), Px(h)}); shape.CornerRadius({Px(r), Px(r)});
+        v.Clip(c.CreateGeometricClip(shape)); v.Offset({Px(x), Px(y), 0}); v.Size({Px(w), Px(h)});
+        root.Children().InsertAtTop(v);
+    }
+    void Text(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, float h,
+              float font = 13, float alpha = 1, bool strong = false) {
+        if (text.empty() || w <= 0 || h <= 0) return;
+        int width = static_cast<int>(std::ceil(Px(w))), height = static_cast<int>(std::ceil(Px(h)));
+        auto surface = m_gpu.NewSurface(width, height);
+        winrt::com_ptr<IDWriteTextFormat> format;
+        if (FAILED(m_gpu.DWrite()->CreateTextFormat(L"Segoe UI Variable Display", nullptr,
+            strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, Px(font), L"", format.put()))) return;
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        winrt::com_ptr<IDWriteTextLayout> layout;
+        if (FAILED(m_gpu.DWrite()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(),
+            static_cast<float>(width), static_cast<float>(height), layout.put()))) return;
+        m_gpu.Paint(surface, [&](ID2D1DeviceContext* dc) {
+            winrt::com_ptr<ID2D1SolidColorBrush> ink; dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, alpha), ink.put());
+            dc->DrawTextLayout({0, 0}, layout.get(), ink.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        });
+        DWRITE_TEXT_METRICS metrics{}; layout->GetMetrics(&metrics);
+        Gpu::MarkInk(surface, 0, 0, std::min(Px(w), metrics.width), std::min(Px(h), metrics.height));
+        auto v = m_gpu.Compositor().CreateSpriteVisual(); v.Brush(m_gpu.Compositor().CreateSurfaceBrush(surface));
+        v.Size({static_cast<float>(width), static_cast<float>(height)}); v.Offset({Px(x), Px(y), 0});
+        SetTextHalo(v, m_halo, Px(5));
+        root.Children().InsertAtTop(v); m_frost->Under(v);
+    }
+    void Button(wuc::ContainerVisual const& root, std::wstring const& title, float x, float y, float w,
+                std::function<void(int)> action, float hitY, float contentY = -1, bool selected = false, bool enabled = true) {
+        int index = static_cast<int>(m_hits.size());
+        Plate(root, x, y, w, 32, 12, !enabled ? 0x12FFFFFF : index == m_focus ? 0x6AFFFFFF : selected ? 0x46FFFFFF : 0x25FFFFFF);
+        Text(root, title, x + 11, y + 7, w - 20, 24, 12.5f, enabled ? 1 : 0.55f, selected);
+        if (enabled) m_hits.push_back({{x, hitY, x + w, hitY + 32}, std::move(action), contentY});
+    }
+    static wchar_t const* PageName(int page) {
+        switch (page) {
+        case 0: return ToolText(L"General", L"常规");
+        case 1: return ToolText(L"Appearance", L"外观");
+        case 2: return ToolText(L"Dock & Apps", L"Dock 与应用");
+        case 3: return ToolText(L"Status bar", L"状态栏");
+        case 4: return ToolText(L"Tools", L"工具");
+        default: return ToolText(L"Runtime", L"运行管理");
+        }
+    }
+    void Setting(wchar_t const* id, wchar_t const* en, wchar_t const* zh, wchar_t const* detailEn, wchar_t const* detailZh) {
+        m_rows.push_back({RowKind::Setting, id, ToolText(en, zh), ToolText(detailEn, detailZh)});
+    }
+    void Action(std::wstring title, std::wstring detail, std::function<void()> action, float height = 76) {
+        m_rows.push_back({RowKind::Action, L"", std::move(title), std::move(detail), nullptr, std::move(action), height});
+    }
+    void Note(std::wstring title, std::wstring detail, float height = 88) {
+        m_rows.push_back({RowKind::Note, L"", std::move(title), std::move(detail), nullptr, {}, height});
+    }
+    std::wstring ProviderStatus(int enabled) const {
+        if (enabled < 0) return ToolText(L"Module not installed", L"未安装模块");
+        return std::wstring(enabled ? ToolText(L"Enabled", L"已启用") : ToolText(L"Disabled", L"已关闭")) + L" · " +
+            (m_windhawkRunning ? ToolText(L"Adapter runtime running", L"适配运行组件正在运行") : ToolText(L"Adapter runtime stopped", L"适配运行组件已停止"));
+    }
+    void Rows() {
+        m_rows.clear();
+        switch (m_page) {
+        case 0:
+            Setting(L"ui.language", L"Language", L"语言", L"Changes interface language after restarting YDesk.", L"重启 YDesk 后更换界面语言。");
+            Setting(L"start.own", L"YDesk Start menu", L"YDesk 开始菜单", L"Use YDesk's Start experience for the Windows key.", L"使用 YDesk 开始菜单响应 Win 键。");
+            Setting(L"desktop.cover", L"Hide Windows taskbar", L"隐藏 Windows 任务栏", L"Use the YDesk Dock while YDesk runs. Restarts YDesk to apply; desktop files stay in place.", L"运行 YDesk 时使用其 Dock，重启 YDesk 后生效。桌面文件保留原位。");
+            Note(ToolText(L"Changes stay under your control", L"设置由你掌握"), ToolText(L"Apply saves only your changed preferences. Options marked Restart take effect after YDesk restarts.", L"应用仅保存你修改的项目。标有“重启”的项目会在重启 YDesk 后生效。"));
+            break;
+        case 1:
+            Setting(L"glass.mode", L"Glass tone", L"玻璃明暗", L"Automatic, light or dark. Updates the current YDesk material.", L"自动、浅色或深色，应用后更新 YDesk 材质。");
+            Setting(L"glass.strength", L"Material strength", L"材质强度", L"0–200%. Use Left / Right to adjust in 5% steps.", L"0–200%，使用左右方向键每次调整 5%。");
+            Setting(L"glass.adaptive", L"Adaptive contrast", L"自适应对比度", L"Adapt the existing jelly material to the background.", L"让现有果冻材质根据背景调整对比度。");
+            Setting(L"glass.rainbow", L"Edge color", L"边缘色散", L"0–300%. Use Left / Right to adjust in 5% steps.", L"0–300%，使用左右方向键每次调整 5%。");
+            Setting(L"skin.quicksettings", L"Quick Settings skin", L"快捷设置材质", L"Keep the current setting unless you want to change the native panel skin.", L"保留当前设置；仅在需要更换原生快捷面板材质时调整。");
+            break;
+        case 2:
+            Setting(L"dock.maximized", L"When an app is maximized", L"应用最大化时", L"Keep the Dock size or use the compact Dock.", L"保持 Dock 大小，或使用紧凑尺寸。");
+            Action(ToolText(L"Arrange Apps", L"整理 Apps"), ToolText(L"Open Apps to move items, edit collections and change collection size.", L"打开 Apps，移动应用、编辑收纳盒并调整收纳盒大小。"), [this] {
+                if (!ConfirmDraft()) return; Hide(); if (onEditApps) onEditApps();
+            });
+            Note(ToolText(L"App windows", L"应用窗口"), ToolText(L"Dock keeps window restore size and cycles through an app's windows. Minimize to tray is available on running apps' right-click menus.", L"Dock 保留窗口恢复尺寸，并按顺序切换应用窗口。运行中应用的右键菜单提供“缩小到托盘”。"), 106);
+            break;
+        case 3:
+            Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the full top bar. When off, the small left menu remains available.", L"显示完整顶部状态栏；关闭后仍保留左侧简易菜单。");
+            Setting(L"statusbar.reserve", L"Reserve space for status bar", L"为状态栏预留空间", L"Keep maximized windows below the top bar.", L"让最大化窗口保持在顶部状态栏下方。");
+            Setting(L"statusbar.tray", L"Show tray apps", L"显示托盘应用", L"Keep native application tray functions available in YDesk.", L"在 YDesk 中保留应用原有的托盘功能。");
+            Action(ToolText(L"Arrange tray icons", L"整理托盘图标"), ToolText(L"Open the tray grid. Right-click icons to pin or unpin, and drag to reorder.", L"打开托盘网格，右键固定或取消固定图标，拖动调整顺序。"), [this] { if (onArrangeTray) onArrangeTray(); });
+            break;
+        case 4: BuildTools(); break;
+        default: BuildTools(); break;
+        }
+    }
+    void BuildTools() {
+        Note(ToolText(L"Integrated tools", L"便捷操作"), BundledPowerToysDirectory().empty() ?
+            ToolText(L"The installed providers supply these tools. Runtime management appears on the Runtime page.", L"当前由已安装的原组件提供功能，可在“运行管理”查看接入状态。") :
+            ToolText(L"Original tool implementations are included in YDesk. Runtime shows which copy is running and lets you take over an existing instance.", L"YDesk 已携带原功能实现。在“运行管理”查看实际运行归属并接管已有实例。"), 104);
+        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
+        Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
+            ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
+            ToolText(L"Installed · process stopped · opening a tool may start PowerToys", L"已安装 · 进程未运行 · 打开工具可能启动 PowerToys"), [] { LaunchProductivityTool(L"settings", true); });
+        Action(ToolText(L"Browser tab wheel", L"浏览器标签栏滚轮"), ProviderStatus(m_wheelState) + L"\n" + (m_providerNotice.empty() ?
+            (BundledAdapterDirectory().empty() ? ToolText(L"Uses the separately installed module.", L"使用独立安装的模块。") : ToolText(L"Included adapter. Complete an action, then refresh status.", L"内置适配。操作完成后刷新状态。")) : m_providerNotice), [this] {
+            RequestBrowserWheelEnabled(BrowserWheelState() != 1);
+            m_providerNotice = ToolText(L"After any permission prompt, refresh status below.", L"若弹出权限提示，请处理后点击下方“刷新状态”。");
+            RefreshProviders(); Render();
+        }, 96);
+        m_rows.back().id = L"browser-wheel";
+        Action(ToolText(L"Folder sizes", L"文件夹大小显示"), ProviderStatus(m_folderState) + L"\n" + ToolText(L"Configure selected adapters on the Runtime page.", L"在“运行管理”中配置选中的适配组件。"), [this] { if (!BundledAdapterDirectory().empty()) { m_page = 5; m_scroll = 0; Render(); } else OpenWindhawk(); }, 90);
+        for (int group = 1; group <= 4; ++group) {
+            wchar_t const* name = group == 1 ? ToolText(L"Text & clipboard", L"文字与剪贴板") : group == 2 ? ToolText(L"Windows & mouse", L"窗口与鼠标") :
+                group == 3 ? ToolText(L"Files", L"文件") : ToolText(L"System", L"系统");
+            m_rows.push_back({RowKind::Group, std::to_wstring(group), name, L"", nullptr, [this, group] { m_toolGroup = m_toolGroup == group ? 0 : group; Render(); }, 48});
+            if (m_toolGroup != group) continue;
+            for (auto const& tool : kProductivityTools) if (tool.group == group) {
+                m_rows.push_back({RowKind::Tool, tool.id, ToolText(tool.en, tool.zh),
+                    BundledPowerToysDirectory().empty() ? ToolText(L"External runtime", L"外部运行组件") : ToolText(L"Included original implementation", L"内置原版功能实现"), &tool, {}, 84});
+            }
+        }
+        Action(ToolText(L"Refresh provider status", L"刷新提供程序状态"), ToolText(L"Checks installation and process state when requested; no background polling.", L"按需检查安装和运行状态，不在后台持续轮询。"), [this] { m_providerNotice.clear(); RefreshProviders(); Render(); });
+    }
+    void BuildRuntime() {
+        bool bundled = !BundledPowerToysDirectory().empty();
+        Note(ToolText(L"YDesk runtime control", L"YDesk 运行管理"), bundled ?
+            ToolText(L"Original feature implementations are bundled. Start, stop and resource readings below use exact program paths.", L"原功能实现已放入 YDesk。以下启停与资源统计按实际程序路径识别。") :
+            ToolText(L"Integrated runtime files are not present beside this YDesk executable.", L"当前 YDesk 程序目录还没有接入运行组件。"), 100);
+        Setting(L"runtime.manage", L"Start and stop with YDesk", L"随 YDesk 启停", L"Starts the included productivity runner and enabled adapters; graceful shutdown on YDesk exit. Requires integrated runtime files.", L"启动内置效率组件与已启用适配；退出时正常停止组件。需要程序目录中的运行文件。");
+        auto memory = [](unsigned long long bytes) { return std::to_wstring((bytes + 524288) / 1048576) + L" MB"; };
+        Note(ToolText(L"Productivity runtime", L"效率运行组件"), std::wstring(m_powerRunning ? ToolText(L"Running", L"正在运行") : ToolText(L"Stopped", L"已停止")) +
+            L" · " + std::to_wstring(m_powerProcesses) + ToolText(L" processes · private memory ", L" 个进程 · 专用内存 ") + memory(m_powerPrivate) +
+            L"\n" + (bundled ? ToolText(L"Program location: YDesk/Runtimes/PowerToys", L"程序位置：YDesk/Runtimes/PowerToys") : ToolText(L"Program location: external installation", L"程序位置：独立安装目录")), 108);
+        if (bundled) {
+            Action(ToolText(L"Take over productivity runtime", L"接管效率运行组件"), ToolText(L"Gracefully stop the separately installed runner and start the included original runner. Tool settings are retained.", L"正常停止独立安装的运行组件，再启动 YDesk 内的原运行组件，保留功能设置。"), [] { LaunchIntegratedAction(L"takeover-power"); }, 96);
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Take over", L"接管"));
+            Action(ToolText(L"Start productivity runtime", L"启动效率运行组件"), ToolText(L"Uses YDesk's included copy. A separate running copy must be taken over first.", L"使用 YDesk 内的组件；已有独立实例时先接管。"), [] { LaunchIntegratedAction(L"start-power"); });
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Start", L"启动"));
+            Action(ToolText(L"Stop productivity runtime", L"停止效率运行组件"), ToolText(L"Uses the original runner's exit mechanism; does not terminate processes by name.", L"使用原运行组件的退出机制，不按程序名称强制结束进程。"), [] { LaunchIntegratedAction(L"stop-power"); });
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Stop", L"停止"));
+        }
+        Note(ToolText(L"Optional adapters", L"可选适配"), std::to_wstring(m_adapterProcesses) + ToolText(L" processes · private memory ", L" 个进程 · 专用内存 ") + memory(m_adapterPrivate) +
+            L"\n" + ToolText(L"Browser and Explorer host memory is not included in this process reading.", L"此处的进程统计不包含浏览器和 Explorer 宿主本身的内存。"), 94);
+        if (!BundledAdapterDirectory().empty()) {
+            wchar_t const* namesEn[] = {L"Browser tab wheel", L"Explorer folder sizes", L"Control Center", L"Top taskbar positioning", L"Start menu styling", L"Taskbar styling"};
+            wchar_t const* namesZh[] = {L"标签栏滚轮切换", L"资源管理器文件夹大小", L"控制中心", L"顶部任务栏定位", L"开始菜单样式", L"任务栏样式"};
+            for (size_t i = 0; i < std::size(kIntegratedAdapterIds); ++i) {
+                std::wstring id = kIntegratedAdapterIds[i];
+                int state = IntegratedAdapterState(id);
+                Action(ToolText(namesEn[i], namesZh[i]), ProviderStatus(state), [this, id] {
+                    auto action = std::wstring(IntegratedAdapterState(id) == 1 ? L"disable:" : L"enable:") + id;
+                    LaunchIntegratedAction(action.c_str());
+                    m_providerNotice = ToolText(L"Action submitted. Refresh after completion.", L"操作已提交，完成后刷新状态。");
+                });
+                m_rows.back().id = L"button:" + std::wstring(state == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用"));
+            }
+            Action(ToolText(L"Start adapters", L"启动适配组件"), ToolText(L"Runs the portable engine with only the selected module files.", L"运行便携引擎，只携带选中的模块文件。"), [] { LaunchIntegratedAction(L"start-adapters"); });
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Start", L"启动"));
+            Action(ToolText(L"Stop adapters", L"停止适配组件"), ToolText(L"Asks the included engine to exit and unload its own modules.", L"让内置引擎正常退出并卸载自己的模块。"), [] { LaunchIntegratedAction(L"stop-adapters"); });
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Stop", L"停止"));
+        }
+        Action(ToolText(L"Refresh runtime status", L"刷新运行状态"), ToolText(L"Read current processes and settings. No resident status polling.", L"读取当前进程和设置，不在后台持续轮询。"), [this] { if (!m_model.Dirty()) m_model.Reload(); RefreshProviders(); Render(); });
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Refresh", L"刷新"));
+    }
+    void OpenWindhawk() {
+        // Launch only the already-installed application, never modify its
+        // preferences from this settings page.
+        wchar_t folder[MAX_PATH]{};
+        if (!SHGetSpecialFolderPathW(nullptr, folder, CSIDL_PROGRAM_FILES, FALSE)) return;
+        std::wstring exe = std::wstring(folder) + L"\\Windhawk\\windhawk.exe";
+        if (!ToolFileExists(exe) || reinterpret_cast<INT_PTR>(ShellExecuteW(m_hwnd, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            ProductivityError(L"Open Windhawk from its installed shortcut to configure this module.", L"请从已安装的 Windhawk 快捷方式打开并配置此模块。");
+    }
+    std::wstring ValueLabel(std::wstring const& id) const {
+        auto value = m_model.Value(id);
+        if (id == L"glass.mode") return value == L"1" ? ToolText(L"Light", L"浅色") : value == L"2" ? ToolText(L"Dark", L"深色") : ToolText(L"Automatic", L"自动");
+        if (id == L"ui.language") return value == L"zh-CN" ? L"简体中文" : L"English";
+        if (id == L"dock.maximized") return value == L"keep" ? ToolText(L"Keep size", L"保持大小") : ToolText(L"Compact", L"紧凑");
+        if (id == L"glass.strength" || id == L"glass.rainbow") return value + L" %";
+        return value == L"0" ? ToolText(L"Off", L"关") : ToolText(L"On", L"开");
+    }
+    void Change(std::wstring const& id, int direction) {
+        auto value = m_model.Value(id);
+        if (id == L"glass.mode") value = std::to_wstring(((_wtoi(value.c_str()) % 3) + (direction < 0 ? 2 : 1)) % 3);
+        else if (id == L"ui.language") value = value == L"zh-CN" ? L"en-US" : L"zh-CN";
+        else if (id == L"dock.maximized") value = value == L"shrink" ? L"keep" : L"shrink";
+        else if (id == L"glass.strength" || id == L"glass.rainbow") value = std::to_wstring(std::clamp(_wtoi(value.c_str()) + (direction < 0 ? -5 : 5), 0, id == L"glass.strength" ? 200 : 300));
+        else value = value == L"0" ? L"1" : L"0";
+        m_model.Set(id, value); m_error.clear(); Render();
+    }
+    void Render() {
+        if (!m_hwnd || !m_glass || m_rendering) return;
+        m_rendering = true;
+        struct Reset { bool& value; ~Reset() { value = false; } } reset{m_rendering};
+        m_frost->Reset(); m_content.Children().RemoveAll(); m_body.Children().RemoveAll(); m_hits.clear();
+        Plate(m_content, 12, 64, m_nav - 14, m_height - 80, 20, 0x12FFFFFF);
+        Text(m_content, ToolText(L"YDesk Settings", L"YDesk 设置"), 24, 20, m_width - 100, 30, 22, 1, true);
+        Button(m_content, L"×", m_width - 52, 16, 34, [this](int) { RequestClose(); }, 16);
+        for (int i = 0; i < 5; ++i) Button(m_content, PageName(i), 22, 78.0f + i * 43, m_nav - 34,
+            [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, 78.0f + i * 43, -1, i == m_page);
+        Text(m_content, ToolText(L"Tab to navigate\nEnter to change\nEsc to close", L"Tab 切换项目\nEnter 调整\nEsc 关闭"), 26, m_height - 94, m_nav - 38, 65, 11, 0.75f);
+        Rows(); m_contentHeight = 0; for (auto const& row : m_rows) m_contentHeight += row.height;
+        m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - BodyH()));
+        m_body.Offset({Px(m_nav + 14), Px(kTitle), 0}); m_body.Size({Px(m_width - m_nav - 34), Px(BodyH())});
+        m_body.Clip(m_gpu.Compositor().CreateInsetClip()); m_content.Children().InsertAtTop(m_body);
+        float y = 0, width = m_width - m_nav - 34;
+        // Body actions retain a deterministic tab order even outside the viewport.
+        // Visuals are built only for visible rows, keeping the tools page small.
+        for (auto const& row : m_rows) {
+            bool visible = y + row.height > m_scroll && y < m_scroll + BodyH();
+            float at = y - m_scroll;
+            float controlW = std::min(118.0f, width * 0.3f);
+            if (visible) {
+                Plate(m_body, 0, at, width, row.height - 8, 16, row.kind == RowKind::Group ? 0x20FFFFFF : 0x0FFFFFFF);
+                float titleWidth = row.kind == RowKind::Note || row.kind == RowKind::Tool ? width - 24 : width - controlW - 34;
+                Text(m_body, row.title, 14, at + 10, titleWidth, 26, 13.5f, 1, true);
+                if (!row.detail.empty()) Text(m_body, row.detail, 14, at + 36, width - 28, row.height - 43, 11.5f, 0.9f);
+            }
+            auto actionButton = [&](std::wstring text, float x, float localY, float w, std::function<void(int)> action, bool adjustable = false) {
+                int index = static_cast<int>(m_hits.size());
+                if (visible) {
+                    Plate(m_body, x, at + localY, w, 28, 10, index == m_focus ? 0x6AFFFFFF : 0x2DFFFFFF);
+                    Text(m_body, text, x + 8, at + localY + 5, w - 14, 24, 12);
+                }
+                m_hits.push_back({{m_nav + 14 + x, kTitle + at + localY, m_nav + 14 + x + w, kTitle + at + localY + 28}, std::move(action), y, adjustable});
+            };
+            if (row.kind == RowKind::Setting) {
+                auto id = row.id;
+                actionButton(ValueLabel(id), width - controlW - 12, 8, controlW, [this, id](int d) { Change(id, d); }, true);
+                if (visible && FindYDeskSetting(id)->restart) Text(m_body, ToolText(L"Restart", L"重启"), width - 60, at + row.height - 22, 52, 16, 9.5f, 0.7f);
+            } else if (row.kind == RowKind::Action || row.kind == RowKind::Group) {
+                auto action = row.action;
+                actionButton(row.id.starts_with(L"button:") ? row.id.substr(7) : row.kind == RowKind::Group ? (m_toolGroup == _wtoi(row.id.c_str()) ? L"−" : L"+") : row.id == L"browser-wheel" ?
+                    (m_wheelState == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用")) : ToolText(L"Open", L"打开"),
+                    width - controlW - 12, 8, controlW, [action](int) { action(); });
+            } else if (row.kind == RowKind::Tool) {
+                auto tool = row.tool;
+                // Keep native shortcut/file-selection semantics intact: the helper
+                // opens that provider's established entry point.
+                actionButton(ToolText(L"Settings", L"设置"), width - 90, 42, 78, [tool](int) { LaunchProductivityTool(tool->id, true); });
+                if (tool->event) actionButton(ToolText(L"Open", L"打开"), width - 176, 42, 78, [this, tool](int) { Hide(); LaunchProductivityTool(tool->id); });
+            }
+            y += row.height;
+        }
+        if (m_contentHeight > BodyH()) {
+            float thumb = std::max(22.0f, BodyH() * BodyH() / m_contentHeight);
+            Plate(m_content, m_width - 12, kTitle + (BodyH() - thumb) * m_scroll / (m_contentHeight - BodyH()), 3, thumb, 1.5f, 0x80FFFFFF);
+        }
+        float footerY = m_height - kFooter + 12;
+        std::wstring status = !m_error.empty() ? m_error : m_restartPending ? ToolText(L"Saved. Restart YDesk to apply remaining changes.", L"已保存。重启 YDesk 后应用其余更改。") :
+            m_model.Dirty() ? (m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some require restart", L"更改未保存 · 部分项目需要重启") : ToolText(L"Unsaved changes", L"更改未保存")) : ToolText(L"All changes saved", L"所有更改已保存");
+        Text(m_content, status, m_nav + 20, footerY, m_width - m_nav - 40, 22, 11.5f);
+        Button(m_content, ToolText(L"Discard", L"撤销"), m_nav + 20, footerY + 28, 86,
+            [this](int) { m_model.Discard(); m_error.clear(); Render(); }, footerY + 28, -1, false, m_model.Dirty());
+        Button(m_content, ToolText(L"Apply", L"应用"), m_nav + 114, footerY + 28, 86,
+            [this](int) { Apply(); }, footerY + 28, -1, true, m_model.Dirty());
+        if (m_restartPending) Button(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), m_width - 142, footerY + 28, 124,
+            [this](int) { if (ConfirmDraft() && onRestart) onRestart(); }, footerY + 28);
+        if (m_focus >= static_cast<int>(m_hits.size())) m_focus = -1;
+    }
+    bool Apply() {
+        bool restart = m_model.RestartNeeded();
+        std::vector<std::wstring> changed; DWORD error{};
+        if (!m_model.Save(changed, error)) {
+            m_error = error == ERROR_SHARING_VIOLATION ? ToolText(L"Settings changed elsewhere. Close and reopen before retrying.", L"设置已在别处更改，请关闭后重新打开再试。") :
+                ToolText(L"Could not save settings. Your current preferences are unchanged.", L"无法保存设置，当前偏好保持不变。");
+            Render(); return false;
+        }
+        m_restartPending = m_restartPending || restart;
+        for (auto const& id : changed) {
+            if (id == L"glass.mode") {
+                SetGlassMode(CurrentGlassMode());
+                ApplyMaterial();
+                m_glass->Redraw();
+            }
+            if (onChanged) onChanged(id);
+        }
+        m_error.clear(); Render(); return true;
+    }
+    bool ConfirmDraft() {
+        if (!m_model.Dirty()) return true;
+        int choice = MessageBoxW(m_hwnd, ToolText(L"Apply your changes before closing?", L"关闭前应用更改吗？"),
+            L"YDesk", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (choice == IDCANCEL) return false;
+        if (choice == IDYES) return Apply();
+        m_model.Discard(); return true;
+    }
+    void RequestClose() { if (ConfirmDraft()) Hide(); }
+    int HitAt(float x, float y) const {
+        for (int i = 0; i < static_cast<int>(m_hits.size()); ++i) {
+            auto const& hit = m_hits[i];
+            if (hit.contentY >= 0 && (y < kTitle || y > kTitle + BodyH())) continue;
+            if (x >= hit.rect.left && x <= hit.rect.right && y >= hit.rect.top && y <= hit.rect.bottom) return i;
+        }
+        return -1;
+    }
+    void Activate(int index, int direction = 1) {
+        if (index < 0 || index >= static_cast<int>(m_hits.size())) return;
+        auto action = m_hits[index].activate; action(direction);
+    }
+    void FocusStep(int direction) {
+        int count = static_cast<int>(m_hits.size()); if (!count) return;
+        m_focus = m_focus < 0 ? (direction < 0 ? count - 1 : 0) : (m_focus + direction + count) % count;
+        auto const& hit = m_hits[m_focus];
+        if (hit.contentY >= 0) {
+            if (hit.rect.top < kTitle) m_scroll = hit.contentY;
+            else if (hit.rect.bottom > kTitle + BodyH()) m_scroll += hit.rect.bottom - kTitle - BodyH() + 8;
+        }
+        Render();
+    }
+    static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto self = reinterpret_cast<SettingsPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) { self = static_cast<SettingsPanel*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams); SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); }
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        try { return self->Proc(hwnd, msg, wp, lp); }
+        catch (winrt::hresult_error const& e) { Log(L"Settings panel error: %08X", static_cast<unsigned>(e.code())); return 0; }
+        catch (...) { Log(L"Settings panel error"); return 0; }
+    }
+    LRESULT Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: { PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); return 0; }
+        case WM_CLOSE: RequestClose(); return 0;
+        case WM_GETDLGCODE: return DLGC_WANTALLKEYS;
+        case WM_NCHITTEST: {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(hwnd, &p);
+            float x = p.x / m_scale - kPad, y = p.y / m_scale - kPad;
+            if (x < 0 || y < 0 || x >= m_width || y >= m_height) return HTTRANSPARENT;
+            if (y < 58 && x < m_width - 66) return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_EXITSIZEMOVE: {
+            GetWindowRect(hwnd, &m_window);
+            if (m_shown) {
+                ShowWindow(hwnd, SW_HIDE);
+                UpdateBackdrop();
+                Render();
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            if (m_glass) m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {m_window.left, m_window.top},
+                static_cast<float>(m_window.right - m_window.left), 1, m_window.left + Px(kPad), m_window.top + Px(kPad));
+            return 0;
+        }
+        case WM_DPICHANGED:
+            if (m_shown && !m_rendering && !m_placing) { Place(); Render(); } return 0;
+        case WM_DISPLAYCHANGE: if (m_shown && !m_placing) { Place(); Render(); } return 0;
+        case WM_LBUTTONDOWN:
+            m_pressed = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad);
+            if (m_pressed >= 0) { m_focus = m_pressed; SetCapture(hwnd); Render(); } return 0;
+        case WM_LBUTTONUP: {
+            int hit = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad), pressed = m_pressed;
+            m_pressed = -1; if (GetCapture() == hwnd) ReleaseCapture(); if (hit == pressed) Activate(hit); return 0;
+        }
+        case WM_CAPTURECHANGED: m_pressed = -1; return 0;
+        case WM_MOUSEWHEEL: m_scroll -= GET_WHEEL_DELTA_WPARAM(wp) / 120.0f * 80; Render(); return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { RequestClose(); return 0; }
+            if (wp == VK_TAB) { FocusStep(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); return 0; }
+            if (wp == VK_DOWN || wp == VK_UP) { FocusStep(wp == VK_UP ? -1 : 1); return 0; }
+            if (wp == VK_RETURN || wp == VK_SPACE) { Activate(m_focus); return 0; }
+            if (wp == VK_LEFT || wp == VK_RIGHT) {
+                if (m_focus >= 0 && m_focus < static_cast<int>(m_hits.size()) && m_hits[m_focus].adjustable)
+                    Activate(m_focus, wp == VK_LEFT ? -1 : 1);
+                return 0;
+            }
+            if (wp == VK_NEXT || wp == VK_PRIOR) { m_scroll += (wp == VK_NEXT ? 1 : -1) * BodyH() * .8f; Render(); return 0; }
+            if (wp == 'S' && GetKeyState(VK_CONTROL) < 0) { Apply(); return 0; }
+            break;
+        case kRedraw: m_queued = false; if (m_shown && m_glass) m_glass->Redraw(); return 0;
+        case kReleaseBackdrop: if (!m_shown && m_behind) m_behind->Clear(); return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+};
+} // namespace ydesk

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "studio-reference",
+      "runtimeExecutable": "C:\\Users\\JCLXJ\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+      "runtimeArgs": ["-I", "tools/diagnostics/studio_reference_server.py", "--source", ".local/studio-src-2026-11-08", "--output", ".local/studio-refine-2026-11-08/reference", "--port", "8143"],
+      "port": 8143
+    }
+  ]
+}

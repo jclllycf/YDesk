@@ -1,0 +1,14 @@
+本地项目 **Y Windows Desktop Customization** 需要根据用户刚确认的新方向重新规划 M1，使用当前 Codex Desktop UI 项目会话即可，**不使用 Codex CLI**。
+
+请先读取项目根目录的 `SCOPE_DECISION_2026-11-01.md`、`PROJECT_BRAIN.md`、`TASK_BOOK.md`、`PRODUCT_VISION.md`、`ARCHITECTURE_OPTIONS.md`、`ROADMAP.md`、`AGENTS.md`，再读取 `RESEARCH/CODEX_M0_RESEARCH_2026-11-01.md`、`RESEARCH/M1_POC_PLAN.md`、`RESEARCH/DECISION_LOG.md`。注意历史 M0 文档是研究快照，新的用户范围决定优先。
+
+新目标：**先做完整桌面体验**，包括漂亮透明的浮动 Dock、GlassBoard 风格 All Apps 启动台、清爽桌面操作逻辑、可选音乐与时钟玻璃卡片；PowerToys 选用好用的功能并通过统一管理器接入；未来一个安装入口可以编排多个独立模块，并能回滚。当前**冻结 Chrome、Explorer、Start/通知/Settings 外观改造**。Windhawk 仅是可选技术，不是主架构前提。
+
+请认真评估两条技术路线：
+A. 完全原创的 WinUI 3（必要时 WPF/Win32）Dock + Launchpad + 可选 WidgetHost，不依赖 Windhawk；
+B. 自研 Launchpad/WidgetHost + 可选 Windhawk 任务栏 Dock 适配。
+不要把 WinUI 3 自绘窗口误认为 Windows 内部 Shell 修改；比较各自的窗口覆盖、全屏、原生任务栏冲突、托盘、点击/窗口切换、启动、资源、更新与可恢复成本。还要提出一个不依赖第三方代码复制、可在普通用户电脑运行的多模块安装器方案；检测已有 PowerToys，未安装时只能经用户明确选择下载官方依赖并核验。
+
+请在**项目目录内**生成新的 `PLANS/M1_RESCOPED_PLAN.md`，明确可交互的第一版界面、最小用户旅程、模块目录/IPC、WinUI3/WPF比选、可选小组件的早期展示、验收步骤、合理退出门槛及 M2/M3 打包路线。用户非常重视视觉效果，请首轮就规定布局及主题 Token，逻辑/视觉分层，中英国际化；但用户本人做视觉验收，不进行自动审美循环。
+
+本轮只修订计划和必要项目文档，**不安装/升级任何程序，不更改当前 Windows、Windhawk、GlassBoard、Wallpaper Engine、PowerToys 和桌面图标，也不执行产品代码或注入**。完成后汇报：新旧 M1 计划具体变化、是否真的值得依赖 Windhawk、需要用户决定的关键取舍、实际文件清单及 Git 状态。

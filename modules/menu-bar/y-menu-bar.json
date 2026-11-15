@@ -1,0 +1,1254 @@
+{
+  "comment": "YDesk status-only top bar and bottom Dock. Native Start search retained. Glass is WindhawkBlur (not optical refraction), as clear as the Dock; accents follow Windows' accent (taken from the wallpaper). Tray, Quick Settings and notifications at the top; notifications stack from the top.",
+  "taskbarOnTop": {
+    "taskbarLocation": "top",
+    "taskbarLocationSecondary": "sameAsPrimary",
+    "runningIndicatorsOnTop": 0,
+    "startMenuAnimationAdjust": 0,
+    "useNativeTaskbar": 1
+  },
+  "taskbarOnTopExcludeCustom": "StartMenuExperienceHost.exe|SearchHost.exe",
+  "taskbarHeight": {
+    "TaskbarHeight": 30,
+    "IconSize": 20,
+    "TaskbarButtonWidth": 32,
+    "IconSizeSmall": 16,
+    "TaskbarButtonWidthSmall": 32
+  },
+  "clock": {
+    "ShowSeconds": 0,
+    "TimeFormat": "h':'mm tt",
+    "DateFormat": "ddd MMM d",
+    "WeekdayFormat": "ddd",
+    "TopLine": "%date%   %time%",
+    "BottomLine": "",
+    "MiddleLine": "",
+    "TooltipLine": "",
+    "TooltipLineMode": "append",
+    "MaxWidth": 0,
+    "TextSpacing": 0
+  },
+  "styler": {
+    "theme": "",
+    "xamlDiagnosticsHandling": "alert",
+    "clickThroughTaskbar": 0,
+    "controlStyles": [
+      {
+        "target": "Grid",
+        "styles": [
+          "RequestedTheme=2"
+        ]
+      },
+      {
+        "target": "Microsoft.UI.Xaml.Controls.ItemsRepeater#TaskbarFrameRepeater",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "Taskbar.ExperienceToggleButton#LaunchListButton[AutomationProperties.AutomationId=StartButton]",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "Taskbar.ExperienceToggleButton",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "Taskbar.SearchBoxButton",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "Taskbar.AugmentedEntryPointButton",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "SystemTray.NotificationAreaOverflow > Grid#OverflowRootGrid > Border#OverflowFlyoutBackgroundBorder",
+        "styles": [
+          "Background:=$Background",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=30",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "Rectangle#BackgroundFill",
+        "styles": [
+          "Fill=Transparent"
+        ]
+      },
+      {
+        "target": "Rectangle#BackgroundStroke",
+        "styles": [
+          "Fill=Transparent"
+        ]
+      },
+      {
+        "target": "Rectangle#ScreenEdgeStroke",
+        "styles": [
+          "Fill=Transparent"
+        ]
+      },
+      {
+        "target": "SystemTray.Stack#ShowDesktopStack",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "TextBlock#DateInnerTextBlock",
+        "styles": [
+          "Visibility=Collapsed"
+        ],
+        "needs": "clock"
+      },
+      {
+        "target": "StackPanel#DateTimeStackPanel",
+        "styles": [
+          "VerticalAlignment=Center"
+        ],
+        "needs": "clock"
+      },
+      {
+        "target": "MenuFlyoutPresenter > Border",
+        "styles": [
+          "Background:=$Background",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "MenuFlyoutPresenter",
+        "styles": [
+          "Background:=Transparent",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid",
+        "styles": [
+          "Background:=$Background",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid > Grid",
+        "styles": [
+          "Background:=Transparent"
+        ]
+      },
+      {
+        "target": "SystemTray.NotificationAreaOverflow > Grid#OverflowRootGrid",
+        "styles": [
+          "Background:=Transparent",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter",
+        "styles": [
+          "Background:=Transparent",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl",
+        "styles": [
+          "Background:=Transparent",
+          "BorderThickness=0",
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "MenuFlyoutPresenter",
+        "styles": [
+          "Shadow:="
+        ]
+      },
+      {
+        "target": "Taskbar.TaskListButton",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      }
+    ],
+    "styleConstants": [
+      "ElementBackground2=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop2}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom2}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.45\" /><GradientStop Color=\"{ThemeResource YGlassEdgeBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementBorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderThickness=1",
+      "ElementBorderThickness=1",
+      "CornerRadius = 26",
+      "ElementCornerRadius = 14",
+      "Background=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "ElementBackground=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentBackground=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\" Opacity=\"0.88\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>"
+    ],
+    "themeResourceVariables": [
+      "YGlass@Light=#FF1C1C1E",
+      "YGlass@Dark=#FF1C1C1E",
+      "YElement@Light=#FFFFFFFF",
+      "YElement@Dark=#FFFFFFFF",
+      "YGlassEdge@Light=#FFFFFFFF",
+      "YGlassEdge@Dark=#D9FFFFFF",
+      "YGlassEdgeLow@Light=#59FFFFFF",
+      "YGlassEdgeLow@Dark=#2EFFFFFF",
+      "YFallback@Light=#FFF3F4F6",
+      "YFallback@Dark=#FF20242A",
+      "YGlassShade@Light=#29000000",
+      "YGlassShade@Dark=#33000000",
+      "YElementTop@Light=#80FFFFFF",
+      "YElementBottom@Light=#24FFFFFF",
+      "YElementTop@Dark=#4DFFFFFF",
+      "YElementBottom@Dark=#14FFFFFF",
+      "YElementTop2@Light=#4DFFFFFF",
+      "YElementBottom2@Light=#14FFFFFF",
+      "YElementTop2@Dark=#33FFFFFF",
+      "YElementBottom2@Dark=#0AFFFFFF",
+      "YTileOff@Light=#8CFFFFFF",
+      "YTileOffLow@Light=#33FFFFFF",
+      "YTileOff@Dark=#38FFFFFF",
+      "YTileOffLow@Dark=#14FFFFFF",
+      "YTileOffHover@Light=#66E0E0E0",
+      "YTileOffHoverLow@Light=#40B4B4B8",
+      "YTileOffHover@Dark=#47FFFFFF",
+      "YTileOffHoverLow@Dark=#24FFFFFF",
+      "YTrack@Dark=#40FFFFFF",
+      "AccentFillColorDefaultBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorDefaultBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "YGlassEdgeBottom@Dark=#59FFFFFF",
+      "YGlassEdgeBottom@Light=#59FFFFFF"
+    ]
+  },
+  "startMenuTheme": "Down Aero",
+  "startMenuStyles": {
+    "comment": "2026-11-04: layout = built-in \"Down Aero\" (pre-YDesk, user-approved); material = our glass (Start recipe, grey-black tint, white gradient rims, white text). Only backgrounds, borders and corners are set here.",
+    "styleConstants": [
+      "ElementBG=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.3\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.75\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderBrush2=<SolidColorBrush Color=\"{ThemeResource YGlassEdgeLow}\" />",
+      "ElementBorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementBorderBrush2=<SolidColorBrush Color=\"{ThemeResource YGlassEdgeLow}\" />",
+      "fluidBorder=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderThickness=1",
+      "ElementBorderThickness=1",
+      "CornerRadius=30",
+      "ElementCornerRadius=16",
+      "Glass=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "Frosted=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDark=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDark2=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkTitles=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkBottomTray=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkSearchPage=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />"
+    ],
+    "controlStyles": [
+      {
+        "target": "Border#AcrylicBorder",
+        "styles": [
+          "CornerRadius=30",
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Grid#Root > Border",
+        "styles": [
+          "CornerRadius=30",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Border#AppBorder",
+        "styles": [
+          "CornerRadius=30",
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Border#StartDropShadow",
+        "styles": [
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "Border#RootGridDropShadow",
+        "styles": [
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "StartMenu.StartHome > Grid#PageRoot",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Border#LayerBorder",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.PinnedList#StartMenuPinnedList > Grid#Root > GridView#PinnedList > Border",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.CategoryControl > Grid#RootGrid > Border",
+        "styles": [
+          "CornerRadius=40",
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YFolder}\" />",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1.2"
+        ]
+      },
+      {
+        "target": "StartMenu.PinnedList#StartMenuPinnedList > Grid#Root > GridView#PinnedList > Border",
+        "styles": [
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YPanel}\" />",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "GridViewHeaderItem > Border > ContentPresenter#ContentPresenter > Button#Header > Border#Border",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "Grid#TopLevelSuggestionsListHeader",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "Button#HideMoreSuggestionsButton > Grid@CommonStates > Border#BackgroundBorder",
+        "styles": [
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YTile}\" />"
+        ]
+      },
+      {
+        "target": "Border#FolderPlate",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "StartMenu.SearchBoxToggleButton#SearchBoxToggleButton > Grid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.SearchBoxToggleButton#SearchBoxToggleButton > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=Transparent",
+          "Background@PointerOver:=$ElementBG",
+          "Background@Pressed:=$ElementBG",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.CortanaRichSearchBox#SearchTextBox > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=Transparent",
+          "Background@PointerOver:=$ElementBG",
+          "Background@Focused:=Transparent",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.RichSearchBoxControl#SearchBoxControl > Grid#RootGrid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Grid#NavPanePlaceholder",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "Grid#AllListHeading",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "MenuFlyoutPresenter > Border",
+        "styles": [
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush",
+          "CornerRadius=24",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "ToolTip > ContentPresenter#LayoutRoot",
+        "styles": [
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "TextBox#MutableFolderNameTextBox > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Microsoft.UI.Xaml.Controls.DropDownButton > Grid@CommonStates",
+        "styles": [
+          "Background:=$ElementBG",
+          "Background@PointerOver:=$Glass",
+          "Background@Pressed:=$Glass",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Border#AcrylicOverlay",
+        "styles": [
+          "Background:=Transparent",
+          "BorderThickness=0",
+          "Opacity=0"
+        ]
+      },
+      {
+        "target": "Grid#CompanionRoot > Grid#MainContent > Border#AcrylicOverlay",
+        "styles": [
+          "Background:=Transparent",
+          "BorderThickness=0",
+          "Opacity=0"
+        ]
+      },
+      {
+        "target": "StartDocked.AppListView#NavigationPanePlacesListView > Windows.UI.Xaml.Controls.Border",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "StartDocked.NavigationPaneButton#PowerButton > Windows.UI.Xaml.Controls.Grid@CommonStates > Windows.UI.Xaml.Controls.Border#BackgroundBorder",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush@Normal:=$ElementBorderBrush",
+          "BorderBrush@PointerOver:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "Margin=0"
+        ]
+      },
+      {
+        "target": "StartDocked.NavigationPaneButton#UserTileButton > Grid > Border#BackgroundBorder",
+        "styles": [
+          "Background:=$ElementBG"
+        ]
+      },
+      {
+        "target": "Grid#TopLevelHeader > Grid > Button[AutomationProperties.Name=Show all] > Grid@CommonStates > Border",
+        "styles": [
+          "Background@Normal:=$ElementBG",
+          "Background@PointerOver:=$Glass",
+          "BorderThickness=1",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Grid#TopLevelHeader > Grid > Button > Grid@CommonStates > Border",
+        "styles": [
+          "Background:=$ElementBG",
+          "Background@PointerOver:=$Glass",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderBrush@PointerOver:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "Button#ShowMoreSuggestionsButton > Grid@CommonStates > Border",
+        "styles": [
+          "Background@Normal:=$ElementBG",
+          "BorderBrush@Normal:=$ElementBorderBrush",
+          "Background@PointerOver:=$Glass",
+          "BorderBrush@PointerOver:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Controls.Button#HideMoreSuggestionsButton",
+        "styles": [
+          "Background:=$ElementBG"
+        ]
+      },
+      {
+        "target": "Microsoft.UI.Xaml.Controls.DropDownButton > Grid@CommonStates",
+        "styles": [
+          "BorderBrush@PointerOver:=$ElementBorderBrush",
+          "Background@PointerOver:=$Glass"
+        ]
+      },
+      {
+        "target": "StartMenu.FolderModal > Grid > Border",
+        "styles": [
+          "Background:=<WindhawkBlur BlurAmount=\"14\" TintColor=\"{ThemeResource YFolderBlur}\" TintSaturation=\"1.1\" />",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "StartDocked.NavigationPaneView > Windows.UI.Xaml.Controls.Grid#RootPanel",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "StartDocked.AppListView#NavigationPanePlacesListView",
+        "styles": [
+          "Background:=Transparent",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "GridViewItem > Border#ContentBorder@CommonStates > Grid#DroppedFlickerWorkaroundWrapper",
+        "styles": [
+          "RenderTransformOrigin=0.5,0.5",
+          "RenderTransform@PointerOver:=<ScaleTransform ScaleX=\"1.12\" ScaleY=\"1.12\" />",
+          "RenderTransform@PointerOverPressed:=<ScaleTransform ScaleX=\"1.05\" ScaleY=\"1.05\" />",
+          "RenderTransform@Pressed:=<ScaleTransform ScaleX=\"1.05\" ScaleY=\"1.05\" />"
+        ]
+      },
+      {
+        "target": "Button#LogoContainer > Grid@CommonStates",
+        "styles": [
+          "RenderTransformOrigin=0.5,0.5",
+          "RenderTransform@PointerOver:=<ScaleTransform ScaleX=\"1.18\" ScaleY=\"1.18\" />",
+          "RenderTransform@Pressed:=<ScaleTransform ScaleX=\"1.06\" ScaleY=\"1.06\" />"
+        ]
+      },
+      {
+        "target": "TextBlock",
+        "styles": [
+          "Foreground:=<SolidColorBrush Color=\"#FFFFFFFF\" />"
+        ]
+      },
+      {
+        "target": "FontIcon",
+        "styles": [
+          "Foreground:=<SolidColorBrush Color=\"#FFFFFFFF\" />"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.TaskbarSearchPage",
+        "styles": [
+          "Width=650",
+          "Height=520",
+          "HorizontalAlignment=Center",
+          "VerticalAlignment=Bottom",
+          "Margin=0",
+          "Padding=0"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.TaskbarSearchPage > Grid#RootGrid > Grid#OuterBorderGrid > Grid#BorderGrid > Border#AppBorder",
+        "styles": [
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "Border#TaskbarSearchBackground",
+        "styles": [
+          "Background:=Transparent",
+          "BorderThickness=0",
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "Grid#QueryFormulationRoot",
+        "styles": [
+          "Background:=Transparent"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.HostedWebViewControl#QueryFormulationHostedWebView",
+        "styles": [
+          "Background:=Transparent"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.TaskbarSearchPage > Grid#RootGrid",
+        "styles": [
+          "Background:=Transparent"
+        ]
+      }
+    ],
+    "themeResourceVariables": [
+      "YElement@Light=#FFFFFFFF",
+      "YElement@Dark=#FFFFFFFF",
+      "YGlassEdge@Light=#FFFFFFFF",
+      "YGlassEdge@Dark=#E6FFFFFF",
+      "YGlassEdgeLow@Light=#59FFFFFF",
+      "YGlassEdgeLow@Dark=#40FFFFFF",
+      "YTile@Light=#24FFFFFF",
+      "YTile@Dark=#1FFFFFFF",
+      "YPanel@Light=#14FFFFFF",
+      "YPanel@Dark=#14FFFFFF",
+      "YFallback@Light=#FFF3F4F6",
+      "YFallback@Dark=#FF20242A",
+      "YGlassShade@Light=#29000000",
+      "YGlassShade@Dark=#33000000",
+      "YElementTop@Light=#80FFFFFF",
+      "YElementBottom@Light=#24FFFFFF",
+      "YElementTop@Dark=#4DFFFFFF",
+      "YElementBottom@Dark=#14FFFFFF",
+      "YElementTop2@Light=#4DFFFFFF",
+      "YElementBottom2@Light=#14FFFFFF",
+      "YElementTop2@Dark=#33FFFFFF",
+      "YElementBottom2@Dark=#0AFFFFFF",
+      "YTileOff@Light=#8CFFFFFF",
+      "YTileOffLow@Light=#33FFFFFF",
+      "YTileOff@Dark=#38FFFFFF",
+      "YTileOffLow@Dark=#14FFFFFF",
+      "YTileOffHover@Light=#66E0E0E0",
+      "YTileOffHoverLow@Light=#40B4B4B8",
+      "YTileOffHover@Dark=#47FFFFFF",
+      "YTileOffHoverLow@Dark=#24FFFFFF",
+      "YTrack@Dark=#40FFFFFF",
+      "AccentFillColorDefaultBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorDefaultBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "YGlass@Light=#3D1C1C1E",
+      "YGlass@Dark=#3D1C1C1E",
+      "YFolder@Light=#331A1A1C",
+      "YFolder@Dark=#331A1A1C",
+      "YFolderBlur@Light=#661C1C1E",
+      "YFolderBlur@Dark=#661C1C1E"
+    ],
+    "webContentStyles": [
+      {
+        "target": "html, body, #root, #qfContainer, #qfPreviewPane, .panelCanvas",
+        "styles": [
+          "background: transparent !important",
+          "background-color: transparent !important"
+        ]
+      },
+      {
+        "target": ".suggDetailsContainer, .suggDetailsContainer.limitScaleRange",
+        "styles": [
+          "background: transparent !important"
+        ]
+      }
+    ]
+  },
+  "notificationCenterTheme": "LiquidGlass",
+  "notificationCenterStyles": {
+    "comment": "2026-11-03: glass retained in Energy Saver by explicit user preference. Theme-aware tints, translucent content and shared edges. WindhawkBlur is not optical refraction.",
+    "controlStyles": [
+      {
+        "target": "Grid",
+        "styles": [
+          "RequestedTheme=2"
+        ]
+      },
+      {
+        "target": "Grid#SuggestionUIGrid",
+        "styles": [
+          "Background:=$Background",
+          "BorderBrush:=$BorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "QuickActions.AccessibleToggleButton#ToggleButton > ContentPresenter#ContentPresenter@CommonStates, ContentControl#QuickActionContentControl > ContentPresenter > Grid > Windows.UI.Xaml.Controls.Primitives.ToggleButton > ContentPresenter#ContentPresenter@CommonStates",
+        "styles": [
+          "Background@Normal:=$TileOff",
+          "Background@PointerOver:=$TileOffHover",
+          "Background@Pressed:=$TileOff",
+          "Background@Checked:=$TileOn",
+          "Background@CheckedPointerOver:=$TileOnHover",
+          "Background@CheckedPressed:=$TileOn",
+          "BorderBrush:=$TileRim",
+          "BorderThickness=1",
+          "CornerRadius=16"
+        ]
+      },
+      {
+        "target": "QuickActions.AccessibleToggleButton#ToggleButton, QuickActions.AccessibleToggleButton#SplitL2Button",
+        "styles": [
+          "CornerRadius=16"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Shapes.Rectangle#HorizontalTrackRect",
+        "styles": [
+          "Height=8",
+          "RadiusX=4",
+          "RadiusY=4",
+          "Fill:=$Track"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Shapes.Rectangle#HorizontalDecreaseRect",
+        "styles": [
+          "Height=8",
+          "RadiusX=4",
+          "RadiusY=4",
+          "Margin=0",
+          "Fill:=$TrackFill"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Controls.Primitives.Thumb#HorizontalThumb",
+        "styles": [
+          "Visibility=Visible",
+          "Width=34",
+          "Height=22",
+          "Margin=0"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Controls.Primitives.Thumb#HorizontalThumb > Windows.UI.Xaml.Controls.Border",
+        "styles": [
+          "CornerRadius=11",
+          "Background:=$ThumbGlass",
+          "BorderBrush:=$ThumbRim",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Controls.Primitives.Thumb#HorizontalThumb > Windows.UI.Xaml.Controls.Border > Windows.UI.Xaml.Shapes.Ellipse#SliderInnerThumb",
+        "styles": [
+          "Visibility=Collapsed"
+        ]
+      },
+      {
+        "target": "Windows.UI.Xaml.Controls.Primitives.ToggleButton, QuickActions.AccessibleToggleButton, ControlCenter.PaginatedToggleButton",
+        "styles": [
+          "CornerRadius=16",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationCenterPage",
+        "styles": [
+          "VerticalAlignment=Stretch"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationCenterPage > Grid#RootGrid",
+        "styles": [
+          "VerticalAlignment=Stretch",
+          "Margin=0"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationCenterPage > Grid#RootGrid > Grid#RootContent",
+        "styles": [
+          "VerticalAlignment=Stretch",
+          "Margin=0,6,0,0",
+          "Grid.Row=0",
+          "Grid.RowSpan=4"
+        ]
+      },
+      {
+        "target": "Grid#NotificationCenterGrid",
+        "styles": [
+          "VerticalAlignment=Top",
+          "MinHeight=365"
+        ]
+      },
+      {
+        "target": "ScrollViewer > ScrollContentPresenter > Border > Frame",
+        "styles": [
+          "VerticalAlignment=Stretch"
+        ]
+      },
+      {
+        "target": "ScrollViewer > ScrollContentPresenter > Border > Frame > ContentPresenter",
+        "styles": [
+          "VerticalAlignment=Stretch"
+        ]
+      },
+      {
+        "target": "ActionCenter.ToastCenterView#ToastCenterView",
+        "styles": [
+          "VerticalAlignment=Top"
+        ]
+      },
+      {
+        "target": "ScrollViewer#ToastCenterScrollViewer",
+        "styles": [
+          "VerticalAlignment=Top",
+          "VerticalContentAlignment=Top"
+        ]
+      },
+      {
+        "target": "Grid#ToastCenterGrid",
+        "styles": [
+          "VerticalAlignment=Top"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationCenterView",
+        "styles": [
+          "VerticalAlignment=Top"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationListView",
+        "styles": [
+          "VerticalAlignment=Top",
+          "VerticalContentAlignment=Top"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationListView > Border > ScrollViewer > Border > Grid > ScrollContentPresenter > ItemsPresenter",
+        "styles": [
+          "VerticalAlignment=Top"
+        ]
+      },
+      {
+        "target": "ActionCenter.NotificationListView > Border > ScrollViewer > Border > Grid > ScrollContentPresenter > ItemsPresenter > ItemsStackPanel",
+        "styles": [
+          "VerticalAlignment=Top"
+        ]
+      },
+      {
+        "target": "Grid#CalendarCenterGrid",
+        "styles": [
+          "VerticalAlignment=Bottom",
+          "Margin=0,6,0,150"
+        ]
+      }
+    ],
+    "styleConstants": [
+      "BorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.45\" /><GradientStop Color=\"{ThemeResource YGlassEdgeBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementBorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderThickness=1",
+      "ElementBorderThickness=1",
+      "CornerRadius = 26",
+      "Background=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "ElementBackground=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementBackground2=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop2}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom2}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentBackground=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\" Opacity=\"0.88\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementCornerRadius=16",
+      "TileOff=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YTileOff}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YTileOffLow}\" Offset=\"1\" /></LinearGradientBrush>",
+      "TileOffHover=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YTileOffHover}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YTileOffHoverLow}\" Offset=\"1\" /></LinearGradientBrush>",
+      "TileOn=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\" Opacity=\"0.88\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "TileOnHover=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\" Opacity=\"1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "TileRim=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "Track=<SolidColorBrush Color=\"{ThemeResource YTrack}\" />",
+      "TrackFill=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\" Opacity=\"0.9\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ThumbGlass=<WindhawkBlur BlurAmount=\"1\" TintColor=\"#FFFFFFFF\" TintOpacity=\"0.03\" TintSaturation=\"1.1\" />",
+      "ThumbRim=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"#F2FFFFFF\" Offset=\"0\" /><GradientStop Color=\"#66FFFFFF\" Offset=\"1\" /></LinearGradientBrush>"
+    ],
+    "themeResourceVariables": [
+      "YGlass@Light=#FF1C1C1E",
+      "YGlass@Dark=#FF1C1C1E",
+      "YElement@Light=#FFFFFFFF",
+      "YElement@Dark=#FFFFFFFF",
+      "YGlassEdge@Light=#FFFFFFFF",
+      "YGlassEdge@Dark=#D9FFFFFF",
+      "YGlassEdgeLow@Light=#59FFFFFF",
+      "YGlassEdgeLow@Dark=#2EFFFFFF",
+      "YFallback@Light=#FFF3F4F6",
+      "YFallback@Dark=#FF20242A",
+      "YTileOff@Light=#8CFFFFFF",
+      "YTileOff@Dark=#38FFFFFF",
+      "YTileOffHover@Light=#66E0E0E0",
+      "YTileOffHover@Dark=#47FFFFFF",
+      "YTrack@Light=#26000000",
+      "YTrack@Dark=#40FFFFFF",
+      "YTrackFill@Light=#D9505058",
+      "YTrackFill@Dark=#E6FFFFFF",
+      "ToggleButtonBackground:=$TileOff",
+      "ToggleButtonBackgroundPointerOver:=$TileOffHover",
+      "ToggleButtonBackgroundPressed:=$TileOff",
+      "ToggleButtonBackgroundChecked:=$TileOn",
+      "ToggleButtonBackgroundCheckedPointerOver:=$TileOnHover",
+      "ToggleButtonBackgroundCheckedPressed:=$TileOn",
+      "ToggleButtonBorderBrush:=$TileRim",
+      "ToggleButtonBorderBrushPointerOver:=$TileRim",
+      "ToggleButtonBorderBrushPressed:=$TileRim",
+      "ToggleButtonBorderBrushChecked:=$TileRim",
+      "ToggleButtonBorderBrushCheckedPointerOver:=$TileRim",
+      "ToggleButtonBorderBrushCheckedPressed:=$TileRim",
+      "YGlassShade@Light=#29000000",
+      "YGlassShade@Dark=#33000000",
+      "YElementTop@Light=#80FFFFFF",
+      "YElementBottom@Light=#24FFFFFF",
+      "YElementTop@Dark=#4DFFFFFF",
+      "YElementBottom@Dark=#14FFFFFF",
+      "YElementTop2@Light=#4DFFFFFF",
+      "YElementBottom2@Light=#14FFFFFF",
+      "YElementTop2@Dark=#33FFFFFF",
+      "YElementBottom2@Dark=#0AFFFFFF",
+      "YTileOffLow@Light=#33FFFFFF",
+      "YTileOffLow@Dark=#14FFFFFF",
+      "YTileOffHoverLow@Light=#40B4B4B8",
+      "YTileOffHoverLow@Dark=#24FFFFFF",
+      "AccentFillColorDefaultBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ToggleButtonBackground@Dark:=$TileOff",
+      "ToggleButtonBackgroundPointerOver@Dark:=$TileOffHover",
+      "ToggleButtonBackgroundPressed@Dark:=$TileOff",
+      "ToggleButtonBackgroundChecked@Dark:=$TileOn",
+      "ToggleButtonBackgroundCheckedPointerOver@Dark:=$TileOnHover",
+      "ToggleButtonBackgroundCheckedPressed@Dark:=$TileOn",
+      "ToggleButtonBorderBrush@Dark:=$TileRim",
+      "ToggleButtonBorderBrushPointerOver@Dark:=$TileRim",
+      "ToggleButtonBorderBrushPressed@Dark:=$TileRim",
+      "ToggleButtonBorderBrushChecked@Dark:=$TileRim",
+      "ToggleButtonBorderBrushCheckedPointerOver@Dark:=$TileRim",
+      "ToggleButtonBorderBrushCheckedPressed@Dark:=$TileRim",
+      "AccentFillColorDefaultBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "YGlassEdgeBottom@Dark=#59FFFFFF",
+      "YGlassEdgeBottom@Light=#59FFFFFF"
+    ]
+  },
+  "startMenuStylesLiquidGlass2": {
+    "comment": "2026-11-03: glass retained in Energy Saver by explicit user preference. Theme-aware tints, translucent content and shared edges. WindhawkBlur is not optical refraction.",
+    "controlStyles": [
+      {
+        "target": "Grid",
+        "styles": [
+          "RequestedTheme=2"
+        ]
+      },
+      {
+        "target": "Border#AcrylicBorder",
+        "styles": [
+          "CornerRadius=30",
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Grid#Root > Border",
+        "styles": [
+          "CornerRadius=30",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Border#AppBorder",
+        "styles": [
+          "CornerRadius=30",
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "Border#StartDropShadow",
+        "styles": [
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "Border#RootGridDropShadow",
+        "styles": [
+          "CornerRadius=30"
+        ]
+      },
+      {
+        "target": "StartMenu.StartHome > Grid#PageRoot",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Border#LayerBorder",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.PinnedList#StartMenuPinnedList > Grid#Root > GridView#PinnedList > Border",
+        "styles": [
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.CategoryControl > Grid#RootGrid > Border",
+        "styles": [
+          "CornerRadius=18",
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YTile}\" />",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "StartMenu.PinnedList#StartMenuPinnedList > Grid#Root > GridView#PinnedList > Border",
+        "styles": [
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YPanel}\" />",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "GridViewHeaderItem > Border > ContentPresenter#ContentPresenter > Button#Header > Border#Border",
+        "styles": [
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YTile}\" />",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Grid#TopLevelSuggestionsListHeader",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "Button#HideMoreSuggestionsButton > Grid@CommonStates > Border#BackgroundBorder",
+        "styles": [
+          "Background:=<SolidColorBrush Color=\"{ThemeResource YTile}\" />"
+        ]
+      },
+      {
+        "target": "Border#FolderPlate",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "StartMenu.SearchBoxToggleButton#SearchBoxToggleButton > Grid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "StartMenu.SearchBoxToggleButton#SearchBoxToggleButton > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=Transparent",
+          "Background@PointerOver:=$ElementBG",
+          "Background@Pressed:=$ElementBG",
+          "BorderBrush:=Transparent",
+          "BorderThickness=0"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.CortanaRichSearchBox#SearchTextBox > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=Transparent",
+          "Background@PointerOver:=$ElementBG",
+          "Background@Focused:=Transparent",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Cortana.UI.Views.RichSearchBoxControl#SearchBoxControl > Grid#RootGrid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1",
+          "CornerRadius=24"
+        ]
+      },
+      {
+        "target": "Grid#NavPanePlaceholder",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "Grid#AllListHeading",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "MenuFlyoutPresenter > Border",
+        "styles": [
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush",
+          "CornerRadius=24",
+          "BorderThickness=1"
+        ]
+      },
+      {
+        "target": "ToolTip > ContentPresenter#LayoutRoot",
+        "styles": [
+          "Background:=$GlassDark",
+          "BorderBrush:=$BorderBrush"
+        ]
+      },
+      {
+        "target": "TextBox#MutableFolderNameTextBox > Grid@CommonStates > Border#BorderElement",
+        "styles": [
+          "Background:=$ElementBG",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      },
+      {
+        "target": "Microsoft.UI.Xaml.Controls.DropDownButton > Grid@CommonStates",
+        "styles": [
+          "Background:=$ElementBG",
+          "Background@PointerOver:=$Glass",
+          "Background@Pressed:=$Glass",
+          "BorderBrush:=$ElementBorderBrush"
+        ]
+      }
+    ],
+    "styleConstantsComment": "Theme-aware glass with no opaque battery-saver fallback. Native Start and Search keep their original functionality.",
+    "styleConstants": [
+      "ElementBG=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.3\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.75\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderBrush2=<SolidColorBrush Color=\"{ThemeResource YGlassEdgeLow}\" />",
+      "ElementBorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "ElementBorderBrush2=<SolidColorBrush Color=\"{ThemeResource YGlassEdgeLow}\" />",
+      "fluidBorder=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+      "BorderThickness=1",
+      "ElementBorderThickness=1",
+      "CornerRadius=30",
+      "ElementCornerRadius=16",
+      "Glass=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "Frosted=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDark=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDark2=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkTitles=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkBottomTray=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+      "GlassDarkSearchPage=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />"
+    ],
+    "themeResourceVariables": [
+      "YGlass@Light=#FF1C1C1E",
+      "YGlass@Dark=#FF1C1C1E",
+      "YElement@Light=#FFFFFFFF",
+      "YElement@Dark=#FFFFFFFF",
+      "YGlassEdge@Light=#FFFFFFFF",
+      "YGlassEdge@Dark=#E6FFFFFF",
+      "YGlassEdgeLow@Light=#59FFFFFF",
+      "YGlassEdgeLow@Dark=#40FFFFFF",
+      "YTile@Light=#24FFFFFF",
+      "YTile@Dark=#1FFFFFFF",
+      "YPanel@Light=#14FFFFFF",
+      "YPanel@Dark=#14FFFFFF",
+      "YFallback@Light=#FFF3F4F6",
+      "YFallback@Dark=#FF20242A",
+      "YGlassShade@Light=#29000000",
+      "YGlassShade@Dark=#33000000",
+      "YElementTop@Light=#80FFFFFF",
+      "YElementBottom@Light=#24FFFFFF",
+      "YElementTop@Dark=#4DFFFFFF",
+      "YElementBottom@Dark=#14FFFFFF",
+      "YElementTop2@Light=#4DFFFFFF",
+      "YElementBottom2@Light=#14FFFFFF",
+      "YElementTop2@Dark=#33FFFFFF",
+      "YElementBottom2@Dark=#0AFFFFFF",
+      "YTileOff@Light=#8CFFFFFF",
+      "YTileOffLow@Light=#33FFFFFF",
+      "YTileOff@Dark=#38FFFFFF",
+      "YTileOffLow@Dark=#14FFFFFF",
+      "YTileOffHover@Light=#66E0E0E0",
+      "YTileOffHoverLow@Light=#40B4B4B8",
+      "YTileOffHover@Dark=#47FFFFFF",
+      "YTileOffHoverLow@Dark=#24FFFFFF",
+      "YTrack@Dark=#40FFFFFF",
+      "AccentFillColorDefaultBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorDefaultBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorSecondaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+      "AccentFillColorTertiaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>"
+    ],
+    "webContentStyles": [
+      {
+        "target": ".groupContainer:first-of-type .groupTitle, .groupContainer:nth-of-type(2) .groupTitle, div[data-region=\"TopApps\"] .groupTitle, .groupContainer:nth-of-type(3) .groupTitle",
+        "styles": [
+          "background-color: rgba(140,140,145,0.10) !important",
+          "color: inherit !important",
+          "border: 1px solid rgba(160,160,170,0.22) !important",
+          "border-radius: 14px !important"
+        ]
+      },
+      {
+        "target": ".groupContainer:nth-of-type(2) .suggestion, div[data-region=\"TopApps\"] .suggestion, .groupContainer:nth-of-type(3) .suggestion",
+        "styles": [
+          "background-color: rgba(140,140,145,0.07) !important",
+          "border: 1px solid rgba(160,160,170,0.18) !important",
+          "border-radius: 14px !important"
+        ]
+      },
+      {
+        "target": ".groupContainer:nth-of-type(2) .suggsList, div[data-region=\"QuickActionList\"] .suggsList, div[data-region=\"TrendingWebSearches\"] .suggsList",
+        "styles": [
+          "background-color: rgba(140,140,145,0.05) !important",
+          "border: 1px solid rgba(160,160,170,0.18) !important",
+          "border-radius: 18px !important"
+        ]
+      },
+      {
+        "target": "html, body, #root, #app",
+        "styles": [
+          "background-color: transparent !important"
+        ]
+      }
+    ]
+  }
+}

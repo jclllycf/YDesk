@@ -1,0 +1,78 @@
+{
+  "id": "y-quiet-glass",
+  "version": "0.2.0",
+  "description": "Calm Blue / Quiet Glass: floating rounded native taskbar dock with real backdrop blur, matching tray capsule. Applied through Windows 11 Taskbar Styler (theme left empty). Glass lives on the TaskbarBackground layer so magnified icons are never clipped.",
+  "styler": {
+    "theme": "",
+    "xamlDiagnosticsHandling": "alert",
+    "clickThroughTaskbar": 0,
+    "styleConstants": [
+      "Glass=<WindhawkBlur BlurAmount=\"28\" TintColor=\"#A00B1730\" />",
+      "Rim=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"#40C9DCFF\" Offset=\"0\" /><GradientStop Color=\"#14FFFFFF\" Offset=\"0.4\" /><GradientStop Color=\"#1E6E9BE0\" Offset=\"1\" /></LinearGradientBrush>",
+      "Radius=18",
+      "DockInset=-10,4,-10,4"
+    ],
+    "controlStyles": [
+      {
+        "target": "Taskbar.TaskbarFrame",
+        "styles": ["Width=Auto", "HorizontalAlignment=Center"]
+      },
+      {
+        "target": "Taskbar.TaskbarFrame > Grid#RootGrid",
+        "styles": ["Padding=10,0,10,0", "Background:=Transparent"]
+      },
+      {
+        "target": "Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground",
+        "styles": ["Margin=$DockInset"]
+      },
+      {
+        "target": "Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground > Grid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$Rim",
+          "BorderThickness=1",
+          "CornerRadius=$Radius"
+        ]
+      },
+      {
+        "target": "Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground > Grid > Rectangle#BackgroundFill",
+        "styles": ["Visibility=Collapsed"]
+      },
+      {
+        "target": "Rectangle#BackgroundStroke",
+        "styles": ["Visibility=Collapsed"]
+      },
+      {
+        "target": "Grid#IconPanel > Border#BackgroundElement",
+        "styles": ["Visibility=Collapsed"]
+      },
+      {
+        "target": "Taskbar.TaskListButtonPanel#ExperienceToggleButtonRootPanel > Border#BackgroundElement, Taskbar.TaskListButtonPanel#ExperienceToggleButtonRootPanel > Grid > Border#BackgroundElement, Taskbar.ExperienceToggleButton > Taskbar.TaskListButtonPanel > Border#BackgroundElement, Taskbar.ExperienceToggleButton > Taskbar.TaskListButtonPanel > Grid > Border#BackgroundElement",
+        "styles": ["Visibility=Collapsed"]
+      },
+      {
+        "target": "StackPanel#SystemTrayFrameGrid, Grid#SystemTrayFrameGrid",
+        "styles": [
+          "Background:=$Glass",
+          "BorderBrush:=$Rim",
+          "BorderThickness=1",
+          "CornerRadius=$Radius",
+          "Margin=0,4,6,4",
+          "Padding=6,0,2,0"
+        ]
+      },
+      {
+        "target": "Grid#IconPanel@RunningIndicatorStates > Rectangle#RunningIndicator, Taskbar.TaskListLabeledButtonPanel@RunningIndicatorStates > Rectangle#RunningIndicator",
+        "styles": ["Fill=#8CB4D6F7", "Fill@ActiveRunningIndicator=#F0DDEBFF"]
+      }
+    ]
+  },
+  "motion": {
+    "magnification": 140,
+    "reach": 110,
+    "lift": 3,
+    "spread": 55,
+    "stiffness": 420,
+    "respectReducedMotion": 1
+  }
+}

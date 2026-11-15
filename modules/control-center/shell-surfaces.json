@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "description": "YDesk native companion surfaces. XAML/CSS styling only; retain native functions and layout. True refraction remains in YDesk Control Center.",
+  "modules": [
+    {
+      "id": "windows-11-taskbar-styler",
+      "controlStyles": [
+        {
+          "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid",
+          "styles": [
+            "Background:=<AcrylicBrush BackgroundSource=\"Backdrop\" TintColor=\"#30333D\" TintOpacity=\"0.38\" TintLuminosityOpacity=\"0.28\" FallbackColor=\"#ED30333D\"/>",
+            "CornerRadius=24",
+            "BorderThickness=1",
+            "BorderBrush:=<SolidColorBrush Color=\"#36FFFFFF\"/>"
+          ]
+        },
+        {
+          "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid > Grid#OverlayPanel",
+          "styles": [
+            "Background=Transparent",
+            "BorderThickness=0"
+          ]
+        },
+        {
+          "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > * > TextBlock",
+          "styles": [
+            "Foreground:=<SolidColorBrush Color=\"#F5FFFFFF\"/>"
+          ]
+        },
+        {
+          "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > * > Windows.UI.Xaml.Controls.Primitives.ListViewItemPresenter",
+          "styles": [
+            "CornerRadius=14",
+            "PointerOverBackground:=<SolidColorBrush Color=\"#24FFFFFF\"/>",
+            "SelectedBackground:=<SolidColorBrush Color=\"#38FFFFFF\"/>"
+          ]
+        },
+        {
+          "target": "Border#OverflowFlyoutBackgroundBorder",
+          "styles": [
+            "Background:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"#ED50535E\" Offset=\"0\"/><GradientStop Color=\"#ED30333D\" Offset=\"1\"/></LinearGradientBrush>",
+            "CornerRadius=24",
+            "BorderThickness=1",
+            "BorderBrush:=<SolidColorBrush Color=\"#36FFFFFF\"/>"
+          ]
+        }
+      ],
+      "webContentStyles": []
+    },
+    {
+      "id": "windows-11-start-menu-styler",
+      "controlStyles": [
+        {
+          "target": "Cortana.UI.Views.TaskbarSearchPage > Grid#RootGrid > Grid#OuterBorderGrid > Grid#BorderGrid > Border#AppBorder",
+          "styles": [
+            "Background:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"#F0454854\" Offset=\"0\"/><GradientStop Color=\"#F0282B34\" Offset=\"1\"/></LinearGradientBrush>",
+            "CornerRadius=26",
+            "BorderThickness=1",
+            "BorderBrush:=<SolidColorBrush Color=\"#36FFFFFF\"/>"
+          ]
+        },
+        {
+          "target": "Border#TaskbarSearchBackground",
+          "styles": [
+            "Background=Transparent",
+            "BorderThickness=0",
+            "CornerRadius=26"
+          ]
+        },
+        {
+          "target": "Grid#QueryFormulationRoot",
+          "styles": [
+            "Background=Transparent"
+          ]
+        },
+        {
+          "target": "Cortana.UI.Views.TaskbarSearchPage > Grid#RootGrid",
+          "styles": [
+            "Background=Transparent"
+          ]
+        },
+        {
+          "target": "Cortana.UI.Views.CortanaRichSearchBox#SearchTextBox > Grid@CommonStates > Border#BorderElement",
+          "styles": [
+            "CornerRadius=20",
+            "Background:=<SolidColorBrush Color=\"#18FFFFFF\"/>",
+            "BorderThickness=1",
+            "BorderBrush:=<SolidColorBrush Color=\"#30FFFFFF\"/>"
+          ]
+        }
+      ],
+      "webContentStyles": [
+        {
+          "target": "html, body",
+          "styles": [
+            "background: transparent !important",
+            "color: #f5f6fa !important",
+            "color-scheme: dark !important",
+            "font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif !important"
+          ]
+        },
+        {
+          "target": "#root, #app",
+          "styles": [
+            "background: transparent !important",
+            "color: #f5f6fa !important"
+          ]
+        },
+        {
+          "target": ".groupContainer, .suggsList, div[data-region='QuickActionList'], div[data-region='TopApps']",
+          "styles": [
+            "background: rgba(255,255,255,.045) !important",
+            "border-radius: 18px !important",
+            "border-color: rgba(255,255,255,.10) !important"
+          ]
+        },
+        {
+          "target": ".suggestion",
+          "styles": [
+            "border-radius: 12px !important",
+            "background: transparent !important",
+            "color: #f5f6fa !important"
+          ]
+        },
+        {
+          "target": ".suggestion:hover, .suggestion:focus-visible",
+          "styles": [
+            "background: rgba(255,255,255,.13) !important",
+            "outline-offset: 2px !important"
+          ]
+        },
+        {
+          "target": "input, button",
+          "styles": [
+            "border-radius: 16px !important",
+            "color: inherit !important"
+          ]
+        }
+      ]
+    }
+  ]
+}

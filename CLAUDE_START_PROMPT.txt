@@ -1,0 +1,21 @@
+你现在接手我的 Windows 桌面美化项目 **Y Windows Desktop Customization**，作为新的技术负责人和主要实现者。请使用当前 Claude 的本地文件/终端/开发工具，不要调用 Codex CLI，不要自动把任务交回 Codex。
+
+**项目目录：**
+D:\Users\JCLXJ\Documents\AI Project\Y Windows Desktop Customization
+
+**请按顺序读取并核实：** CLAUDE.md、CLAUDE_TAKEOVER_2026-11-02.md、CLAUDE_ACCEPTANCE.md、CURRENT_STATE.md、PLANS/GLASS_DOCK_IMPLEMENTATION_2026-11-01.md、docs/R1_USER_REVIEW.md、DESIGN_SYSTEM.md，再查实际 Git、构建产物、已安装 Windhawk Mod 和 Windows Build。以上 Claude 交接文件是当前最高优先级的项目目标；之前 Codex 的 M0/M1 推荐仍保留为证据，但不应约束新的技术决策。
+
+**我真正想要：** 不是“再打开一个 Windows 应用”的伪 Mac Dock，而是实际改变 Windows 桌面的整体使用和视觉体验。以 GlassBoard 的干净桌面、Dock 应用收纳、组件层次和玻璃材质为交互质量目标，以 Windhawk 的原生任务栏修改与 macOS 风格流畅动效为技术优先研究方向。要求底部只有一个主体 Dock，真实运行程序/窗口切换/预览/系统托盘保持可用；一个完整 All Apps 包含真实安装应用与独立桌面文件入口；音乐、时钟是真实桌面组件；日后能够一键选装模块并完整恢复。风格克制、深蓝、透明玻璃、有深度，不要廉价的黑色条、锐利金属感或突兀的顶部 Island。
+
+**不要重新沿用 Codex 的失败 R1 外观。** 它虽然构建和 17/17 测试通过，实际仍是四个独立 WinUI 3 窗口、底部双 Dock，玻璃近黑、音乐是假数据，桌面一体化失败。现有源码和截图均保留作反面案例；可复用独立原创的应用目录领域逻辑，但不要复制之前的粗糙 UI。GlassBoard、GlassDesk、Mac Island & Dock 仅作为效果和技术对照，可研究合法可观察行为/必要的 REA，不未经审核复制第三方代码、商标或素材。
+
+**执行方式：研究 + 实施，不要只交另一份长篇计划。**
+1. 先做简洁但有证据的技术裁决，重点阅读官方 Windhawk Windows 11 Taskbar Styler、Taskbar Dock Animation、Mac Island & Dock 源码和当前本机启用的任务栏 Mod。对比（A）原生任务栏样式 + 原创小型 Windhawk Mod、（B）仅现成 Styler/Animation + 独立 Launchpad/Widget、（C）其他可回滚 Shell 适配；明确每条路的实际能力和风险。不要假设 WinUI3 能直接替换 Shell。
+2. 然后立即在**项目目录与隔离测试环境**实现第一份真正可见的 **单个原生任务栏 Dock**：透明玻璃、合适高度/间距、流畅邻项响应，保留真实应用状态、系统托盘和窗口操作。验证后让我亲自看实际运行画面。这是第一强制验收点，不是 Figma 或截图合成。
+3. 在首个 Dock 验收通过后，把真实 All Apps / 应用库与 Dock 入口整合，区分已安装应用与桌面文件，接入真实启动/搜索和中文输入；之后实现真实 GSMTC 音乐卡片、时钟和桌面层级。
+4. 制作统一模块管理器和安装/卸载恢复机制：Core、Widgets、可选 PowerToys 效率功能、可选 Native Adapter；复用已有第三方程序，用户选择才安装缺失依赖。每个版本都要可退出和回滚。最后交付可运行版本、安装包或明确的测试构建和操作说明。
+5. 每个阶段编译、测试、在真实 Windows 画面上验证、记录失败与资源数据。由我进行人工审美验收；不要让代理通过循环“自己觉得漂亮”冒充验收。最终版本必须满足 CLAUDE_ACCEPTANCE.md 中的发布门槛。
+
+**系统安全和授权边界：** 你可以直接读项目和参考仓库、在本项目内编写原创代码、构建与进行普通权限、非安装式试验。**真正修改生产 Windhawk、注入 explorer.exe、隐藏系统任务栏或桌面图标、修改注册表/开机启动、安装全局工具或重启 Explorer 前，先提供一次清晰的集中变更清单、备份/回退步骤，获得我明确批准。** 不要移动/删除任何桌面文件，不替换 Windows Shell/Winlogon/DWM；保留 Wallpaper Engine 与现有 Mod。若某一步受批准或兼容性限制，先完成可交付的安全部分并说明，不能假称已部署。
+
+开始工作后，请先告诉我你从实际源码和本机状态确认了什么、决定走哪条方案，然后**直接开始做第一个真正融合 Windows 原生任务栏的可运行版本**。不要停在讨论或再让我重新设计整个项目。最终交付应告诉我准确运行方式、文件路径、测试结果、失败项、如何回退和真实的可见效果证据。

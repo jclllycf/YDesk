@@ -1,0 +1,90 @@
+{
+  "comment": "Only native modern context-menu material. No Explorer window layout or background theme changes. Source: official Windhawk File Explorer Styler (GPL-3.0), unmodified.",
+  "theme": "",
+  "backgroundTranslucentEffect": "default",
+  "backgroundTranslucentEffectRegion": "",
+  "explorerFrameContainerHeight": 0,
+  "xamlDiagnosticsHandling": "alert",
+  "styleConstants": [
+    "Background=<WindhawkBlur BlurAmount=\"1\" TintColor=\"{ThemeResource YGlass}\" TintOpacity=\"0\" TintSaturation=\"1.15\" />",
+    "ElementBackground=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+    "ElementBackground2=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YElementTop2}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YElementBottom2}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentBackground=<SolidColorBrush Color=\"#F20A84FF\" />",
+    "BorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.45\" /><GradientStop Color=\"{ThemeResource YGlassEdgeBottom}\" Offset=\"1\" /></LinearGradientBrush>",
+    "ElementBorderBrush=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource YGlassEdge}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource YGlassEdgeLow}\" Offset=\"0.5\" /><GradientStop Color=\"{ThemeResource YGlassShade}\" Offset=\"1\" /></LinearGradientBrush>",
+    "BorderThickness=1",
+    "ElementBorderThickness=1",
+    "CornerRadius = 26",
+    "ElementCornerRadius = 14"
+  ],
+  "themeResourceVariables": [
+    "YGlass@Light=#FF1C1C1E",
+    "YGlass@Dark=#FF1C1C1E",
+    "YElement@Light=#FFFFFFFF",
+    "YElement@Dark=#FFFFFFFF",
+    "YGlassEdge@Light=#FFFFFFFF",
+    "YGlassEdge@Dark=#D9FFFFFF",
+    "YGlassEdgeLow@Light=#59FFFFFF",
+    "YGlassEdgeLow@Dark=#2EFFFFFF",
+    "SystemAccentColor=#FF0A84FF",
+    "SystemAccentColorLight1=#FF3A9BFF",
+    "SystemAccentColorLight2=#FF6CB4FF",
+    "SystemAccentColorLight3=#FFA0CEFF",
+    "SystemAccentColorDark1=#FF0A74E6",
+    "SystemAccentColorDark2=#FF0862C4",
+    "SystemAccentColorDark3=#FF064FA0",
+    "YFallback@Light=#FFF3F4F6",
+    "YFallback@Dark=#FF20242A",
+    "YGlassShade@Light=#29000000",
+    "YGlassShade@Dark=#33000000",
+    "YElementTop@Light=#80FFFFFF",
+    "YElementBottom@Light=#24FFFFFF",
+    "YElementTop@Dark=#4DFFFFFF",
+    "YElementBottom@Dark=#14FFFFFF",
+    "YElementTop2@Light=#4DFFFFFF",
+    "YElementBottom2@Light=#14FFFFFF",
+    "YElementTop2@Dark=#33FFFFFF",
+    "YElementBottom2@Dark=#0AFFFFFF",
+    "YTileOff@Light=#8CFFFFFF",
+    "YTileOffLow@Light=#33FFFFFF",
+    "YTileOff@Dark=#38FFFFFF",
+    "YTileOffLow@Dark=#14FFFFFF",
+    "YTileOffHover@Light=#66E0E0E0",
+    "YTileOffHoverLow@Light=#40B4B4B8",
+    "YTileOffHover@Dark=#47FFFFFF",
+    "YTileOffHoverLow@Dark=#24FFFFFF",
+    "YTrack@Dark=#40FFFFFF",
+    "AccentFillColorDefaultBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentFillColorSecondaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentFillColorTertiaryBrush:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentFillColorDefaultBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentFillColorSecondaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "AccentFillColorTertiaryBrush@Dark:=<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"{ThemeResource SystemAccentColorLight1}\" Offset=\"0\" /><GradientStop Color=\"{ThemeResource SystemAccentColorDark1}\" Offset=\"1\" /></LinearGradientBrush>",
+    "YGlassEdgeBottom@Dark=#59FFFFFF",
+    "YGlassEdgeBottom@Light=#59FFFFFF"
+  ],
+  "controlStyles": [
+    {
+      "target": "MenuFlyoutPresenter",
+      "styles": [
+        "RequestedTheme=2"
+      ]
+    },
+    {
+      "target": "MenuFlyoutPresenter > Border",
+      "styles": [
+        "Background:=$Background",
+        "BorderBrush:=$BorderBrush",
+        "BorderThickness=1",
+        "CornerRadius=24"
+      ]
+    },
+    {
+      "target": "MenuFlyoutPresenter",
+      "styles": [
+        "Background:=Transparent",
+        "CornerRadius=24"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "compareTitle": "WPF / 原生 DWM 材质对照",
+  "compareExit": "退出对照",
+  "materialProbe": "材质测试底板 · 用于观察 Dock 透色与模糊 · 随预览退出",
+  "allApps":"全应用", "search":"搜索演示应用…", "preview":"预览", "desktopPreview":"桌面体验预览",
+  "catalogHint":"受控演示目录 · 不会打开真实应用", "all":"全部", "create":"创作", "focus":"专注", "daily":"日常",
+  "empty":"没有匹配的演示应用", "emptyHint":"试试「笔记」或 Notes。", "selected":"已选择 {0} · 这是演示，不会启动程序。",
+  "theme":"切换深浅色", "language":"切换到 English", "glass":"切换玻璃 / 实色", "motion":"减少动画", "widgets":"显示 / 隐藏组件",
+  "quit":"退出预览", "close":"关闭", "back":"返回", "menu":"预览设置", "clock":"本地时间", "music":"音乐预览",
+  "song":"蓝色时刻", "artist":"原创视觉样例 · 无音频", "play":"演示播放", "pause":"演示暂停", "previous":"上一张预览", "next":"下一张预览",
+  "noAudio":"仅预览，不控制播放器", "solid":"实色", "acrylic":"玻璃", "fallback":"实色降级", "unknownMaterial":"材质待确认",
+  "materialHint":"按窗口显示系统材质状态；真实效果请目视检查。", "showAgain":"重新显示桌面组件", "favorite":"收藏", "unfavorite":"取消收藏",
+  "localOnly":"设置只保存在本项目", "unsaved":"设置未保存，原配置已保留。", "previewCount":"{0} 个演示应用", "demoLabel":"演示",
+  "inspect":"材质与交互检查", "checkGuide":"检查玻璃的失焦表现、边缘点击和中文输入。Esc 先清空搜索，再关闭。原任务栏保持不变。",
+  "active":"激活", "inactive":"失焦", "playingDemo":"正在演示", "pausedDemo":"已暂停演示", "favoriteFilter":"收藏",
+  "desktopCollection":"应用收纳", "desktopHint":"桌面应用原地收纳 · 文件与快捷方式保留原位", "desktopTab":"桌面应用", "demoTab":"演示样例",
+  "searchDesktop":"搜索桌面应用…", "desktopEmpty":"没有匹配的桌面应用快捷方式", "desktopCount":"{0} 个桌面应用",
+  "collecting":"正在收集桌面应用…", "collectionPartial":"部分入口暂不可用", "entryUnavailable":"这个入口暂时无法打开，原快捷方式已保留。",
+  "persistentGlass":"保持组件玻璃", "refreshCollection":"刷新桌面应用", "dockHint":"应用收纳与收藏 · 悬停查看 · 菜单可退出"
+}

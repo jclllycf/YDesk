@@ -1,0 +1,337 @@
+{
+  "schemaVersion": 1,
+  "stage": "M1-R1 local prototype",
+  "sdk": "10.0.403",
+  "target": "net10.0-windows10.0.26100.0/win-x64",
+  "checkedAtUtc": "2026-11-01T13:36:37.1354873+00:00",
+  "check": "Physical archive SHA512, NuGet signature verification and verified signature-normalized content hash against lock data",
+  "packages": [
+    {
+      "id": "Microsoft.WindowsAppSDK",
+      "version": "2.6.4",
+      "relationship": "Direct",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk/2.6.4/microsoft.windowsappsdk.2.6.4.nupkg",
+      "nupkgFileHashSha512": "5qiuWcnKEjGW+F2D9bJot1rpZVldus89M22PqC968xsf4pPk4W426Fib0ztXPE0GXvEFmZyz7T//RErEVSKQrw==",
+      "contentHash": "Q8DtDcFEvcOslXBly4kH44EBSbiUsNAzjkTaVioerP3tTjMktMY0DC5Z0a7/KzwDXKYzJ8ao0RLF07KbKigUiw==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        },
+        {
+          "file": ".packages\\microsoft.windowsappsdk\\2.6.4\\NOTICE.txt",
+          "sha256": "572B43D41DEA717DAE7DC5DE69ACB20A74DF025E8F5A3C0AA6F7BCA02615E23C"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.Web.WebView2",
+      "version": "1.0.3719.77",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3719.77/microsoft.web.webview2.1.0.3719.77.nupkg",
+      "nupkgFileHashSha512": "Cpq7EGgijiCN0lg1RlTZuZcRkzyo/USU9cEJMSPh6FG4PLjmTEpJ5NKuJqQ06ONnVVARCcTLf31IjjhFJUrApw==",
+      "contentHash": "t+ucyKw5NTwMjsUrDF6R9Lk40lpcKQD1/HgyGFxl49tdA4h9dKlsj6FYGEmDRpFNfnTpENuTypMcdbrlkqBdDA==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "LICENSE.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.web.webview2\\1.0.3719.77\\LICENSE.txt",
+          "sha256": "0AF8F1B807512AAE39C2AC1AA4D0CAE65CABECB6FD554B8439A5162A0D6ECA55"
+        },
+        {
+          "file": ".packages\\microsoft.web.webview2\\1.0.3719.77\\NOTICE.txt",
+          "sha256": "106423785C5B7EBA0A8E61D1837F2132E9C828E20AD530F565D981C1DF60DD90"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.Windows.AI.MachineLearning",
+      "version": "2.4.89",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.ai.machinelearning/2.4.89/microsoft.windows.ai.machinelearning.2.4.89.nupkg",
+      "nupkgFileHashSha512": "p9TPWWFeH+EKgYBLUmLW9u+sYxlL0N2LOHtlrH6SI7o7x+hHeuodSYXIqjLvYXWicTgCR5hlqFL/1rEJ6o9ELw==",
+      "contentHash": "uc+Lej0vmZJprvHEuNJs7xMegoParROM9pZ2a7uMeXQiELva42V1wAUoYHCsw/u5ho/nwkYasiSFWZ95ABot3A==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windows.ai.machinelearning\\2.4.89\\license.txt",
+          "sha256": "66395F8CB219087FAE2BD025010BD9076B736C14F03B48F20295471C0C376814"
+        },
+        {
+          "file": ".packages\\microsoft.windows.ai.machinelearning\\2.4.89\\ThirdPartyNotices.txt",
+          "sha256": "FB0AF774B4D7CFFC5B9D046F2AAEADE2F37DF2F80ABF8033C95DFFFCC77A8866"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.Windows.SDK.BuildTools",
+      "version": "10.0.26100.4654",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/10.0.26100.4654/microsoft.windows.sdk.buildtools.10.0.26100.4654.nupkg",
+      "nupkgFileHashSha512": "kXdAbJ9Vu1gFheVpgqdxFqbamlponIVeVEnnkIzuvLkcaGrQOoJwaZSRcrhwICgc1UZCoPUE4FWZKxHWTW4s3Q==",
+      "contentHash": "2mgcOlj/t2RfSyyw+pVESfO+Tk1RkfQzto9Vrq42M1lUQIfQEwbi8QLha9GXWIOj+TFzeHIEJckIoF25mgiM8A==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "https://aka.ms/WinSDKLicenseURL",
+      "localNoticeFiles": [],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.Windows.SDK.BuildTools.MSIX",
+      "version": "1.7.251221100",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools.msix/1.7.251221100/microsoft.windows.sdk.buildtools.msix.1.7.251221100.nupkg",
+      "nupkgFileHashSha512": "3OEJjmDvPQH649p73taTt2n4AeY9dMg/gaDdZHQZh4xOOTAjdfuzuuw2FxSedpQuP9Pbki7FNGoE1mM4kjf0Mw==",
+      "contentHash": "f4aIZJ0NUth2403oxrpR+9rxVzZVI6dabqB21u8ncnk8eJAKCs9m77E4iYAnvP1YwrRe4axz3f8+yUcttNSfEA==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "sdk_license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windows.sdk.buildtools.msix\\1.7.251221100\\NOTICE.txt",
+          "sha256": "F09EBF5DE6A5C8E7EBC900BB2E52AF2F75E13610A1CF91E1514530E448D956C3"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.AI",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.ai/2.6.4/microsoft.windowsappsdk.ai.2.6.4.nupkg",
+      "nupkgFileHashSha512": "sVDeNLdmsVQEfcJgy44+Yx2E7R6pYg8f0/m0z5YntGINiDItIiTHmIVbBBfsOya59NQ2Fkr70UEbwgSHxvrf8w==",
+      "contentHash": "6u7kDP6ykTnLWmpsSsRvkQr9RvTql1bEjdqBEWXKAPq95b8VBgUjBtnMXdJaNn3uP655kWy2Wo78Yi5L5RaiKQ==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.ai\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.Base",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.base/2.6.4/microsoft.windowsappsdk.base.2.6.4.nupkg",
+      "nupkgFileHashSha512": "AtOQq7SKB6KhI6QvqjwK+T/9Ckc+twpeG9ogNxiY+5F8zZyzWM/YV4E7RUAFeVsaA91oaUfk6Ejf5okvYmPJUw==",
+      "contentHash": "h9N9+RfWYMYtf0OB7zAIMo/bJhSv3Ea4YhO+y7j6V3TDVldx9hSNj/LkrbfMT9M9o3FojXIowRSb8ArYlNeKvA==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.base\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        },
+        {
+          "file": ".packages\\microsoft.windowsappsdk.base\\2.6.4\\NOTICE.txt",
+          "sha256": "572B43D41DEA717DAE7DC5DE69ACB20A74DF025E8F5A3C0AA6F7BCA02615E23C"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.DWrite",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.dwrite/2.6.4/microsoft.windowsappsdk.dwrite.2.6.4.nupkg",
+      "nupkgFileHashSha512": "m/AFi27RRbWiXB3Doh8xzd93osSiZTCfi5n+FfoWgWWLAm5vkibVQaebS42bOmUfxhmXrhI3IXsBxR3p2ilnUQ==",
+      "contentHash": "j2XW/DHmG27Rp5sI7xZ1NOHupaC7QBqE6X+6aa+XWpzPD+HXmkrWz1SP3EK/cW4CIhAnoy/C5JJzhSurtxBoCA==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.dwrite\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.Foundation",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.foundation/2.6.4/microsoft.windowsappsdk.foundation.2.6.4.nupkg",
+      "nupkgFileHashSha512": "46v0jye4vNfiLTw5D3R02BndaK7lZG41e/1KKDytc7IqNGB47s/oi4fEp84ZFQM8BOH3gKIgOKVq0sLHGL9MmQ==",
+      "contentHash": "WHioxawiHrIF0QIWsSIq6WpgZ7pR46peJC8ru99NSrtqx3puhsz8UH71sRdLyQ6DMN7D1t38LnHJ6g1f7aKAfw==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.foundation\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.InteractiveExperiences",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.interactiveexperiences/2.6.4/microsoft.windowsappsdk.interactiveexperiences.2.6.4.nupkg",
+      "nupkgFileHashSha512": "OKPTGixs//9bvk1ZkfRvRrsoLNx0ygTGM0EnrMB7pl+58fXRbVL0hPsdtor001FrK5PSLIpelnJqpMg/n1EUog==",
+      "contentHash": "pKTwHkItGBk6CY1QnByqUoEGaKGyZApzjGzwngZ7oe0rdLTq/viH9vd8g0PXJH1iNPDddwsTyVV91PE319LA7A==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.interactiveexperiences\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.ML",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.ml/2.6.4/microsoft.windowsappsdk.ml.2.6.4.nupkg",
+      "nupkgFileHashSha512": "RU96MeJwtV4rl40nPKZRHuITk3T4TrPEzW7btlX+srvHbe3fZDYwkGvALTJFAudf5lCA6C2+NTiAp+w5Z76LSA==",
+      "contentHash": "2Z6SFua1dnPNlYHRERIDBjF8Y/ToMTPeRA8pZYNLQTZ8BHK9Ok9+mPnR7bSDqbpAIc46XbmxHTy+ZhmLHFOUug==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.ml\\2.6.4\\license.txt",
+          "sha256": "656AAB74C15AA9F9964BCDCC993EB2755CBDB4822D5E0E3BC61D2E281897F758"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.Runtime",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.runtime/2.6.4/microsoft.windowsappsdk.runtime.2.6.4.nupkg",
+      "nupkgFileHashSha512": "XgxTuYOrEPAQuy1jfg/xmSeysufKF4FuCifF1eue4xbqFXnuFXKPwCkxdzDoepIYK2qLQOqHYQE8kApOk+Otug==",
+      "contentHash": "QArtzzUL7r2QpgyvDCWDBcXyv/RJxL+jQR42pJiseqnrLbHoq6izvTzqqmTkPrdXZD/FlR7x4uKzLeNeLxD7DQ==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.runtime\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        },
+        {
+          "file": ".packages\\microsoft.windowsappsdk.runtime\\2.6.4\\NOTICE.txt",
+          "sha256": "572B43D41DEA717DAE7DC5DE69ACB20A74DF025E8F5A3C0AA6F7BCA02615E23C"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.Search",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.search/2.6.4/microsoft.windowsappsdk.search.2.6.4.nupkg",
+      "nupkgFileHashSha512": "tOWU6CgUUH7a4w11twEspK/VPZdRisXFr56a3EfRSGFARscVkPRoPukFBJSZZzEN3jODVFd2wsKO4disM8Lavg==",
+      "contentHash": "HebiZBrawtoZWpdJ9/kM1AvqE+xlyy1n5epLjBjgpEll6Tsh12zBnh7w9PWbsUwaT9dXBxDCbNi8azHpb7b1tQ==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.search\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.Widgets",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.widgets/2.6.4/microsoft.windowsappsdk.widgets.2.6.4.nupkg",
+      "nupkgFileHashSha512": "EbbHEMRPLYFM9iFAxYIa8tNgOE++hLMqaK1lY+LNu+DwnBd21gjCXEFd3hStK8EED8nZi3YNrblGKlBqBoBh/Q==",
+      "contentHash": "82j92RQ0pfUzAfxXPiuU6t3q6n6ywRx6m8TChGzfmm2C1pal+Ni1O9mLQPx8Ofc0BT/7RCxIJ8fJ4UVRpAFTlg==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.widgets\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "Microsoft.WindowsAppSDK.WinUI",
+      "version": "2.6.4",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.winui/2.6.4/microsoft.windowsappsdk.winui.2.6.4.nupkg",
+      "nupkgFileHashSha512": "NbLeB+YQ47NIxG0OmnirzfRmrgwKdP9wouKx4NnGJnPBYAWrf/2TB/1Nqci/Q0eLxZkFkTruc1+4Nx5sT9MqyQ==",
+      "contentHash": "AyQN+i9GEhwIt9YZA/fQXGZOLluKBfqtfwGCU8t9mbWtyABivaVsKZ7oZLxm1cGxhdlOhnUhZRfBO/1BV4+MUA==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "license.txt",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\microsoft.windowsappsdk.winui\\2.6.4\\license.txt",
+          "sha256": "5B11E6347756E40FE0274BC08C97F89201B94F0D50181A09A00F1F4740840501"
+        },
+        {
+          "file": ".packages\\microsoft.windowsappsdk.winui\\2.6.4\\NOTICE.txt",
+          "sha256": "E25393C0D340A1821827B093FA4DBBFCCCD8FEB7BF769E7FA773E3955CD5314B"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    },
+    {
+      "id": "System.Numerics.Tensors",
+      "version": "9.0.0",
+      "relationship": "Transitive",
+      "source": "https://api.nuget.org/v3-flatcontainer/system.numerics.tensors/9.0.0/system.numerics.tensors.9.0.0.nupkg",
+      "nupkgFileHashSha512": "razlju7UgILQ/Vb7BoW1RR/xIEBDc8Ynq0sRk74KpLBHay3QMZJfgK8ly4IEzlJlbFYlCOxpdPa7DNBUYaYtIw==",
+      "contentHash": "hyJB4UlpAi19Xr9AXzu2NuagKC4lPfHObNMEAA0HmqFz2rX7wKgzeYzO/jM/eBHDhnUGFFEjk5cOoJaxqg5J4A==",
+      "hashMatchesLock": true,
+      "signatureVerification": "passed: dotnet nuget verify --all",
+      "licenseDeclaration": "MIT",
+      "localNoticeFiles": [
+        {
+          "file": ".packages\\system.numerics.tensors\\9.0.0\\LICENSE.TXT",
+          "sha256": "D7A68596AB69B06F51CA278A6545148E4269A9381C26D597C13DF5D88E08CF5B"
+        },
+        {
+          "file": ".packages\\system.numerics.tensors\\9.0.0\\THIRD-PARTY-NOTICES.TXT",
+          "sha256": "40686C6447A7D5B5D3693068E4571B5F483D7ED335AEEE773EF662440DE4C5D5"
+        }
+      ],
+      "publicRedistributionReview": "pending",
+      "loadedFeatureClaim": "Package presence does not mean its optional features are used."
+    }
+  ]
+}

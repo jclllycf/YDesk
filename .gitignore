@@ -1,0 +1,30 @@
+# Generated build and test outputs
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+*.tmp
+node_modules/
+dist/
+build/
+coverage/
+.cache/
+*.db-shm
+*.db-wal
+
+# Private local machine observations and screenshots
+local-private/
+*.dmp
+
+# Large research captures (video frames, timelines): kept on disk, not in history
+RESEARCH/assets/
+NVIDIA Corporation/
+
+# Project-local R1 toolchain, package caches and preview state
+.tools/
+.artifacts/
+.local/
+.packages/
