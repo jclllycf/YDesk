@@ -120,6 +120,38 @@ inline std::map<std::wstring, bool> EnabledModules(std::wstring const& json) {
 
 }  // namespace provider_status_detail
 
+// The key under "enabled" in PowerToys' settings.json for each YDesk tool id (productivity_tools.h).
+// nullptr: the tool is not one module's switch (settings page / startup).
+inline wchar_t const* PowerToysModuleKey(std::wstring const& toolId) {
+    struct Pair { wchar_t const* tool; wchar_t const* module; };
+    static constexpr Pair pairs[] = {
+        {L"advanced-paste", L"AdvancedPaste"}, {L"text-extractor", L"TextExtractor"}, {L"color-picker", L"ColorPicker"},
+        {L"quick-accent", L"QuickAccent"}, {L"always-on-top", L"AlwaysOnTop"}, {L"crop-thumbnail", L"CropAndLock"},
+        {L"crop-reparent", L"CropAndLock"}, {L"crop-screenshot", L"CropAndLock"}, {L"grab-and-move", L"GrabAndMove"},
+        {L"find-mouse", L"FindMyMouse"}, {L"mouse-highlighter", L"MouseHighlighter"}, {L"screen-ruler", L"Measure Tool"},
+        {L"peek", L"Peek"}, {L"explorer-addons", L"File Explorer Preview"}, {L"file-locksmith", L"File Locksmith"},
+        {L"image-resizer", L"Image Resizer"}, {L"new-plus", L"NewPlus"}, {L"power-rename", L"PowerRename"},
+        {L"awake", L"Awake"}, {L"command-palette", L"CmdPal"}, {L"shortcut-guide", L"Shortcut Guide"},
+        {L"environment", L"EnvironmentVariables"}, {L"registry-preview", L"RegistryPreview"}, {L"command-not-found", L"CmdNotFound"},
+    };
+    for (auto const& p : pairs) if (toolId == p.tool) return p.module;
+    return nullptr;
+}
+
+// Whether PowerToys itself has the tool's module switched on: 1 on, 0 off, -1 unknown (no settings
+// file, or the module is not listed). Reads one small file; nothing is written.
+inline int ToolEnabledInPowerToys(std::wstring const& toolId) {
+    auto key = PowerToysModuleKey(toolId);
+    if (!key) return -1;
+    wchar_t* local = nullptr;
+    std::wstring path;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) path = std::wstring(local) + L"\\Microsoft\\PowerToys\\settings.json";
+    CoTaskMemFree(local);
+    auto enabled = provider_status_detail::EnabledModules(provider_status_detail::ReadUtf8File(path));
+    auto it = enabled.find(key);
+    return it == enabled.end() ? -1 : (it->second ? 1 : 0);
+}
+
 // Reads everything; changes nothing. Safe to call from any thread, a few milliseconds.
 inline ProviderInfo ReadProviders() {
     using namespace provider_status_detail;
@@ -193,7 +225,7 @@ inline ProviderInfo ReadProviders() {
     return info;
 }
 
-inline std::wstring ProviderStatusReport(ProviderInfo const& info) {
+inline std::wstring ProviderStatusReport(ProviderInfo const& info, std::wstring const& extra = L"") {
     using namespace provider_status_detail;
     auto yes = [](bool b) { return std::wstring(b ? L"true" : L"false"); };
     std::wstring json = L"{\n  \"powertoys\": {\n";
@@ -212,7 +244,7 @@ inline std::wstring ProviderStatusReport(ProviderInfo const& info) {
         json += L"{\"id\": " + Quote(m.id) + L", \"enabled\": " + yes(m.enabled) + L", \"version\": " + Quote(m.version) + L", \"include\": " + Quote(m.include) + L"}";
         first = false;
     }
-    json += L"\n    ]\n  },\n  \"note\": \"read-only report; nothing was started, stopped or written\"\n}\n";
+    json += L"\n    ]\n  },\n" + extra + L"  \"note\": \"read-only report; nothing was started, stopped or written\"\n}\n";
     return json;
 }
 

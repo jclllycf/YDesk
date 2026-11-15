@@ -176,6 +176,7 @@ private:
             ~SlowOpen() { if (ULONGLONG took = GetTickCount64() - began; took >= 200) Log(L"behind: starting a window capture took %llu ms (UI thread)", took); }
         } slowOpen;
         auto c = std::make_unique<Capture>();
+        ULONGLONG slowSteps[4]{};  // (diagnostics for a slow start, logged below)
         c->hwnd = h;
         c->id = ++m_nextId;
         c->bounds = r;
@@ -183,12 +184,18 @@ private:
             auto factory = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>();
             winrt::com_ptr<interop::IGraphicsCaptureItemInterop> itemInterop;
             winrt::check_hresult(winrt::get_unknown(factory)->QueryInterface(interop::IID_IGraphicsCaptureItemInterop, itemInterop.put_void()));
+            ULONGLONG t0 = GetTickCount64();
             winrt::check_hresult(itemInterop->CreateForWindow(h, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(),
                                                               winrt::put_abi(c->item)));
+            ULONGLONG t1 = GetTickCount64();
             c->poolSize = c->item.Size();
+            ULONGLONG t2 = GetTickCount64();
             c->pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
                 m_gpu.Device(), winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, c->poolSize);
+            ULONGLONG t3 = GetTickCount64();
             c->session = c->pool.CreateCaptureSession(c->item);
+            ULONGLONG t4 = GetTickCount64();
+            slowSteps[0] = t1 - t0; slowSteps[1] = t2 - t1; slowSteps[2] = t3 - t2; slowSteps[3] = t4 - t3;
             try { c->session.IsBorderRequired(false); } catch (...) {}
             try { c->session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { c->session.MinUpdateInterval(std::chrono::milliseconds(16)); } catch (...) {}
@@ -199,7 +206,16 @@ private:
                 if (it != m_captures.end()) OnFrame(**it, pool);
                 else if (auto stale = pool.TryGetNextFrame()) stale.Close();
             });
+            ULONGLONG t5 = GetTickCount64();
             c->session.StartCapture();
+            ULONGLONG t6 = GetTickCount64();
+            if (t6 - t0 >= 200) {
+                wchar_t cls[64]{}, title[64]{};
+                GetClassNameW(h, cls, 64);
+                GetWindowTextW(h, title, 64);
+                Log(L"behind: capture start steps (ms) item=%llu size=%llu pool=%llu session=%llu settings=%llu start=%llu for %ls '%ls'", slowSteps[0],
+                    slowSteps[1], slowSteps[2], slowSteps[3], t5 - t0 - slowSteps[0] - slowSteps[1] - slowSteps[2] - slowSteps[3], t6 - t5, cls, title);
+            }
             Trace(L"behind: capturing %ls [%d,%d %dx%d]", h, r);
         } catch (winrt::hresult_error const& e) {
             Close(*c);

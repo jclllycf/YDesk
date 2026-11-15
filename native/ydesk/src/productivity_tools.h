@@ -9,6 +9,7 @@
 #include <iterator>
 #include "strings.h"
 #include "integrated_runtime.h"
+#include "provider_status.h"
 
 namespace ydesk {
 inline wchar_t const* ToolText(wchar_t const* en, wchar_t const* zh) {
@@ -46,9 +47,42 @@ inline constexpr ProductivityTool kProductivityTools[] = {
     {L"registry-preview", L"Registry Preview", L"注册表预览", L"RegistryPreview", L"Local\\RegistryPreviewEvent-4C559468-F75A-4E7F-BC4F-9C9688316687", 4},
     {L"command-not-found", L"Command Not Found", L"找不到命令", L"CmdNotFound", nullptr, 4},
 };
+// Per YDesk tool: is its PowerToys module on, does its activation event exist right now (it does
+// while the module's process is up), and what that means for pressing the tool. Read-only.
+inline std::wstring ToolHealthJson(ProviderInfo const& info);  // (below, after the helpers it needs)
 inline ProductivityTool const* FindProductivityTool(std::wstring const& id) {
     for (auto const& tool : kProductivityTools) if (id == tool.id) return &tool;
     return nullptr;
+}
+inline int ToolHealthState(ProductivityTool const& tool, ProviderInfo const& info, bool* eventPresent) {
+    // 0 ready, 1 off in PowerToys, 2 PowerToys not running, 3 on, but no activation event (open its page)
+    bool present = false;
+    if (tool.event) {
+        if (HANDLE e = OpenEventW(SYNCHRONIZE, FALSE, tool.event)) { present = true; CloseHandle(e); }
+    }
+    if (eventPresent) *eventPresent = present;
+    if (info.ptDir.empty()) return 2;
+    auto key = PowerToysModuleKey(tool.id);
+    auto it = key ? info.ptEnabled.find(key) : info.ptEnabled.end();
+    if (it != info.ptEnabled.end() && !it->second) return 1;
+    if (!info.ptRunner) return 2;
+    if (tool.event && !present) return 3;
+    return 0;
+}
+inline std::wstring ToolHealthJson(ProviderInfo const& info) {
+    static wchar_t const* const names[] = {L"ready", L"off in PowerToys", L"PowerToys not running", L"on, but its event is not up (module process not running)"};
+    std::wstring json = L"  \"ydeskTools\": [";
+    bool first = true;
+    for (auto const& tool : kProductivityTools) {
+        bool present = false;
+        int state = ToolHealthState(tool, info, &present);
+        auto key = PowerToysModuleKey(tool.id);
+        json += (first ? L"\n    " : L",\n    ");
+        json += L"{\"id\": \"" + std::wstring(tool.id) + L"\", \"module\": \"" + (key ? key : L"") + L"\", \"eventPresent\": " + (present ? L"true" : L"false") +
+                L", \"health\": \"" + names[state] + L"\"}";
+        first = false;
+    }
+    return json + L"\n  ],\n";
 }
 inline bool ProductivityEnabled() {
     return GetPrivateProfileIntW(L"productivity", L"enabled", 0, SettingsPath().c_str()) != 0;
@@ -131,6 +165,15 @@ inline int RunProductivityTool(std::wstring const& id, bool settings = false, bo
     auto* tool = FindProductivityTool(id);
     if (!tool && id != L"startup" && id != L"settings") return ERROR_INVALID_PARAMETER;
     if (id == L"startup") quiet = true;
+    // PowerToys itself has the module off: say so and open its settings page, instead of waiting
+    // seconds for an event that will never exist (and possibly starting the runner for nothing).
+    if (tool && !settings && ToolEnabledInPowerToys(id) == 0) {
+        auto dir = PowerToysDirectory();
+        if (!quiet) ProductivityError(L"This tool is turned off in PowerToys. YDesk opens its PowerToys settings page; switch it on there.",
+                                      L"此工具在 PowerToys 中已关闭。YDesk 将打开其 PowerToys 设置页，请在那里启用。");
+        if (!dir.empty()) StartToolProcess(dir + L"PowerToys.exe", L"--open-settings=" + std::wstring(tool->page));
+        return ERROR_NOT_READY;
+    }
     auto bundled = BundledPowerToysDirectory();
     bool bundledRunning = !bundled.empty() && ToolProcessRunning(bundled + L"PowerToys.exe");
     if (tool && tool->event && !settings && (bundled.empty() || bundledRunning) && SignalProductivityEvent(tool->event)) return 0;

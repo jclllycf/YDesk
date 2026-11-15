@@ -211,7 +211,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         // Read-only report of PowerToys and Windhawk (provider_status.h), written as UTF-8 JSON.
         auto file = ArgText(L"--providers");
         if (file.empty()) return ERROR_INVALID_PARAMETER;
-        std::string utf8 = ydesk::Utf8(ydesk::ProviderStatusReport(ydesk::ReadProviders()));
+        std::string utf8 = ydesk::Utf8([&] { auto info = ydesk::ReadProviders(); return ydesk::ProviderStatusReport(info, ydesk::ToolHealthJson(info)); }());
         HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) return GetLastError();
         DWORD written = 0;

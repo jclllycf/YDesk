@@ -100,6 +100,10 @@ public:
         LiquidStyle labelStyle = SurfaceStyle(Material::Dock, 200);
         labelStyle.bezel = 22;  // a small capsule: the narrower edge band it always had
         labelStyle.depth = 10;
+        // No outer shadow: it was clipped by the label surface's rectangle, which showed as a darker
+        // column from the label down to the hovered icon (user's screenshot, 2026-11-15).
+        labelStyle.shadowOpacity = 0;
+        labelStyle.shadowOffset = 0;
         m_labelGlass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), labelStyle, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         wallpaper.Listen([this] { QueueGlass(); });
