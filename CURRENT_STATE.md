@@ -4,6 +4,13 @@ This file is the active project handoff. Check actual source code, Git status, t
 
 Latest product contract: one YDesk installer/product/settings host and unified internal runtime/resource/boundary management, preserving selected upstream feature implementations and necessary runners/engines. Internal helper processes are allowed and their combined overhead must be measured. See `PLANS/YDESK_INTEGRATED_DISTRIBUTION_2026-11-13.md`. This is the user's clarified final goal; a replacement custom host is not a prerequisite.
 
+## 2026-11-15 (07:34): shell mod updated — 3-window capture cap installed (user approved)
+
+- **Installed mod: `local@ydesk-control-center_0.3.0_072628.dll`**, sha256 `338A4819F3ADC4E74DE078CBD37C89E07ABDFAA038F7854A9D38F335412FBCE1`, built from `modules/control-center/engine-frozen-2026-11-15` (cap of 3 window captures in the shell, slow-start logging). `Install-ControlCenterMod.ps1 -Mode Update` ran with one UAC prompt: success, library switched in the registry, **the new DLL is loaded in ShellExperienceHost 37508 and both ShellHost processes (31952, 46712)** (hot swap, no host restarted, no crash events in the following 15 min).
+- **Verified after the swap:** Win+N → Notification Center, Win+A → Quick settings, Win+Space layout restored, in two repeat runs. The very first panel check, a few seconds after the swap, opened Notification Center for Win+A (transient, not repeated). Ten Win+A openings: colour→shown 22–29 ms each, one window behind each time, no capture start ≥200 ms.
+- **Not verified:** the case the cap is for (4+ windows under the column). I could not stage it safely; the effect on the stalls is unproven until it happens in normal use (look for `behind: starting a window capture took` in `%LOCALAPPDATA%\YDesk\control-center.log`).
+- **Rollback (one UAC prompt):** `pwsh .local\mod-r29\rollback-mod.ps1` (restores the saved record/source of `…_012618.dll` and runs `-Mode Update`); or `Install-ControlCenterMod.ps1 -Mode Restore` to remove the mod. Backups: `.local/mod-r29/backup-installed-012618/`; both DLLs remain in `C:\ProgramData\Windhawk\Engine\Mods\64`.
+
 ## 2026-11-15 (morning): R30 installed — Dock label shadow, PowerToys milestone 2, Win+A analysis
 
 - **Installed: R30, SHA256 `BD21A094135B090022944AD5AB8134192E8B7F4FBF2630F8720679AC73C78584`** (commit `de98250`). Rollback: R29 `3C9BB9EF…` (`.local/mainline-r24-2026-11-15/candidate-r29/ydesk-r29-installed-backup.exe`) then R28…R18. Win+N / Win+A / Win+Space opened and closed; protected files unchanged.
