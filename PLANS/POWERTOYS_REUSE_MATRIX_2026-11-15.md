@@ -50,6 +50,6 @@ Not selected (kept for the record): Command Not Found (off in the user's PowerTo
 
 ## Hazards that apply to every R1 module
 - Single-instance mutexes use fixed names (`Local\PowerToys_<Module>_InstanceMutex`): **a running PowerToys makes YDesk's copy exit**. Sandbox tests are therefore the only clean test while the original is installed.
-- Settings location is fixed to `%LOCALAPPDATA%\Microsoft\PowerToys` (✔). Per-process redirect of `LOCALAPPDATA` gives YDesk ownership without patching (needs verification per app: WinAppSDK/WebView2 caches also move).
+- Settings location is fixed to `%LOCALAPPDATA%\Microsoft\PowerToys` (✔). **Measured 2026-11-16 (Windows Sandbox): redirecting the `LOCALAPPDATA` variable does NOT move it** — the managed app uses the known-folder API and wrote `settings.json` and logs to the default location. YDesk therefore shares that folder with any installed PowerToys (settings continuity, but no private data root); a private root would need a source patch + build (no .NET SDK installed yet) or a separate Windows account.
 - Runner-PID argument: apps that get a PID exit when that process exits; YDesk can pass its own PID or none (Color Picker supports none ✔).
 - Self-contained pool: `WinUI3Apps` shares ~500 MB; ship only the closure each module needs (to be computed with the deps files).
