@@ -347,6 +347,22 @@ int RunShell(HINSTANCE instance) {
         // YDesk's own Start, in place of Windows Start ([start] own=0 turns it off).
         ydesk::StartPanel start(gpu, wallpaper, instance);
         startupStage(L"Start created");
+        // YDesk-owned Awake (awake_module.h): holds no thread while passive; state is released on exit.
+        ydesk::AwakeModule awake;
+        auto applyAwake = [&awake] {
+            auto path = ydesk::SettingsPath();
+            auto read = [&](wchar_t const* key, wchar_t const* fallback) {
+                wchar_t buffer[32]{};
+                GetPrivateProfileStringW(L"awake", key, fallback, buffer, 32, path.c_str());
+                return std::wstring(buffer);
+            };
+            auto mode = read(L"mode", L"passive"), minutes = read(L"minutes", L"60");
+            if (!ydesk::ValidAwakeMode(mode)) mode = L"passive";
+            if (!ydesk::ValidAwakeMinutes(minutes)) minutes = L"60";
+            awake.Apply(ydesk::ParseAwakeMode(mode), read(L"display", L"0") == L"1", static_cast<unsigned long long>(_wtoi(minutes.c_str())) * 60000ull);
+            ydesk::Log(L"Awake module: mode=%ls display=%ls minutes=%ls running=%d", mode.c_str(), read(L"display", L"0").c_str(), minutes.c_str(), awake.Running() ? 1 : 0);
+        };
+        applyAwake();
         // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
@@ -357,6 +373,7 @@ int RunShell(HINSTANCE instance) {
                     settings = std::make_unique<ydesk::SettingsPanel>(gpu, wallpaper, instance);
                     settings->onChanged = [&](std::wstring const& key) {
                         if (key == L"dock.maximized") dock.ReloadPreferences();
+                        if (key.rfind(L"awake.", 0) == 0) applyAwake();
                     };
                     settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(); };
                     settings->onArrangeTray = [&] {

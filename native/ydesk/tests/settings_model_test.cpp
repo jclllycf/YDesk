@@ -12,6 +12,8 @@ int wmain(int argc, wchar_t** argv) {
     SettingsModel model(path);
     assert(model.Value(L"glass.strength") == L"100" && !model.Dirty());
     assert(!model.Set(L"unknown.key", L"1"));
+    assert(model.Set(L"awake.mode", L"timed") && !model.Set(L"awake.mode", L"on") && model.Set(L"awake.minutes", L"90") && !model.Set(L"awake.minutes", L"0") && !model.Set(L"awake.minutes", L"9999") && model.Set(L"awake.display", L"1") && !model.RestartNeeded());
+    assert(model.Set(L"awake.mode", L"passive") && model.Set(L"awake.minutes", L"60") && model.Set(L"awake.display", L"0"));
     for (auto bad : {L"-1", L"201", L"001", L"x", L"1\n[section]", L"1.5"}) assert(!model.Set(L"glass.strength", bad));
     assert(!model.Set(L"glass.rainbow", L"301"));
     assert(!model.Set(L"statusbar.tray", L"true"));
@@ -47,3 +49,4 @@ int wmain(int argc, wchar_t** argv) {
     assert(DeleteFileW(path.c_str()));
     puts("PASS same-key conflict, reload/discard, restart flags and failed-write preservation");
 }
+

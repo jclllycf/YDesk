@@ -367,6 +367,9 @@ private:
             ToolText(L"The installed providers (PowerToys, Windhawk) supply these tools; YDesk only opens them and reports their state below.", L"这些功能由已安装的 PowerToys、Windhawk 提供，YDesk 只负责打开并在下方显示其状态。") :
             ToolText(L"Original tool implementations are included in YDesk. Runtime shows which copy is running and lets you take over an existing instance.", L"YDesk 已携带原功能实现。在“运行管理”查看实际运行归属并接管已有实例。"), 104);
         if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 104);
+        Setting(L"awake.mode", L"Awake", L"保持唤醒", L"YDesk's own Awake: keep the PC awake indefinitely or for a set time. Applies at once; nothing runs while passive.", L"YDesk 内置保持唤醒：长期或限时阻止电脑睡眠。立即生效，被动模式下不运行任何组件。");
+        Setting(L"awake.display", L"Awake: keep screen on", L"保持唤醒：屏幕常亮", L"Also keep the display on while Awake is active.", L"唤醒期间同时保持屏幕常亮。");
+        Setting(L"awake.minutes", L"Awake: timed duration", L"保持唤醒：限时时长", L"Minutes for Timed mode. Use Left / Right to step through 15, 30, 60, 120, 240 and 480.", L"限时模式的分钟数，使用左右方向键在 15、30、60、120、240、480 间切换。");
         Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
@@ -445,6 +448,8 @@ private:
         auto value = m_model.Value(id);
         if (id == L"glass.mode") return value == L"1" ? ToolText(L"Light", L"浅色") : value == L"2" ? ToolText(L"Dark", L"深色") : ToolText(L"Automatic", L"自动");
         if (id == L"ui.language") return value == L"zh-CN" ? L"简体中文" : L"English";
+        if (id == L"awake.mode") return value == L"indefinite" ? ToolText(L"Indefinite", L"长期") : value == L"timed" ? ToolText(L"Timed", L"限时") : ToolText(L"Passive", L"被动");
+        if (id == L"awake.minutes") return value + ToolText(L" min", L" 分钟");
         if (id == L"dock.maximized") return value == L"keep" ? ToolText(L"Keep size", L"保持大小") : ToolText(L"Compact", L"紧凑");
         if (id == L"glass.strength" || id == L"glass.rainbow") return value + L" %";
         return value == L"0" ? ToolText(L"Off", L"关") : ToolText(L"On", L"开");
@@ -453,6 +458,17 @@ private:
         auto value = m_model.Value(id);
         if (id == L"glass.mode") value = std::to_wstring(((_wtoi(value.c_str()) % 3) + (direction < 0 ? 2 : 1)) % 3);
         else if (id == L"ui.language") value = value == L"zh-CN" ? L"en-US" : L"zh-CN";
+        else if (id == L"awake.mode") {
+            int at = value == L"indefinite" ? 1 : value == L"timed" ? 2 : 0;
+            at = (at + (direction < 0 ? 2 : 1)) % 3;
+            value = at == 1 ? L"indefinite" : at == 2 ? L"timed" : L"passive";
+        } else if (id == L"awake.minutes") {
+            static constexpr int steps[] = {15, 30, 60, 120, 240, 480};
+            int now = _wtoi(value.c_str()), at = 2;
+            for (int i = 0; i < 6; ++i) if (steps[i] <= now) at = i;
+            at = std::clamp(at + (direction < 0 ? -1 : 1), 0, 5);
+            value = std::to_wstring(steps[at]);
+        }
         else if (id == L"dock.maximized") value = value == L"shrink" ? L"keep" : L"shrink";
         else if (id == L"glass.strength" || id == L"glass.rainbow") value = std::to_wstring(std::clamp(_wtoi(value.c_str()) + (direction < 0 ? -5 : 5), 0, id == L"glass.strength" ? 200 : 300));
         else value = value == L"0" ? L"1" : L"0";

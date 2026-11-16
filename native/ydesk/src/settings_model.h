@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "awake_module.h"
 
 namespace ydesk {
 struct SettingDefinition {
@@ -27,6 +28,10 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"skin.quicksettings", L"skin", L"quicksettings", L"1", true},
     {L"ui.language", L"ui", L"language", L"en-US", true},
     {L"productivity.enabled", L"productivity", L"enabled", L"0", true},
+    // YDesk-owned Awake module (awake_module.h). Applies live, no restart.
+    {L"awake.mode", L"awake", L"mode", L"passive", false},
+    {L"awake.display", L"awake", L"display", L"0", false},
+    {L"awake.minutes", L"awake", L"minutes", L"60", false},
 };
 inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
     for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;
@@ -35,6 +40,8 @@ inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
 inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value) {
     if (!FindYDeskSetting(id)) return false;
     if (id == L"ui.language") return value == L"en-US" || value == L"zh-CN";
+    if (id == L"awake.mode") return ValidAwakeMode(value);
+    if (id == L"awake.minutes") return ValidAwakeMinutes(value);
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
     if (id == L"glass.strength" || id == L"glass.rainbow") {
