@@ -47,6 +47,9 @@ inline ChordSpec ParseChordText(std::wstring text) {
         else if (part == L"BREAK") chord.key = VK_CANCEL;
         else if (part == L"TAB") chord.key = VK_TAB;
         else if (part == L"`" || part == L"OEM3") chord.key = VK_OEM_3;
+        else if (part == L"+" || part == L"PLUS") chord.key = VK_OEM_PLUS;
+        else if (part == L"-" || part == L"MINUS") chord.key = VK_OEM_MINUS;
+        else if (part.rfind(L"VK", 0) == 0 && part.size() > 2 && _wtoi(part.c_str() + 2) > 0 && _wtoi(part.c_str() + 2) < 255) chord.key = static_cast<UINT>(_wtoi(part.c_str() + 2));
         else if (part.size() >= 2 && part[0] == L'F' && _wtoi(part.c_str() + 1) >= 1 && _wtoi(part.c_str() + 1) <= 24) chord.key = static_cast<UINT>(VK_F1 + _wtoi(part.c_str() + 1) - 1);
         else return {};
     }
@@ -67,7 +70,9 @@ inline std::wstring FormatChord(ChordSpec chord) {
     else if (chord.key == VK_TAB) text += L"Tab";
     else if (chord.key == VK_OEM_3) text += L"`";
     else if (chord.key >= VK_F1 && chord.key <= VK_F24) text += L"F" + std::to_wstring(chord.key - VK_F1 + 1);
-    else text += L"?";
+    else if (chord.key == VK_OEM_PLUS) text += L"Plus";
+    else if (chord.key == VK_OEM_MINUS) text += L"Minus";
+    else text += L"VK" + std::to_wstring(chord.key);
     return text;
 }
 
@@ -234,6 +239,11 @@ public:
     virtual std::wstring Id() const = 0;
     virtual std::wstring Title() const = 0;
     virtual std::wstring DefaultChord() const { return L""; }
+    // A module may own several chords (slots). Slot "" is the primary chord (settings key "hotkey");
+    // other slots use "hotkey.<slot>". Slots may be discovered when the module is enabled.
+    virtual std::vector<std::wstring> Slots() const { return {L""}; }
+    virtual std::wstring SlotDefaultChord(std::wstring const& slot) const { return slot.empty() ? DefaultChord() : L""; }
+    virtual void OnSlotChord(std::wstring const& slot) { OnChord(); }
     // Enable: allocate only what the module needs while enabled (on-demand modules allocate nothing).
     virtual bool Enable(std::wstring& error) = 0;
     virtual void Disable() = 0;
@@ -261,7 +271,7 @@ public:
         auto* raw = module.get(); auto id = raw->Id();
         raw->suspendChord = [this, id] { m_router.Suspend(id); };
         raw->resumeChord = [this, id] { m_router.Resume(id); };
-        m_modules.push_back({std::move(module), {}, false});
+        Slot s; s.module = std::move(module); m_modules.push_back(std::move(s));
     }
     // Brings every module in line with its settings: <id>.enabled and <id>.hotkey. Safe to call repeatedly.
     void Apply() {
@@ -273,11 +283,9 @@ public:
         bool want = m_read(id, L"enabled", L"0") == L"1";
         auto* module = slot->module.get();
         if (!want) { if (slot->enabled) { Stop(*slot); } return; }
-        auto chordText = m_read(id, L"hotkey", module->DefaultChord());
-        auto chord = chordText.empty() ? ChordSpec{} : ParseChordText(chordText);
         if (slot->enabled) {
             try { module->Reconfigure(); } catch (...) { Fail(*slot, L"exception while reconfiguring"); return; }
-            if (!(slot->chord.chord == chord)) slot->chord = chord.Valid() ? m_router.Claim(id, chord) : (m_router.Release(id), ChordInfo{});
+            ClaimSlots(*slot);
             return;
         }
         if (Paused(*slot)) { Log(id + L": paused after repeated failures; not restarting"); return; }
@@ -286,8 +294,8 @@ public:
         try { ok = module->Enable(error); } catch (...) { error = L"exception while enabling"; }
         if (!ok) { Fail(*slot, error); return; }
         slot->enabled = true; slot->lastError.clear();
-        slot->chord = chord.Valid() ? m_router.Claim(id, chord) : ChordInfo{};
-        Log(id + L": enabled, chord=" + FormatChord(chord) + L" status=" + std::to_wstring(static_cast<int>(slot->chord.status)));
+        ClaimSlots(*slot);
+        Log(id + L": enabled, chord=" + FormatChord(slot->chord.chord) + L" status=" + std::to_wstring(static_cast<int>(slot->chord.status)) + L" slots=" + std::to_wstring(slot->chords.size()));
     }
     void DisableAll() {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -317,18 +325,20 @@ public:
     }
     ModuleState State(std::wstring const& id) { std::lock_guard<std::mutex> lock(m_mutex); auto* s = Find(id); return s ? s->module->State() : ModuleState::Off; }
     // Live router state; a rejected claim (conflict) has no router entry, so the manager's record answers.
-    ChordInfo Chord(std::wstring const& id) {
-        auto info = m_router.Info(id);
+    ChordInfo Chord(std::wstring const& id, std::wstring const& slotName = L"") {
+        auto info = m_router.Info(RouterId(id, slotName));
         if (info.status != ChordStatus::None) return info;
         std::lock_guard<std::mutex> lock(m_mutex);
         auto* s = Find(id);
-        return s && s->enabled ? s->chord : info;
+        if (!s || !s->enabled) return info;
+        auto at = s->chords.find(slotName);
+        return at != s->chords.end() ? at->second : info;
     }
     Module* Get(std::wstring const& id) { std::lock_guard<std::mutex> lock(m_mutex); auto* s = Find(id); return s ? s->module.get() : nullptr; }
     HotkeyRouter& Router() { return m_router; }
 
 private:
-    struct Slot { std::unique_ptr<Module> module; ChordInfo chord; bool enabled{}; int failed{}; ULONGLONG firstFailure{}; std::wstring lastError; };
+    struct Slot { std::unique_ptr<Module> module; ChordInfo chord; std::map<std::wstring, ChordInfo> chords; bool enabled{}; int failed{}; ULONGLONG firstFailure{}; std::wstring lastError; };
     static std::string Narrow(std::wstring const& text) {
         std::string out(WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr), 0);
         if (!out.empty()) { WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), static_cast<int>(out.size()), nullptr, nullptr); out.pop_back(); }
@@ -342,19 +352,41 @@ private:
         if (!slot.failed || now - slot.firstFailure > m_policy.failureWindowMs) { slot.failed = 0; slot.firstFailure = now; }
         ++slot.failed; slot.lastError = error;
         try { slot.module->Disable(); } catch (...) {}
-        slot.enabled = false; m_router.Release(slot.module->Id());
+        slot.enabled = false;
+        for (auto const& entry : slot.chords) m_router.Release(RouterId(slot.module->Id(), entry.first));
+        slot.chords.clear(); m_router.Release(slot.module->Id());
         Log(slot.module->Id() + L": failed (" + error + L")");
     }
+    static std::wstring RouterId(std::wstring const& id, std::wstring const& slot) { return slot.empty() ? id : id + L"#" + slot; }
+    void ClaimSlots(Slot& slot) {
+        auto id = slot.module->Id();
+        std::map<std::wstring, ChordInfo> next;
+        for (auto const& name : slot.module->Slots()) {
+            auto text = m_read(id, name.empty() ? L"hotkey" : L"hotkey." + name, slot.module->SlotDefaultChord(name));
+            auto chord = text.empty() ? ChordSpec{} : ParseChordText(text);
+            auto key = RouterId(id, name);
+            auto current = slot.chords.find(name);
+            if (current != slot.chords.end() && current->second.chord == chord && current->second.status != ChordStatus::None) { next[name] = current->second; continue; }
+            if (!chord.Valid()) { m_router.Release(key); next[name] = {}; }
+            else next[name] = m_router.Claim(key, chord);
+        }
+        slot.chords = next;
+        slot.chord = next.count(L"") ? next[L""] : (next.empty() ? ChordInfo{} : next.begin()->second);
+    }
     void Stop(Slot& slot) {
+        for (auto const& entry : slot.chords) m_router.Release(RouterId(slot.module->Id(), entry.first));
+        slot.chords.clear();
         m_router.Release(slot.module->Id());
         try { slot.module->Disable(); } catch (...) {}
         slot.enabled = false; slot.chord = {};
         Log(slot.module->Id() + L": disabled");
     }
-    void Dispatch(std::wstring const& id) {
+    void Dispatch(std::wstring const& key) {
+        std::wstring id = key, slotName;
+        if (auto hash = key.find(L'#'); hash != std::wstring::npos) { id = key.substr(0, hash); slotName = key.substr(hash + 1); }
         Module* module = nullptr;
         { std::lock_guard<std::mutex> lock(m_mutex); auto* s = Find(id); if (s && s->enabled) module = s->module.get(); }
-        if (module) { try { module->OnChord(); } catch (...) { std::lock_guard<std::mutex> lock(m_mutex); if (auto* s = Find(id)) Fail(*s, L"exception in chord handler"); } }
+        if (module) { try { module->OnSlotChord(slotName); } catch (...) { std::lock_guard<std::mutex> lock(m_mutex); if (auto* s = Find(id)) Fail(*s, L"exception in chord handler"); } }
     }
     void TickAll() {
         // Never wait: Apply() holds the lock while it asks this very thread to claim a chord.
