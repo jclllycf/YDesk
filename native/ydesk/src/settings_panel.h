@@ -1,6 +1,7 @@
 // One lazily-created settings window, using Start's live window backdrop and
 // tinted PanelStyle material. No resident polling or separate web runtime.
 #pragma once
+#include "module_catalog.h"
 #include "adaptive_material.h"
 #include "behind_windows.h"
 #include "glass_menu.h"
@@ -381,7 +382,25 @@ private:
         }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Reset", L"重置"));
     }
+    void BuildCatalogPage(CatalogModule const& c) {
+        ModuleBack();
+        Note(ToolText(c.en, c.zh), ToolText(c.noteEn, c.noteZh), 96);
+        Setting((std::wstring(c.id) + L".enabled").c_str(), c.en, c.zh, L"Runs the original module under YDesk. Nothing runs while this is off.", L"在 YDesk 下运行原版模块。关闭时不运行任何组件。");
+        for (auto const& s : c.slots) if (s.slot) {
+            m_rows.push_back({RowKind::Setting, std::wstring(c.id) + L".hotkey." + s.slot, ToolText(s.en, s.zh), ToolText(L"Press Enter, then the new keys. Left restores the module default. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键，左键恢复模块默认值。快捷键只由 YDesk 持有，冲突会提示。")});
+        }
+        if (*c.openEvent) {
+            std::wstring eventName = c.openEvent;
+            Action(ToolText(L"Open ", L"打开") + std::wstring(ToolText(c.en, c.zh)), ToolText(L"Opens the tool now (the original module's own trigger). Needs the tool to be enabled.", L"立即打开该工具（原版模块自己的触发方式），需先启用。"), [eventName] {
+                HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName.c_str());
+                if (h) { SetEvent(h); CloseHandle(h); }
+            }, 76);
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        }
+        ResetModule(std::wstring(c.id) + L".");
+    }
     void BuildModulePage(int module) {
+        if (module >= 2) { BuildCatalogPage(kCatalog[module - 2]); return; }
         ModuleBack();
         if (module == 0) {
             Note(L"Awake", ToolText(L"Keep the PC awake. Passive holds nothing; Indefinite, Timed and Until time keep the system awake and release it when finished or switched off. While the screen is locked the display is not held.", L"保持电脑唤醒。被动模式不占用任何资源；长期、限时、直到指定时间会阻止系统睡眠，结束或关闭后释放。屏幕锁定时不保持显示器常亮。"), 110);
@@ -411,6 +430,11 @@ private:
         if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 104);
         Action(L"Awake", ModuleStatus(L"awake"), [this] { m_page = 100; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        for (size_t i = 0; i < std::size(kCatalog); ++i) {
+            auto const& c = kCatalog[i];
+            Action(ToolText(c.en, c.zh), ModuleStatus(c.id), [this, i] { m_page = 102 + static_cast<int>(i); m_scroll = 0; m_focus = -1; Render(); }, 76);
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        }
         Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
@@ -490,7 +514,7 @@ private:
         auto value = m_model.Value(id);
         if (id == L"glass.mode") return value == L"1" ? ToolText(L"Light", L"浅色") : value == L"2" ? ToolText(L"Dark", L"深色") : ToolText(L"Automatic", L"自动");
         if (id == L"ui.language") return value == L"zh-CN" ? L"简体中文" : L"English";
-        if (id.size() > 7 && id.compare(id.size() - 7, 7, L".hotkey") == 0) return m_capturing == id ? ToolText(L"Press keys…", L"请按下快捷键…") : value;
+        if (id.find(L".hotkey") != std::wstring::npos) return m_capturing == id ? std::wstring(ToolText(L"Press keys…", L"请按下快捷键…")) : value.empty() ? std::wstring(ToolText(L"Default", L"默认")) : value;
         if (id == L"awake.mode") return value == L"indefinite" ? ToolText(L"Indefinite", L"长期") : value == L"timed" ? ToolText(L"Timed", L"限时") : value == L"expirable" ? ToolText(L"Until time", L"直到指定时间") : ToolText(L"Passive", L"被动");
         if (id == L"colorpicker.activation") return value == L"editor" ? ToolText(L"Open editor", L"打开编辑器") : ToolText(L"Open Color Picker", L"打开取色器");
         if (id == L"colorpicker.primary" || id == L"colorpicker.middle" || id == L"colorpicker.secondary") return value == L"copy" ? ToolText(L"Copy and close", L"复制并关闭") : value == L"close" ? ToolText(L"Close without copying", L"不复制直接关闭") : ToolText(L"Copy and open editor", L"复制并打开编辑器");
@@ -533,11 +557,10 @@ private:
             FileTimeToSystemTime(&f, &base);
             wchar_t buffer[24]; swprintf(buffer, 24, L"%04u-%02u-%02uT%02u:%02u", base.wYear, base.wMonth, base.wDay, base.wHour, base.wMinute);
             value = buffer;
-        } else if (id.size() > 7 && id.compare(id.size() - 7, 7, L".hotkey") == 0) {
+        } else if (id.find(L".hotkey") != std::wstring::npos) {
             if (direction >= 0) { m_capturing = id; Render(); return; }  // Enter / Right: capture the next shortcut
-            auto chord = ParseChordText(value);                         // Left: toggle the Windows key
-            chord.modifiers ^= MOD_WIN;
-            if (chord.Valid()) value = FormatChord(chord);
+            if (id.find(L".hotkey.") != std::wstring::npos) value.clear();  // Left on a module shortcut: back to the module's own default
+            else { auto chord = ParseChordText(value); chord.modifiers ^= MOD_WIN; if (chord.Valid()) value = FormatChord(chord); }  // Left: toggle the Windows key
         } else if (id == L"awake.minutes") {
             static constexpr int steps[] = {15, 30, 60, 120, 240, 480};
             int now = _wtoi(value.c_str()), at = 2;

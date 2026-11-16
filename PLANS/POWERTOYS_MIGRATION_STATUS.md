@@ -21,3 +21,26 @@ Every chord containing Win (Win+Shift+C/A/T/M/R/V/P, Win+C) fails RegisterHotKey
 
 ## Machine residue (read-only audit, nothing deleted)
 No PowerToys process, no install dir, no standard Uninstall entry found in HKLM/WOW6432/HKCU, no scheduled task, no appx package, no HKCU COM entries pointing at PowerToys. Remaining: `HKCU\Software\Microsoft\PowerToys`, `HKCU\Software\Classes\PowerToys.RegistryPreview`, `HKLM\SOFTWARE\Classes\PackagedCom` (shared, not inspected for PowerToys entries), and `%LOCALAPPDATA%\Microsoft\PowerToys` (87 files backed up read-only to `.local/pt-user-config-backup-2026-11-16`). The uninstall record the user mentioned was not found by name; a cleanup plan needs a deeper registry search first.
+
+## R32 update (2026-11-16): the module host path (waves 2–4 + Advanced Paste), deployed
+**Method:** `native/pt-host/ydesk_pt_host.cpp` (MSVC) replaces the PowerToys Runner for one module at a time: it loads the ORIGINAL module interface DLL (`powertoy_create`), relays enable/disable/hotkey commands, and reports the module's own hotkeys. YDesk's Runtime Manager owns every chord (RegisterHotKey, or the single hook for Win chords), starts the host only when needed (lazy modules) and attributes resources of host + the module's processes. Settings: YDesk ini `[<module>] enabled / hotkey.<slot>`; the original DLLs still read their own options from `%LOCALAPPDATA%\Microsoft\PowerToys\<Module>\settings.json` (your existing values are used as they are; detailed per-option UI for these modules is NOT built yet — only enable, shortcuts, Open, restore defaults).
+
+| Module | Wave | Method | Evidence on this PC (PowerToys uninstalled) | Remaining |
+|---|---|---|---|---|
+| Always On Top | 2 | host + original DLL/exe | integration test: chord pins and unpins a real window; disable ends all processes; resources 3 processes ≈37 MB ws | opacity chords/options UI |
+| Find My Mouse | 2 | host + DLL | loads, enables, disables, exits clean; no chord (double Ctrl is its own hook) | **visual effect not observed**; options UI |
+| Mouse Highlighter | 2 | host + DLL | loads/enables; extended chord Win+Shift+H owned by YDesk | **visual effect not observed**; options UI |
+| Crop And Lock | 3 | host + DLL/exe | enable starts the original exe, disable stops it; 3 chords owned | actual crop not exercised |
+| Grab And Move | 3 | host + DLL/exe | enable/disable clean; process present | actual drag not exercised |
+| Screen Ruler | 3 | host + DLL (lazy) | live chord started `PowerToys.ScreenRuler` (window seen) | measuring not exercised |
+| Text Extractor | 3 | host + DLL (lazy) | live chord started the original, window "Text Extractor" | OCR result not exercised |
+| Environment Variables | 3 | host + DLL | loads/enables; opened by Settings "Open" (original event) | not clicked in the app |
+| Quick Accent | 4 | host + DLL/exe | enable/disable clean; process present | **no accent typed; IME interaction not tested** |
+| Shortcut Guide | 4 | host + DLL (lazy) | live chord started it, window "Shortcut Guide" | — |
+| Registry Preview | 4 | host + DLL | loads/enables | opened via Settings "Open" not clicked |
+| Advanced Paste | 5 | host + DLL (lazy) | live chord Win+Shift+V started the original process | no paste exercised; AI options/credentials untouched |
+| Peek | 4 | **not done**: no interface DLL in the build (UI exe only) | — | hosted-exe path like Color Picker |
+| Command Palette | 6 | **not done**: needs MSIX package identity | — | — |
+| File Locksmith, Image Resizer, New+, PowerRename, File Explorer add-ons/Preview | 5 | **not done**: shell extensions (COM registration in Explorer). Loading these into a test host was blocked by the permission system; they need your explicit approval and a registration/rollback plan | — | registration plan |
+
+Deployment numbers (all 12 modules enabled, lazy ones idle): 8 `ydesk-pt-host` processes + resident module processes (Always On Top, Crop And Lock, Grab And Move, Quick Accent), **≈153 MB private**; before making four modules lazy it was 19 processes / ≈404 MB. Idle CPU ≈0.05 s per 10 s. Runtime payload ≈855 MB staged (`scripts/Modules/Stage-PtRuntime.ps1`; not yet trimmed per module).

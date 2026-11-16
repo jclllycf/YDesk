@@ -374,6 +374,15 @@ int RunShell(HINSTANCE instance) {
             wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
             std::wstring folder = self; folder.resize(folder.find_last_of(L'\\') + 1);
             modules->Add(std::make_unique<ydesk::AwakeAdapter>(readModule));
+            for (auto const& entry : ydesk::kCatalog) {   // the original module DLLs, run by ydesk-pt-host.exe
+                auto module = std::make_unique<ydesk::PtHostModule>(ydesk::PtHostSpec{entry.id, entry.en, entry.dll}, folder + L"Modules\\ydesk-pt-host.exe", folder + L"Modules\\PowerToys");
+                if (entry.lazy) {
+                    std::map<std::wstring, std::wstring> defaults; std::wstring list = entry.lazyDefaults;
+                    for (size_t at = 0; at < list.size();) { auto end = list.find(L';', at); if (end == std::wstring::npos) end = list.size(); auto part = list.substr(at, end - at); auto eq = part.find(L'='); if (eq != std::wstring::npos) defaults[part.substr(0, eq)] = part.substr(eq + 1); at = end + 1; }
+                    module->SetLazy(std::move(defaults), 10ull * 60 * 1000);
+                }
+                modules->Add(std::move(module));
+            }
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
         }
         auto applyModules = [&modules](std::wstring const& id = L"") {
@@ -383,7 +392,9 @@ int RunShell(HINSTANCE instance) {
             HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, json.data(), static_cast<DWORD>(json.size()), &w, nullptr); CloseHandle(f); }
         };
-        applyModules();        // Settings allocate their window and graphics only on first use.
+        // Modules start on a worker thread: starting tool hosts must never delay the desktop (joined before the manager is destroyed).
+        std::jthread startModules([&applyModules] { applyModules(); });
+        // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
             try {
@@ -393,8 +404,7 @@ int RunShell(HINSTANCE instance) {
                     settings = std::make_unique<ydesk::SettingsPanel>(gpu, wallpaper, instance);
                     settings->onChanged = [&](std::wstring const& key) {
                         if (key == L"dock.maximized") dock.ReloadPreferences();
-                        if (key.rfind(L"awake.", 0) == 0) applyModules(L"awake");
-                        if (key.rfind(L"colorpicker.", 0) == 0) applyModules(L"colorpicker");
+                        if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));  // awake., colorpicker., <catalog module>.
                     };
                     settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(); };
                     settings->onArrangeTray = [&] {

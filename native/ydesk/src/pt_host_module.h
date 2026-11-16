@@ -46,7 +46,17 @@ public:
     std::wstring Id() const override { return m_spec.id; }
     std::wstring Title() const override { return m_spec.title; }
 
+    // Lazy modules start their host only when a chord is used and stop it after idleMs without use.
+    // Their chords come from `defaults` (slot -> chord text) because nothing is running to ask.
+    void SetLazy(std::map<std::wstring, std::wstring> defaults, ULONGLONG idleMs) { m_lazy = true; m_defaults = std::move(defaults); m_idleMs = idleMs; }
     bool Enable(std::wstring& error) override {
+        if (m_lazy) return true;
+        return StartHost(error);
+    }
+    void Tick(ULONGLONG now) override {
+        if (m_lazy && Alive() && now - m_lastUse >= m_idleMs) StopHost();
+    }
+    bool StartHost(std::wstring& error) {
         std::lock_guard<std::mutex> lock(m_start);
         if (Alive()) return true;
         if (GetFileAttributesW(m_host.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"module host not installed"; return false; }
@@ -57,7 +67,8 @@ public:
         if (!WaitFor([this] { return m_enabled || m_failed || !Alive(); }, 20000) || !m_enabled) { error = L"module did not enable"; Terminate(); return false; }
         return true;
     }
-    void Disable() override {
+    void Disable() override { StopHost(); }
+    void StopHost() {
         std::lock_guard<std::mutex> lock(m_start);
         if (!m_process) return;
         if (Alive()) {
@@ -69,19 +80,25 @@ public:
     }
     std::vector<std::wstring> Slots() const override {
         std::vector<std::wstring> slots;
+        if (m_lazy) { for (auto const& d : m_defaults) slots.push_back(d.first); return slots; }
         std::lock_guard<std::mutex> lock(m_state);
         for (size_t i = 0; i < m_keys.size(); ++i) if (m_keys[i].key) slots.push_back(std::to_wstring(i));
         if (m_ex.Valid()) slots.push_back(L"ex");
         return slots;  // no chords: the module is triggered by something else (e.g. a double Ctrl)
     }
     std::wstring SlotDefaultChord(std::wstring const& slot) const override {
+        if (m_lazy) { auto at = m_defaults.find(slot); return at == m_defaults.end() ? L"" : at->second; }
         std::lock_guard<std::mutex> lock(m_state);
         if (slot == L"ex") return FormatChord(m_ex);
         size_t i = static_cast<size_t>(_wtoi(slot.c_str()));
         return i < m_keys.size() ? FormatChord(m_keys[i]) : L"";
     }
-    void OnSlotChord(std::wstring const& slot) override { Send(slot == L"ex" ? "hotkeyex" : "hotkey " + std::to_string(_wtoi(slot.c_str()))); }
-    ModuleState State() const override { return Alive() && m_enabled ? ModuleState::Running : ModuleState::Off; }
+    void OnSlotChord(std::wstring const& slot) override {
+        m_lastUse = GetTickCount64();
+        if (m_lazy && !Alive()) { std::wstring error; if (!StartHost(error)) { m_error = error; return; } }
+        Send(slot == L"ex" ? "hotkeyex" : "hotkey " + std::to_string(_wtoi(slot.c_str())));
+    }
+    ModuleState State() const override { return m_lazy || (Alive() && m_enabled) ? ModuleState::Running : ModuleState::Off; }
     ModuleUsage Usage() const override { return m_pid ? UsageOfTree(m_pid) : ModuleUsage{}; }
     std::wstring Detail() const override { return m_failed ? m_error : m_forced ? L"stopped forcibly once" : L""; }
     bool Alive() const { return m_process && WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT; }
@@ -156,7 +173,10 @@ private:
     std::vector<ChordSpec> m_keys;
     ChordSpec m_ex;
     std::atomic<bool> m_enabled{false};
-    bool m_ready{}, m_failed{}, m_forced{};
+    bool m_ready{}, m_failed{}, m_forced{}, m_lazy{};
+    std::map<std::wstring, std::wstring> m_defaults;
+    ULONGLONG m_idleMs{10ull * 60 * 1000};
+    std::atomic<ULONGLONG> m_lastUse{0};
     std::wstring m_error;
 };
 } // namespace ydesk
