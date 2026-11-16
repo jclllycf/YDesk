@@ -376,6 +376,11 @@ int RunShell(HINSTANCE instance) {
             modules->Add(std::make_unique<ydesk::AwakeAdapter>(readModule));
             for (auto const& entry : ydesk::kCatalog) {   // the original module DLLs, run by ydesk-pt-host.exe
                 auto module = std::make_unique<ydesk::PtHostModule>(ydesk::PtHostSpec{entry.id, entry.en, entry.dll}, folder + L"Modules\\ydesk-pt-host.exe", folder + L"Modules\\PowerToys");
+                if (std::wstring(entry.id) == L"fileexplorer") {
+                    // all 13 original handler toggles on while the tool is on (see PLANS/EXPLORER_EXTENSIONS_PLAN)
+                    std::string props; for (auto const* name : {"svg-previewer-toggle-setting","svg-thumbnail-toggle-setting","md-previewer-toggle-setting","monaco-previewer-toggle-setting","pdf-previewer-toggle-setting","pdf-thumbnail-toggle-setting","gcode-previewer-toggle-setting","gcode-thumbnail-toggle-setting","bgcode-previewer-toggle-setting","bgcode-thumbnail-toggle-setting","stl-thumbnail-toggle-setting","qoi-previewer-toggle-setting","qoi-thumbnail-toggle-setting"}) props += std::string(props.empty() ? "" : ",") + "\"" + name + "\":{\"value\":true}";
+                    module->SetPersistent("{\"name\":\"File Explorer\",\"version\":\"1.0\",\"properties\":{" + props + "}}");
+                }
                 if (entry.lazy) {
                     std::map<std::wstring, std::wstring> defaults; std::wstring list = entry.lazyDefaults;
                     for (size_t at = 0; at < list.size();) { auto end = list.find(L';', at); if (end == std::wstring::npos) end = list.size(); auto part = list.substr(at, end - at); auto eq = part.find(L'='); if (eq != std::wstring::npos) defaults[part.substr(0, eq)] = part.substr(eq + 1); at = end + 1; }

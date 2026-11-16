@@ -4,7 +4,7 @@
 // YDesk owns hotkeys, enablement and lifetime; the host owns nothing but the module object and a message pump.
 //
 // usage: ydesk-pt-host.exe <PowerToysDir> <module dll name>
-// stdin  (one command per line): enable | disable | hotkey <index> | hotkeyex | config | quit
+// stdin  (one command per line): enable | disable | hotkey <index> | hotkeyex | config <json> | quit
 // stdout (one line per event):   ready key=<key> name=<name> | hotkeys <n> then "hk <i> win ctrl shift alt vk" | ex <mods> <vk> | enabled <0|1> | error <text>
 // Layout of PowertoyModuleIface follows src/modules/interface/powertoy_module_interface.h (v0.102.3101).
 #include <windows.h>
@@ -44,7 +44,8 @@ static void Out(char const* fmt, ...) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) { Out("error usage"); return 2; }
+    if (argc != 3 && argc != 4) { Out("error usage"); return 2; }
+    bool keep = argc == 4 && std::wstring(argv[3]) == L"keep";  // leave what enable()/config applied in place when the host exits (shell registrations)
     std::wstring dir = argv[1];
     if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
     SetCurrentDirectoryW(dir.c_str());
@@ -66,7 +67,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     DWORD mainThread = GetCurrentThreadId();
     std::thread reader([mainThread] {
-        char line[512];
+        static char line[65536];
         while (fgets(line, sizeof(line), stdin)) {
             std::string* text = new std::string(line);
             while (!text->empty() && (text->back() == '\n' || text->back() == '\r')) text->pop_back();
@@ -84,14 +85,15 @@ int wmain(int argc, wchar_t** argv) {
             if (*cmd == "enable") { toy->enable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
             else if (*cmd == "disable") { toy->disable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
             else if (cmd->rfind("hotkey ", 0) == 0) { bool swallow = toy->on_hotkey(static_cast<size_t>(atoi(cmd->c_str() + 7))); Out("hotkey-done %d", swallow ? 1 : 0); }
+            else if (cmd->rfind("config ", 0) == 0) { int n = MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, nullptr, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, w.data(), n); toy->set_config(w.c_str()); Out("config-done"); }
             else if (*cmd == "hotkeyex") { toy->OnHotkeyEx(); Out("hotkey-done 0"); }
             else if (*cmd == "quit") running = false;
             continue;
         }
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
-    if (toy->is_enabled()) toy->disable();
-    toy->destroy();
+    if (toy->is_enabled() && !keep) toy->disable();
+    if (!keep) toy->destroy();
     if (reader.joinable()) reader.detach();
     return 0;
 }

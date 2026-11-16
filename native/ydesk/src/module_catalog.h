@@ -45,6 +45,8 @@ inline constexpr CatalogModule kCatalog[] = {
     {L"measure", L"WinUI3Apps\\PowerToys.MeasureToolModuleInterface.dll", L"Screen Ruler", L"屏幕标尺", L"System tools", L"系统工具",
      L"Measure pixels on the screen.", L"测量屏幕上的像素。",
      {{L"0", L"Open Screen Ruler", L"打开屏幕标尺"}, {}, {}, {}}, true, L"0=Win+Ctrl+Shift+M"},
+    {L"fileexplorer", L"PowerToys.powerpreview.dll", L"File Explorer add-ons", L"文件资源管理器加载项", L"File management", L"文件管理",
+     L"Preview-pane and thumbnail handlers for SVG, Markdown, code, PDF, G-code, STL and QOI files. Switching it on registers them for your account (no admin); switching it off removes them. Restarting YDesk leaves them as they are.", L"为 SVG、Markdown、代码、PDF、G-code、STL、QOI 文件提供预览窗格和缩略图。启用时为当前账户注册（无需管理员权限），关闭时移除。重启 YDesk 不会改变其状态。", {}},
     {L"envvars", L"WinUI3Apps\\PowerToys.EnvironmentVariablesModuleInterface.dll", L"Environment Variables", L"环境变量", L"Advanced", L"高级",
      L"Edit user and system environment variables. The original module has no shortcut.", L"编辑用户和系统环境变量。原版模块没有快捷键。", {}, false, L"", L"Local\\PowerToysEnvironmentVariables-ShowEnvironmentVariablesEvent-1021f616-e951-4d64-b231-a8f972159978"},
     {L"registrypreview", L"WinUI3Apps\\PowerToys.RegistryPreviewExt.dll", L"Registry Preview", L"注册表预览", L"Advanced", L"高级",

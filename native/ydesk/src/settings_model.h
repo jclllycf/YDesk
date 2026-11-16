@@ -35,6 +35,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"awake.display", L"awake", L"display", L"0", false},
     {L"awake.minutes", L"awake", L"minutes", L"60", false},
     {L"awake.until", L"awake", L"until", L"", false},
+    {L"fileexplorer.enabled", L"fileexplorer", L"enabled", L"0", false},
     {L"alwaysontop.enabled", L"alwaysontop", L"enabled", L"0", false},
     {L"alwaysontop.hotkey.0", L"alwaysontop", L"hotkey.0", L"", false},
     {L"alwaysontop.hotkey.1", L"alwaysontop", L"hotkey.1", L"", false},

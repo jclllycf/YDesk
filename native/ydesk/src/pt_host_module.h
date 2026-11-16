@@ -48,6 +48,10 @@ public:
 
     // Lazy modules start their host only when a chord is used and stop it after idleMs without use.
     // Their chords come from `defaults` (slot -> chord text) because nothing is running to ask.
+    // Persistent modules (shell registrations): `configJson` is sent after enable, the host is told to keep
+    // the result when it exits, and YDesk exiting never undoes it - only the user switching the tool off does.
+    void SetPersistent(std::string configJson) { m_persistentConfig = std::move(configJson); m_persistent = true; }
+    void Shutdown() override { if (m_persistent) { std::lock_guard<std::mutex> lock(m_start); if (m_process) { Send("quit"); if (WaitForSingleObject(m_process, 8000) == WAIT_TIMEOUT) { TerminateProcess(m_process, 1); } } CloseHandleSafe(); } else Disable(); }
     void SetLazy(std::map<std::wstring, std::wstring> defaults, ULONGLONG idleMs) { m_lazy = true; m_defaults = std::move(defaults); m_idleMs = idleMs; }
     bool Enable(std::wstring& error) override {
         if (m_lazy) return true;
@@ -64,6 +68,7 @@ public:
         if (!Launch(error)) return false;
         if (!WaitFor([this] { return m_ready || m_failed; }, 20000) || m_failed) { error = m_error.empty() ? L"module did not start" : m_error; Terminate(); return false; }
         Send("enable");
+        if (m_persistent && !m_persistentConfig.empty()) { WaitFor([this] { return m_enabled.load(); }, 20000); Send("config " + m_persistentConfig); std::unique_lock<std::mutex> lk(m_state); m_cv.wait_for(lk, std::chrono::milliseconds(15000), [this] { return m_configDone; }); }
         if (!WaitFor([this] { return m_enabled || m_failed || !Alive(); }, 20000) || !m_enabled) { error = L"module did not enable"; Terminate(); return false; }
         return true;
     }
@@ -111,7 +116,7 @@ private:
         SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
         STARTUPINFOW si{sizeof(si)}; si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = outW;
         PROCESS_INFORMATION pi{};
-        std::wstring command = L"\"" + m_host + L"\" \"" + m_dir + L"\" \"" + m_spec.dll + L"\"";
+        std::wstring command = L"\"" + m_host + L"\" \"" + m_dir + L"\" \"" + m_spec.dll + L"\"" + (m_persistent ? L" keep" : L"");
         BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, m_dir.c_str(), &si, &pi);
         CloseHandle(inR); CloseHandle(outW);
         if (!ok) { error = L"host start failed, error " + std::to_wstring(GetLastError()); CloseHandle(inW); CloseHandle(outR); return false; }
@@ -173,7 +178,9 @@ private:
     std::vector<ChordSpec> m_keys;
     ChordSpec m_ex;
     std::atomic<bool> m_enabled{false};
-    bool m_ready{}, m_failed{}, m_forced{}, m_lazy{};
+    bool m_ready{}, m_failed{}, m_forced{}, m_lazy{}, m_persistent{}, m_configDone{};
+    std::string m_persistentConfig;
+    void CloseHandleSafe() { if (m_in) { CloseHandle(m_in); m_in = nullptr; } if (m_reader.joinable()) { if (m_out) CancelIoEx(m_out, nullptr); m_reader.join(); } if (m_out) { CloseHandle(m_out); m_out = nullptr; } if (m_process) { CloseHandle(m_process); m_process = nullptr; } m_pid = 0; m_enabled = false; }
     std::map<std::wstring, std::wstring> m_defaults;
     ULONGLONG m_idleMs{10ull * 60 * 1000};
     std::atomic<ULONGLONG> m_lastUse{0};
