@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "awake_module.h"
+#include "colorpicker_service.h"
 
 namespace ydesk {
 struct SettingDefinition {
@@ -32,6 +33,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"awake.mode", L"awake", L"mode", L"passive", false},
     {L"awake.display", L"awake", L"display", L"0", false},
     {L"awake.minutes", L"awake", L"minutes", L"60", false},
+    {L"colorpicker.enabled", L"colorpicker", L"enabled", L"0", false},
 };
 inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
     for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;

@@ -370,6 +370,7 @@ private:
         Setting(L"awake.mode", L"Awake", L"保持唤醒", L"YDesk's own Awake: keep the PC awake indefinitely or for a set time. Applies at once; nothing runs while passive.", L"YDesk 内置保持唤醒：长期或限时阻止电脑睡眠。立即生效，被动模式下不运行任何组件。");
         Setting(L"awake.display", L"Awake: keep screen on", L"保持唤醒：屏幕常亮", L"Also keep the display on while Awake is active.", L"唤醒期间同时保持屏幕常亮。");
         Setting(L"awake.minutes", L"Awake: timed duration", L"保持唤醒：限时时长", L"Minutes for Timed mode. Use Left / Right to step through 15, 30, 60, 120, 240 and 480.", L"限时模式的分钟数，使用左右方向键在 15、30、60、120、240、480 间切换。");
+        Setting(L"colorpicker.enabled", L"Color Picker", L"取色器", L"Included original Color Picker, started on demand with its own shortcut (Win+Shift+C by default) and released when idle. Needs the Color Picker files beside YDesk.", L"内置原版取色器，按其快捷键（默认 Win+Shift+C）按需启动，空闲后释放。需要 YDesk 目录中带有取色器文件。");
         Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :

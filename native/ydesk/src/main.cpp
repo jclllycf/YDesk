@@ -363,6 +363,21 @@ int RunShell(HINSTANCE instance) {
             ydesk::Log(L"Awake module: mode=%ls display=%ls minutes=%ls running=%d", mode.c_str(), read(L"display", L"0").c_str(), minutes.c_str(), awake.Running() ? 1 : 0);
         };
         applyAwake();
+        // YDesk-managed Color Picker (colorpicker_service.h): no process until its chord is pressed.
+        std::unique_ptr<ydesk::ColorPickerService> colorPicker;
+        auto applyColorPicker = [&colorPicker] {
+            bool on = GetPrivateProfileIntW(L"colorpicker", L"enabled", 0, ydesk::SettingsPath().c_str()) == 1;
+            if (!on) { colorPicker.reset(); return; }
+            if (colorPicker) return;
+            wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
+            std::wstring exe = self; exe.resize(exe.find_last_of(L'\\') + 1);
+            exe += L"Modules\\ColorPicker\\WinUI3Apps\\PowerToys.ColorPickerUI.exe";
+            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) { ydesk::Log(L"Color Picker files are not present: %ls", exe.c_str()); return; }
+            colorPicker = std::make_unique<ydesk::ColorPickerService>(exe, 10ull * 60 * 1000);
+            bool started = colorPicker->Start();
+            ydesk::Log(L"Color Picker module: started=%d chord owned=%d error=%lu", started ? 1 : 0, colorPicker->HotkeyOwned() ? 1 : 0, colorPicker->HotkeyError());
+        };
+        applyColorPicker();
         // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
@@ -374,6 +389,7 @@ int RunShell(HINSTANCE instance) {
                     settings->onChanged = [&](std::wstring const& key) {
                         if (key == L"dock.maximized") dock.ReloadPreferences();
                         if (key.rfind(L"awake.", 0) == 0) applyAwake();
+                        if (key == L"colorpicker.enabled") applyColorPicker();
                     };
                     settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(); };
                     settings->onArrangeTray = [&] {
