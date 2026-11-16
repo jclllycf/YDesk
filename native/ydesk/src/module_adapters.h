@@ -1,0 +1,82 @@
+// Concrete modules for the Runtime Manager. Each reads its own options through the manager's
+// settings reader (YDesk settings.ini) and never registers a hotkey or hook by itself.
+#pragma once
+#include "awake_module.h"
+#include "colorpicker_module.h"
+#include "module_manager.h"
+
+namespace ydesk {
+// ---- Awake: native in-process, no process, no thread while passive -------------------------------
+class AwakeAdapter : public Module {
+public:
+    explicit AwakeAdapter(ModuleManager::Reader read) : m_read(std::move(read)) {}
+    std::wstring Id() const override { return L"awake"; }
+    std::wstring Title() const override { return L"Awake"; }
+    bool Enable(std::wstring& error) override {
+        if (!Configure()) { error = L"could not start the Awake worker"; return false; }
+        return true;
+    }
+    void Disable() override { m_awake.Stop(); }
+    void Reconfigure() override { Configure(); }
+    ModuleState State() const override { return m_awake.Mode() == AwakeMode::Passive ? ModuleState::Off : ModuleState::Running; }
+    std::wstring Detail() const override {
+        if (m_awake.Expired()) return L"expired";
+        return m_awake.ScreenLocked() ? L"screen locked: display not held" : L"";
+    }
+    AwakeModule& Core() { return m_awake; }
+
+private:
+    bool Configure() {
+        auto mode = m_read(L"awake", L"mode", L"passive");
+        if (!ValidAwakeMode(mode)) mode = L"passive";
+        auto minutes = m_read(L"awake", L"minutes", L"60");
+        if (!ValidAwakeMinutes(minutes)) minutes = L"60";
+        unsigned long long duration = 0;
+        if (mode == L"timed") duration = static_cast<unsigned long long>(_wtoi(minutes.c_str())) * 60000ull;
+        if (mode == L"expirable") { auto left = MillisUntilLocal(m_read(L"awake", L"until", L"")); duration = left > 0 ? static_cast<unsigned long long>(left) : 0; }
+        return m_awake.Apply(ParseAwakeMode(mode), m_read(L"awake", L"display", L"0") == L"1", duration);
+    }
+    ModuleManager::Reader m_read;
+    AwakeModule m_awake;
+};
+
+// ---- Color Picker: the original app, hosted, on demand -----------------------------------------
+class ColorPickerAdapter : public Module {
+public:
+    ColorPickerAdapter(std::wstring exe, ModuleManager::Reader read, ULONGLONG idleMs = 10ull * 60 * 1000)
+        : m_picker(exe), m_exe(std::move(exe)), m_read(std::move(read)), m_idleMs(idleMs) {}
+    std::wstring Id() const override { return L"colorpicker"; }
+    std::wstring Title() const override { return L"Color Picker"; }
+    std::wstring DefaultChord() const override { return L"Win+Shift+C"; }
+    bool Enable(std::wstring& error) override {
+        if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Color Picker files are not installed"; return false; }
+        m_lastUse = GetTickCount64();
+        return true;  // nothing runs until the chord is used
+    }
+    void Disable() override { m_picker.Stop(); }
+    void OnChord() override {
+        m_lastUse = GetTickCount64();
+        if (!m_picker.Show()) { m_detail = L"start failed, error " + std::to_wstring(m_picker.LastError()); return; }
+        m_detail.clear();
+        if (suspendChord) suspendChord();  // the original's own activation handler owns the chord while it runs
+    }
+    void Tick(ULONGLONG now) override {
+        if (m_picker.Running()) {
+            auto usage = m_picker.Usage();
+            if (usage.cpuMs > m_lastCpu + 250) m_lastUse = now;  // used through the original's own shortcut
+            m_lastCpu = usage.cpuMs;
+            if (now - m_lastUse >= m_idleMs) { m_picker.Stop(); if (resumeChord) resumeChord(); }
+        } else if (resumeChord) resumeChord();  // it exited on its own (user closed it): take the chord back
+    }
+    ModuleState State() const override { return ModuleState::Running; }
+    ModuleUsage Usage() const override { return m_picker.Usage(); }
+    std::wstring Detail() const override { return !m_detail.empty() ? m_detail : m_picker.Running() ? L"picker process running" : L"idle, no process"; }
+    ColorPickerModule& Core() { return m_picker; }
+
+private:
+    ColorPickerModule m_picker;
+    std::wstring m_exe, m_detail;
+    ModuleManager::Reader m_read;
+    ULONGLONG m_idleMs, m_lastUse{}, m_lastCpu{};
+};
+} // namespace ydesk

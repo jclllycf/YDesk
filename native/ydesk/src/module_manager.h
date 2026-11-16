@@ -237,6 +237,7 @@ public:
     // Enable: allocate only what the module needs while enabled (on-demand modules allocate nothing).
     virtual bool Enable(std::wstring& error) = 0;
     virtual void Disable() = 0;
+    virtual void Reconfigure() {}              // settings changed while enabled (router-independent)
     virtual void OnChord() {}                  // pool thread
     virtual void Tick(ULONGLONG nowMs) {}     // router thread every 5 s while enabled (idle release)
     virtual ModuleState State() const = 0;
@@ -275,6 +276,7 @@ public:
         auto chordText = m_read(id, L"hotkey", module->DefaultChord());
         auto chord = chordText.empty() ? ChordSpec{} : ParseChordText(chordText);
         if (slot->enabled) {
+            try { module->Reconfigure(); } catch (...) { Fail(*slot, L"exception while reconfiguring"); return; }
             if (!(slot->chord.chord == chord)) slot->chord = chord.Valid() ? m_router.Claim(id, chord) : (m_router.Release(id), ChordInfo{});
             return;
         }

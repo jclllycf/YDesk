@@ -108,6 +108,7 @@ private:
     RECT m_window{};
     float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
     int m_page = 0, m_toolGroup = 1, m_focus = -1, m_pressed = -1;
+    std::wstring m_capturing;  // setting id whose shortcut is being captured
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
     bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
     std::wstring m_providerSummary;
@@ -369,8 +370,10 @@ private:
         if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 104);
         Setting(L"awake.mode", L"Awake", L"保持唤醒", L"YDesk's own Awake: keep the PC awake indefinitely or for a set time. Applies at once; nothing runs while passive.", L"YDesk 内置保持唤醒：长期或限时阻止电脑睡眠。立即生效，被动模式下不运行任何组件。");
         Setting(L"awake.display", L"Awake: keep screen on", L"保持唤醒：屏幕常亮", L"Also keep the display on while Awake is active.", L"唤醒期间同时保持屏幕常亮。");
+        Setting(L"awake.until", L"Awake: keep awake until", L"保持唤醒：直到", L"Used by the Until time mode. Left / Right moves the deadline by one hour.", L"“直到指定时间”模式使用。左右方向键每次调整一小时。");
         Setting(L"awake.minutes", L"Awake: timed duration", L"保持唤醒：限时时长", L"Minutes for Timed mode. Use Left / Right to step through 15, 30, 60, 120, 240 and 480.", L"限时模式的分钟数，使用左右方向键在 15、30、60、120、240、480 间切换。");
         Setting(L"colorpicker.enabled", L"Color Picker", L"取色器", L"Included original Color Picker, started on demand with its own shortcut (Win+Shift+C by default) and released when idle. Needs the Color Picker files beside YDesk.", L"内置原版取色器，按其快捷键（默认 Win+Shift+C）按需启动，空闲后释放。需要 YDesk 目录中带有取色器文件。");
+        Setting(L"colorpicker.hotkey", L"Color Picker shortcut", L"取色器快捷键", L"Press Enter, then the new keys. Left toggles the Windows key. YDesk is the only owner of this shortcut; conflicts are reported.", L"按 Enter 后输入新按键，左键切换 Windows 键。该快捷键只由 YDesk 持有，冲突会提示。");
         Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
@@ -449,7 +452,9 @@ private:
         auto value = m_model.Value(id);
         if (id == L"glass.mode") return value == L"1" ? ToolText(L"Light", L"浅色") : value == L"2" ? ToolText(L"Dark", L"深色") : ToolText(L"Automatic", L"自动");
         if (id == L"ui.language") return value == L"zh-CN" ? L"简体中文" : L"English";
-        if (id == L"awake.mode") return value == L"indefinite" ? ToolText(L"Indefinite", L"长期") : value == L"timed" ? ToolText(L"Timed", L"限时") : ToolText(L"Passive", L"被动");
+        if (id.size() > 7 && id.compare(id.size() - 7, 7, L".hotkey") == 0) return m_capturing == id ? ToolText(L"Press keys…", L"请按下快捷键…") : value;
+        if (id == L"awake.mode") return value == L"indefinite" ? ToolText(L"Indefinite", L"长期") : value == L"timed" ? ToolText(L"Timed", L"限时") : value == L"expirable" ? ToolText(L"Until time", L"直到指定时间") : ToolText(L"Passive", L"被动");
+        if (id == L"awake.until") return value.empty() ? ToolText(L"Not set", L"未设置") : std::wstring(value).replace(10, 1, L" ");
         if (id == L"awake.minutes") return value + ToolText(L" min", L" 分钟");
         if (id == L"dock.maximized") return value == L"keep" ? ToolText(L"Keep size", L"保持大小") : ToolText(L"Compact", L"紧凑");
         if (id == L"glass.strength" || id == L"glass.rainbow") return value + L" %";
@@ -460,9 +465,26 @@ private:
         if (id == L"glass.mode") value = std::to_wstring(((_wtoi(value.c_str()) % 3) + (direction < 0 ? 2 : 1)) % 3);
         else if (id == L"ui.language") value = value == L"zh-CN" ? L"en-US" : L"zh-CN";
         else if (id == L"awake.mode") {
-            int at = value == L"indefinite" ? 1 : value == L"timed" ? 2 : 0;
-            at = (at + (direction < 0 ? 2 : 1)) % 3;
-            value = at == 1 ? L"indefinite" : at == 2 ? L"timed" : L"passive";
+            int at = value == L"indefinite" ? 1 : value == L"timed" ? 2 : value == L"expirable" ? 3 : 0;
+            at = (at + (direction < 0 ? 3 : 1)) % 4;
+            value = at == 1 ? L"indefinite" : at == 2 ? L"timed" : at == 3 ? L"expirable" : L"passive";
+        } else if (id == L"awake.until") {
+            // Keyboard-friendly stepping in whole hours from the later of now and the current value.
+            SYSTEMTIME t{}; FILETIME f; GetLocalTime(&t);
+            SYSTEMTIME cur{}; bool has = ParseAwakeUntil(value, cur);
+            if (has) { FILETIME a, b; SystemTimeToFileTime(&cur, &a); SystemTimeToFileTime(&t, &b); if (CompareFileTime(&a, &b) < 0) has = false; }
+            SYSTEMTIME base = has ? cur : t; base.wMinute = 0; base.wSecond = 0; base.wMilliseconds = 0;
+            SystemTimeToFileTime(&base, &f);
+            auto q = (static_cast<unsigned long long>(f.dwHighDateTime) << 32 | f.dwLowDateTime) + (direction < 0 ? -1LL : 1LL) * 36000000000LL;
+            f.dwLowDateTime = static_cast<DWORD>(q); f.dwHighDateTime = static_cast<DWORD>(q >> 32);
+            FileTimeToSystemTime(&f, &base);
+            wchar_t buffer[24]; swprintf(buffer, 24, L"%04u-%02u-%02uT%02u:%02u", base.wYear, base.wMonth, base.wDay, base.wHour, base.wMinute);
+            value = buffer;
+        } else if (id.size() > 7 && id.compare(id.size() - 7, 7, L".hotkey") == 0) {
+            if (direction >= 0) { m_capturing = id; Render(); return; }  // Enter / Right: capture the next shortcut
+            auto chord = ParseChordText(value);                         // Left: toggle the Windows key
+            chord.modifiers ^= MOD_WIN;
+            if (chord.Valid()) value = FormatChord(chord);
         } else if (id == L"awake.minutes") {
             static constexpr int steps[] = {15, 30, 60, 120, 240, 480};
             int now = _wtoi(value.c_str()), at = 2;
@@ -581,6 +603,18 @@ private:
         }
         return -1;
     }
+    void CaptureKey(UINT vk) {
+        if (vk == VK_ESCAPE) { m_capturing.clear(); Render(); return; }
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) return;  // wait for the real key
+        ChordSpec chord;
+        chord.key = vk;
+        chord.modifiers = (GetKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) | (GetKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) | ((GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) ? MOD_WIN : 0);
+        auto text = FormatChord(chord);
+        auto id = m_capturing; m_capturing.clear();
+        if (!text.empty() && text.back() != L'?' && chord.modifiers && ParseChordText(text).Valid()) { m_model.Set(id, text); m_error.clear(); }
+        else m_error = ToolText(L"That shortcut is not usable. Use at least one of Ctrl, Alt, Shift or Win with a letter, number or F key.", L"该快捷键不可用。请至少配合 Ctrl、Alt、Shift 或 Win，并使用字母、数字或 F 键。");
+        Render();
+    }
     void Activate(int index, int direction = 1) {
         if (index < 0 || index >= static_cast<int>(m_hits.size())) return;
         auto action = m_hits[index].activate; action(direction);
@@ -640,7 +674,11 @@ private:
         }
         case WM_CAPTURECHANGED: m_pressed = -1; return 0;
         case WM_MOUSEWHEEL: m_scroll -= GET_WHEEL_DELTA_WPARAM(wp) / 120.0f * 80; Render(); return 0;
+        case WM_SYSKEYDOWN:
+            if (!m_capturing.empty()) { CaptureKey(static_cast<UINT>(wp)); return 0; }
+            break;
         case WM_KEYDOWN:
+            if (!m_capturing.empty()) { CaptureKey(static_cast<UINT>(wp)); return 0; }
             if (wp == VK_ESCAPE) { RequestClose(); return 0; }
             if (wp == VK_TAB) { FocusStep(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); return 0; }
             if (wp == VK_DOWN || wp == VK_UP) { FocusStep(wp == VK_UP ? -1 : 1); return 0; }

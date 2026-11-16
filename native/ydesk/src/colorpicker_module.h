@@ -10,7 +10,7 @@
 // Event names: src/common/interop/shared_constants.h (v0.102.3101).
 #pragma once
 #include <windows.h>
-#include <psapi.h>
+#include "module_manager.h"
 #include <shlobj.h>
 #include <string>
 #include <vector>
@@ -19,7 +19,7 @@ namespace ydesk {
 inline constexpr wchar_t kColorPickerShowEvent[] = L"Local\\ShowColorPickerEvent-8c46be2a-3e05-4186-b56b-4ae986ef2525";
 inline constexpr wchar_t kColorPickerTerminateEvent[] = L"Local\\TerminateColorPickerEvent-3d676258-c4d5-424e-a87a-4be22020e813";
 
-struct ModuleUsage { unsigned long long workingSet{}, privateBytes{}, cpuMs{}; bool alive{}; };
+
 
 class ColorPickerModule {
 public:
@@ -67,19 +67,7 @@ public:
         }
         CloseProcess();
     }
-    ModuleUsage Usage() const {
-        ModuleUsage usage;
-        if (!Running()) return usage;
-        usage.alive = true;
-        PROCESS_MEMORY_COUNTERS_EX memory{}; memory.cb = sizeof(memory);
-        if (GetProcessMemoryInfo(m_process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) { usage.workingSet = memory.WorkingSetSize; usage.privateBytes = memory.PrivateUsage; }
-        FILETIME created, exited, kernel, user;
-        if (GetProcessTimes(m_process, &created, &exited, &kernel, &user)) {
-            auto ms = [](FILETIME t) { return ((static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 10000ull; };
-            usage.cpuMs = ms(kernel) + ms(user);
-        }
-        return usage;
-    }
+    ModuleUsage Usage() const { return UsageOfProcess(m_process); }
     // Where the original keeps this module's settings (see note above).
     static std::wstring SettingsPath() {
         PWSTR known = nullptr; std::wstring path;

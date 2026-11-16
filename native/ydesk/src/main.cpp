@@ -20,6 +20,7 @@
 #include "backdrop_beacon.h"
 #include "notification_glass.h"
 #include "settings_panel.h"
+#include "module_adapters.h"
 #include "provider_status.h"
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
@@ -347,38 +348,28 @@ int RunShell(HINSTANCE instance) {
         // YDesk's own Start, in place of Windows Start ([start] own=0 turns it off).
         ydesk::StartPanel start(gpu, wallpaper, instance);
         startupStage(L"Start created");
-        // YDesk-owned Awake (awake_module.h): holds no thread while passive; state is released on exit.
-        ydesk::AwakeModule awake;
-        auto applyAwake = [&awake] {
+        // Runtime Manager (module_manager.h): one owner for tool modules, their chords and resources.
+        auto readModule = [](std::wstring const& id, std::wstring const& key, std::wstring const& fallback) -> std::wstring {
             auto path = ydesk::SettingsPath();
-            auto read = [&](wchar_t const* key, wchar_t const* fallback) {
-                wchar_t buffer[32]{};
-                GetPrivateProfileStringW(L"awake", key, fallback, buffer, 32, path.c_str());
-                return std::wstring(buffer);
-            };
-            auto mode = read(L"mode", L"passive"), minutes = read(L"minutes", L"60");
-            if (!ydesk::ValidAwakeMode(mode)) mode = L"passive";
-            if (!ydesk::ValidAwakeMinutes(minutes)) minutes = L"60";
-            awake.Apply(ydesk::ParseAwakeMode(mode), read(L"display", L"0") == L"1", static_cast<unsigned long long>(_wtoi(minutes.c_str())) * 60000ull);
-            ydesk::Log(L"Awake module: mode=%ls display=%ls minutes=%ls running=%d", mode.c_str(), read(L"display", L"0").c_str(), minutes.c_str(), awake.Running() ? 1 : 0);
+            auto get = [&](wchar_t const* k, wchar_t const* fb) { wchar_t b[64]{}; GetPrivateProfileStringW(id.c_str(), k, fb, b, 64, path.c_str()); return std::wstring(b); };
+            if (id == L"awake" && key == L"enabled") return get(L"mode", L"passive") != L"passive" ? L"1" : L"0";  // Awake is on when its mode is not Passive
+            return get(key.c_str(), fallback.c_str());
         };
-        applyAwake();
-        // YDesk-managed Color Picker (colorpicker_service.h): no process until its chord is pressed.
-        std::unique_ptr<ydesk::ColorPickerService> colorPicker;
-        auto applyColorPicker = [&colorPicker] {
-            bool on = GetPrivateProfileIntW(L"colorpicker", L"enabled", 0, ydesk::SettingsPath().c_str()) == 1;
-            if (!on) { colorPicker.reset(); return; }
-            if (colorPicker) return;
+        auto modules = std::make_unique<ydesk::ModuleManager>(readModule, [](std::wstring const& text) { ydesk::Log(L"Module: %ls", text.c_str()); });
+        {
             wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
-            std::wstring exe = self; exe.resize(exe.find_last_of(L'\\') + 1);
-            exe += L"Modules\\ColorPicker\\WinUI3Apps\\PowerToys.ColorPickerUI.exe";
-            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) { ydesk::Log(L"Color Picker files are not present: %ls", exe.c_str()); return; }
-            colorPicker = std::make_unique<ydesk::ColorPickerService>(exe, 10ull * 60 * 1000);
-            bool started = colorPicker->Start();
-            ydesk::Log(L"Color Picker module: started=%d chord owned=%d error=%lu", started ? 1 : 0, colorPicker->HotkeyOwned() ? 1 : 0, colorPicker->HotkeyError());
+            std::wstring folder = self; folder.resize(folder.find_last_of(L'\\') + 1);
+            modules->Add(std::make_unique<ydesk::AwakeAdapter>(readModule));
+            modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
+        }
+        auto applyModules = [&modules](std::wstring const& id = L"") {
+            if (id.empty()) modules->Apply(); else modules->Apply(id);
+            auto json = modules->ReportJson();
+            auto path = ydesk::SettingsPath(); path.resize(path.find_last_of(L'\\') + 1); path += L"modules-state.json";
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, json.data(), static_cast<DWORD>(json.size()), &w, nullptr); CloseHandle(f); }
         };
-        applyColorPicker();
-        // Settings allocate their window and graphics only on first use.
+        applyModules();        // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
             try {
@@ -388,8 +379,8 @@ int RunShell(HINSTANCE instance) {
                     settings = std::make_unique<ydesk::SettingsPanel>(gpu, wallpaper, instance);
                     settings->onChanged = [&](std::wstring const& key) {
                         if (key == L"dock.maximized") dock.ReloadPreferences();
-                        if (key.rfind(L"awake.", 0) == 0) applyAwake();
-                        if (key == L"colorpicker.enabled") applyColorPicker();
+                        if (key.rfind(L"awake.", 0) == 0) applyModules(L"awake");
+                        if (key.rfind(L"colorpicker.", 0) == 0) applyModules(L"colorpicker");
                     };
                     settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(); };
                     settings->onArrangeTray = [&] {

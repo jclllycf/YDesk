@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 #include "awake_module.h"
-#include "colorpicker_service.h"
+#include "module_manager.h"
 
 namespace ydesk {
 struct SettingDefinition {
@@ -33,7 +33,9 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"awake.mode", L"awake", L"mode", L"passive", false},
     {L"awake.display", L"awake", L"display", L"0", false},
     {L"awake.minutes", L"awake", L"minutes", L"60", false},
+    {L"awake.until", L"awake", L"until", L"", false},
     {L"colorpicker.enabled", L"colorpicker", L"enabled", L"0", false},
+    {L"colorpicker.hotkey", L"colorpicker", L"hotkey", L"Win+Shift+C", false},
 };
 inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
     for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;
@@ -44,6 +46,8 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     if (id == L"ui.language") return value == L"en-US" || value == L"zh-CN";
     if (id == L"awake.mode") return ValidAwakeMode(value);
     if (id == L"awake.minutes") return ValidAwakeMinutes(value);
+    if (id == L"awake.until") return ValidAwakeUntil(value);
+    if (id == L"colorpicker.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
     if (id == L"glass.strength" || id == L"glass.rainbow") {

@@ -23,7 +23,7 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(6000);
         Check("alive after 6 s (detached, no runner)", module.Running());
         auto idle = module.Usage();
-        Check("idle usage readable", idle.alive, "ws=" + Mb(idle.workingSet) + " private=" + Mb(idle.privateBytes) + " cpu=" + std::to_string(idle.cpuMs) + " ms");
+        Check("idle usage readable", idle.processes == 1, "ws=" + Mb(idle.workingSet) + " private=" + Mb(idle.privateBytes) + " cpu=" + std::to_string(idle.cpuMs) + " ms");
         Check("show event", module.Show());
         Sleep(2500);
         auto shown = module.Usage();
