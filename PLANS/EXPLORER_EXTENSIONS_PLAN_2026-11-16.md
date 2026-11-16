@@ -48,3 +48,11 @@ Each stage: snapshot, apply, verify, then **either keep (if you accept) or roll 
 
 ## 8. Decision requested
 Approve **Stage A only** (File Locksmith: snapshot → enable → verify → disable → verify restore), or tell me which stage to start with.
+
+## Stage A result (2026-11-16, approved by the user, executed)
+- Snapshot: 130 per-user packages, `HKCU\Software\Classes` export, Explorer pid 10512 (`.local/explorer-snapshot-stageA`).
+- Running the original File Locksmith module DLL in `ydesk-pt-host.exe` (`enable`) loaded and enabled it but **did not register the package** (cause not determined; the module logs nowhere in the host). So YDesk must perform the registration itself rather than depend on `enable()`.
+- Registering the same signed package with the same API (`Add-AppxPackage -ExternalLocation <WinUI3Apps dir> -ForceUpdateFromAnyVersion`) **worked without admin**: package `Microsoft.PowerToys.FileLocksmithContextMenu_0.102.3101.0` with extensions `windows.fileExplorerContextMenus` + `windows.comServer`; Explorer kept the same process (10512), no Explorer crash events.
+- Rollback `Remove-AppxPackage`: package list identical to the snapshot (diff 0); `HKCU\Software\Classes` differs by 7 lines, all Windows' own AppModel bookkeeping (`ShellRefresh` counter, `PCT` timestamp), no PowerToys/FileLocksmith keys; Explorer unchanged.
+- **Not verified:** the actual right-click menu entry and running the File Locksmith UI from it (the registered copy pointed at the cached payload in `.local`, and it was removed right after the checks).
+- Next: Stage B needs a YDesk-side registrar (PackageManager API) with the install-directory external location, a journal of the registered package full names, and the same snapshot/verify/rollback per module (Image Resizer, PowerRename, New+), then Stage C (preview handlers).
