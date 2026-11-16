@@ -393,6 +393,7 @@ int RunShell(HINSTANCE instance) {
                 for (size_t i = 0; i < std::size(ydesk::kPackages); ++i)
                     modules->Add(std::make_unique<ydesk::PackageModule>(ydesk::kPackages[i], titles[i], folder + L"Modules\\ydesk-pkg.exe", folder + L"Modules\\PowerToys\\WinUI3Apps"));
             }
+            modules->Add(std::make_unique<ydesk::PeekAdapter>(folder + L"Modules\\PowerToys\\WinUI3Apps\\PowerToys.Peek.UI.exe"));
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
         }
         auto applyModules = [&modules](std::wstring const& id = L"") {

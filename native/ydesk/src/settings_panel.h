@@ -368,7 +368,7 @@ private:
     std::wstring ModuleStatus(std::wstring const& module) const {
         bool on = module == L"awake" ? m_model.Value(L"awake.mode") != L"passive" : m_model.Value(module + L".enabled") == L"1";
         std::wstring text = on ? ToolText(L"On", L"已启用") : ToolText(L"Off", L"已关闭");
-        if (module == L"colorpicker") text += L" · " + m_model.Value(L"colorpicker.hotkey");
+        if (module == L"colorpicker" || module == L"peek") text += L" · " + m_model.Value(module + L".hotkey");
         if (module == L"awake" && on) text += L" · " + ValueLabel(L"awake.mode");
         return text;
     }
@@ -408,6 +408,14 @@ private:
         ResetModule(std::wstring(kPackages[i].id) + L".");
     }
     void BuildModulePage(int module) {
+        if (module >= 300) {
+            ModuleBack();
+            Note(L"Peek", ToolText(L"The original PowerToys Peek: select a file in Explorer and press the shortcut for a quick preview. YDesk starts it on the shortcut and releases it when idle. A bare Space key is not offered, because it would take Space away from every app.", L"原版 PowerToys 预览（Peek）：在资源管理器中选中文件后按快捷键即可快速预览。由 YDesk 在快捷键触发时启动，空闲后释放。不提供单独的空格键，因为这会让所有应用失去空格键。"), 130);
+            Setting(L"peek.enabled", L"Enable Peek", L"启用预览", L"Nothing runs until the shortcut is pressed.", L"按下快捷键前不运行任何进程。");
+            Setting(L"peek.hotkey", L"Activation shortcut", L"激活快捷键", L"Press Enter, then the new keys. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键。快捷键只由 YDesk 持有，冲突会提示。");
+            ResetModule(L"peek.");
+            return;
+        }
         if (module >= 200) { BuildPackagePage(module - 200); return; }
         if (module >= 2) { BuildCatalogPage(kCatalog[module - 2]); return; }
         ModuleBack();
@@ -452,6 +460,8 @@ private:
                 m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
             }
         }
+        Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?

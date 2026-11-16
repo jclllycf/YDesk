@@ -99,4 +99,61 @@ private:
     ModuleManager::Reader m_read;
     ULONGLONG m_idleMs, m_lastUse{}, m_lastCpu{};
 };
+
+// ---- Peek: the original PowerToys.Peek.UI.exe (no module interface DLL exists), hosted on demand ----
+// Started without arguments (no runner PID, which the app would validate against PowerToys.exe),
+// shown through its original named event, ended with its terminate event.
+class PeekAdapter : public Module {
+public:
+    explicit PeekAdapter(std::wstring exe, ULONGLONG idleMs = 10ull * 60 * 1000) : m_exe(std::move(exe)), m_idleMs(idleMs) {}
+    ~PeekAdapter() override { Stop(); }
+    std::wstring Id() const override { return L"peek"; }
+    std::wstring Title() const override { return L"Peek"; }
+    std::wstring DefaultChord() const override { return L"Ctrl+Space"; }
+    bool Enable(std::wstring& error) override {
+        if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Peek files are not installed"; return false; }
+        return true;  // nothing runs until the chord is used
+    }
+    void Disable() override { Stop(); }
+    void OnChord() override {
+        m_lastUse = GetTickCount64();
+        if (!Running()) {
+            CloseProcess();
+            std::wstring folder = m_exe.substr(0, m_exe.find_last_of(L'\\'));
+            std::wstring command = L"\"" + m_exe + L"\"";
+            STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(m_exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.c_str(), &si, &pi)) {
+                m_detail = L"start failed, error " + std::to_wstring(GetLastError()); return;
+            }
+            CloseHandle(pi.hThread); m_process = pi.hProcess;
+        }
+        for (int i = 0; i < 300; ++i) {  // cold start of the self-contained app can take several seconds
+            HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\ShowPeekEvent");
+            if (event) { SetEvent(event); CloseHandle(event); m_detail.clear(); return; }
+            if (!Running()) break;
+            Sleep(100);
+        }
+        m_detail = L"Peek did not start";
+    }
+    void Tick(ULONGLONG now) override { if (Running() && now - m_lastUse >= m_idleMs) Stop(); }
+    ModuleState State() const override { return ModuleState::Running; }
+    ModuleUsage Usage() const override { return UsageOfProcess(m_process); }
+    std::wstring Detail() const override { return !m_detail.empty() ? m_detail : Running() ? L"Peek process running" : L"idle, no process"; }
+
+private:
+    bool Running() const { return m_process && WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT; }
+    void CloseProcess() { if (m_process) { CloseHandle(m_process); m_process = nullptr; } }
+    void Stop() {
+        if (!m_process) return;
+        if (Running()) {
+            HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\TerminatePeekEvent-267149fe-7ed2-427d-a3ad-9e18203c037c");
+            if (event) { SetEvent(event); CloseHandle(event); }
+            if (WaitForSingleObject(m_process, 5000) == WAIT_TIMEOUT) { TerminateProcess(m_process, 1); WaitForSingleObject(m_process, 2000); }
+        }
+        CloseProcess();
+    }
+    std::wstring m_exe, m_detail;
+    HANDLE m_process{};
+    ULONGLONG m_idleMs, m_lastUse{};
+};
 } // namespace ydesk
