@@ -355,6 +355,20 @@ int RunShell(HINSTANCE instance) {
             if (id == L"awake" && key == L"enabled") return get(L"mode", L"passive") != L"passive" ? L"1" : L"0";  // Awake is on when its mode is not Passive
             return get(key.c_str(), fallback.c_str());
         };
+        {   // First run: bring the user's existing PowerToys Color Picker options into YDesk's own settings (never overwrites a YDesk value).
+            auto ini = ydesk::SettingsPath();
+            if (GetPrivateProfileIntW(L"colorpicker", L"migrated", 0, ini.c_str()) == 0) {
+                std::string json;
+                HANDLE in = CreateFileW(ydesk::ColorPickerModule::SettingsPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (in != INVALID_HANDLE_VALUE) { char buf[8192]; DWORD got = 0; while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got) json.append(buf, got); CloseHandle(in); }
+                ydesk::ImportColorPickerOptions(json, [&ini](std::wstring const& key, std::wstring const& value) {
+                    wchar_t existing[8]{}; GetPrivateProfileStringW(L"colorpicker", key.c_str(), L"\x1", existing, 8, ini.c_str());
+                    if (existing[0] == 1) WritePrivateProfileStringW(L"colorpicker", key.c_str(), value.c_str(), ini.c_str());
+                });
+                WritePrivateProfileStringW(L"colorpicker", L"migrated", L"1", ini.c_str());
+                ydesk::Log(L"Color Picker: imported existing PowerToys options (%zu bytes)", json.size());
+            }
+        }
         auto modules = std::make_unique<ydesk::ModuleManager>(readModule, [](std::wstring const& text) { ydesk::Log(L"Module: %ls", text.c_str()); });
         {
             wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);

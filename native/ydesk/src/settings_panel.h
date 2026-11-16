@@ -360,21 +360,59 @@ private:
             Action(ToolText(L"Arrange tray icons", L"整理托盘图标"), ToolText(L"Open the tray grid. Right-click icons to pin or unpin, and drag to reorder.", L"打开托盘网格，右键固定或取消固定图标，拖动调整顺序。"), [this] { if (onArrangeTray) onArrangeTray(); });
             break;
         case 4: BuildTools(); break;
-        default: BuildTools(); break;
+        default: if (m_page >= 100) BuildModulePage(m_page - 100); else BuildTools(); break;
         }
     }
-    void BuildTools() {
+    std::wstring ModuleStatus(std::wstring const& module) const {
+        bool on = module == L"awake" ? m_model.Value(L"awake.mode") != L"passive" : m_model.Value(module + L".enabled") == L"1";
+        std::wstring text = on ? ToolText(L"On", L"已启用") : ToolText(L"Off", L"已关闭");
+        if (module == L"colorpicker") text += L" · " + m_model.Value(L"colorpicker.hotkey");
+        if (module == L"awake" && on) text += L" · " + ValueLabel(L"awake.mode");
+        return text;
+    }
+    void ModuleBack() {
+        Action(ToolText(L"‹ Back to Tools", L"‹ 返回工具"), ToolText(L"Each tool has its own page: switch, shortcut and every original option.", L"每个工具都有独立页面：开关、快捷键和全部原版选项。"), [this] { m_page = 4; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Back", L"返回"));
+    }
+    void ResetModule(std::wstring const& prefix) {
+        Action(ToolText(L"Restore defaults", L"恢复默认设置"), ToolText(L"Resets this tool's options to the PowerToys defaults. Apply to keep.", L"将此工具的选项恢复为 PowerToys 默认值，点击应用后生效。"), [this, prefix] {
+            for (auto const& s : kYDeskSettings) if (std::wstring(s.id).rfind(prefix, 0) == 0) m_model.Set(s.id, s.fallback);
+            Render();
+        }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Reset", L"重置"));
+    }
+    void BuildModulePage(int module) {
+        ModuleBack();
+        if (module == 0) {
+            Note(L"Awake", ToolText(L"Keep the PC awake. Passive holds nothing; Indefinite, Timed and Until time keep the system awake and release it when finished or switched off. While the screen is locked the display is not held.", L"保持电脑唤醒。被动模式不占用任何资源；长期、限时、直到指定时间会阻止系统睡眠，结束或关闭后释放。屏幕锁定时不保持显示器常亮。"), 110);
+            Setting(L"awake.mode", L"Mode", L"模式", L"Passive, Indefinite, Timed or Until time.", L"被动、长期、限时或直到指定时间。");
+            Setting(L"awake.display", L"Keep screen on", L"保持屏幕常亮", L"Also keep the display on while active.", L"唤醒期间同时保持屏幕常亮。");
+            Setting(L"awake.minutes", L"Timed duration", L"限时时长", L"Minutes for Timed mode (15, 30, 60, 120, 240, 480).", L"限时模式分钟数（15、30、60、120、240、480）。");
+            Setting(L"awake.until", L"Keep awake until", L"保持唤醒直到", L"For Until time mode. Left / Right moves the deadline by one hour.", L"用于“直到指定时间”模式，左右键每次调整一小时。");
+            ResetModule(L"awake.");
+        } else {
+            Note(ToolText(L"Color Picker", L"取色器"), ToolText(L"The original PowerToys Color Picker, started by YDesk on its shortcut and released when idle. Pick a color anywhere on screen; the editor holds the history and formats.", L"原版 PowerToys 取色器，由 YDesk 在快捷键触发时启动，空闲后释放。可在屏幕任意位置取色，编辑器提供历史记录和格式。"), 110);
+            Setting(L"colorpicker.enabled", L"Enable Color Picker", L"启用取色器", L"Nothing runs until the shortcut is pressed.", L"按下快捷键前不运行任何进程。");
+            Setting(L"colorpicker.hotkey", L"Activation shortcut", L"激活快捷键", L"Press Enter, then the new keys. Left toggles the Windows key. YDesk is its only owner; conflicts are reported.", L"按 Enter 后输入新按键，左键切换 Windows 键。快捷键只由 YDesk 持有，冲突会提示。");
+            Setting(L"colorpicker.activation", L"Activation behavior", L"激活行为", L"Open the picker directly, or open the editor first.", L"直接打开取色器，或先打开编辑器。");
+            Setting(L"colorpicker.primary", L"Primary click", L"主要按钮单击", L"What a left click does while picking.", L"取色时左键单击的行为。");
+            Setting(L"colorpicker.middle", L"Middle click", L"鼠标中键单击", L"What a middle click does while picking.", L"取色时中键单击的行为。");
+            Setting(L"colorpicker.secondary", L"Secondary click", L"辅助按钮单击", L"What a right click does while picking.", L"取色时右键单击的行为。");
+            Setting(L"colorpicker.format", L"Copied color format", L"复制的颜色格式", L"Format copied to the clipboard. Left / Right changes it.", L"复制到剪贴板的格式，左右键切换。");
+            Setting(L"colorpicker.history", L"History size", L"历史记录数量", L"1–100 colors, in steps of 5.", L"1–100 种颜色，每次调整 5。");
+            Setting(L"colorpicker.changecursor", L"Change cursor when picking", L"取色时更改光标", L"Shows a crosshair cursor while picking.", L"取色时显示十字光标。");
+            Setting(L"colorpicker.showname", L"Show color name", L"显示颜色名称", L"Shows the nearest named color.", L"显示最接近的颜色名称。");
+            ResetModule(L"colorpicker.");
+        }
+    }    void BuildTools() {
         Note(ToolText(L"Integrated tools", L"便捷操作"), BundledPowerToysDirectory().empty() ?
             ToolText(L"The installed providers (PowerToys, Windhawk) supply these tools; YDesk only opens them and reports their state below.", L"这些功能由已安装的 PowerToys、Windhawk 提供，YDesk 只负责打开并在下方显示其状态。") :
             ToolText(L"Original tool implementations are included in YDesk. Runtime shows which copy is running and lets you take over an existing instance.", L"YDesk 已携带原功能实现。在“运行管理”查看实际运行归属并接管已有实例。"), 104);
         if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 104);
-        Setting(L"awake.mode", L"Awake", L"保持唤醒", L"YDesk's own Awake: keep the PC awake indefinitely or for a set time. Applies at once; nothing runs while passive.", L"YDesk 内置保持唤醒：长期或限时阻止电脑睡眠。立即生效，被动模式下不运行任何组件。");
-        Setting(L"awake.display", L"Awake: keep screen on", L"保持唤醒：屏幕常亮", L"Also keep the display on while Awake is active.", L"唤醒期间同时保持屏幕常亮。");
-        Setting(L"awake.until", L"Awake: keep awake until", L"保持唤醒：直到", L"Used by the Until time mode. Left / Right moves the deadline by one hour.", L"“直到指定时间”模式使用。左右方向键每次调整一小时。");
-        Setting(L"awake.minutes", L"Awake: timed duration", L"保持唤醒：限时时长", L"Minutes for Timed mode. Use Left / Right to step through 15, 30, 60, 120, 240 and 480.", L"限时模式的分钟数，使用左右方向键在 15、30、60、120、240、480 间切换。");
-        Setting(L"colorpicker.enabled", L"Color Picker", L"取色器", L"Included original Color Picker, started on demand with its own shortcut (Win+Shift+C by default) and released when idle. Needs the Color Picker files beside YDesk.", L"内置原版取色器，按其快捷键（默认 Win+Shift+C）按需启动，空闲后释放。需要 YDesk 目录中带有取色器文件。");
-        Setting(L"colorpicker.hotkey", L"Color Picker shortcut", L"取色器快捷键", L"Press Enter, then the new keys. Left toggles the Windows key. YDesk is the only owner of this shortcut; conflicts are reported.", L"按 Enter 后输入新按键，左键切换 Windows 键。该快捷键只由 YDesk 持有，冲突会提示。");
-        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
+        Action(L"Awake", ModuleStatus(L"awake"), [this] { m_page = 100; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
             ToolText(L"Installed · process stopped · opening a tool may start PowerToys", L"已安装 · 进程未运行 · 打开工具可能启动 PowerToys"), [] { LaunchProductivityTool(L"settings", true); });
@@ -454,6 +492,10 @@ private:
         if (id == L"ui.language") return value == L"zh-CN" ? L"简体中文" : L"English";
         if (id.size() > 7 && id.compare(id.size() - 7, 7, L".hotkey") == 0) return m_capturing == id ? ToolText(L"Press keys…", L"请按下快捷键…") : value;
         if (id == L"awake.mode") return value == L"indefinite" ? ToolText(L"Indefinite", L"长期") : value == L"timed" ? ToolText(L"Timed", L"限时") : value == L"expirable" ? ToolText(L"Until time", L"直到指定时间") : ToolText(L"Passive", L"被动");
+        if (id == L"colorpicker.activation") return value == L"editor" ? ToolText(L"Open editor", L"打开编辑器") : ToolText(L"Open Color Picker", L"打开取色器");
+        if (id == L"colorpicker.primary" || id == L"colorpicker.middle" || id == L"colorpicker.secondary") return value == L"copy" ? ToolText(L"Copy and close", L"复制并关闭") : value == L"close" ? ToolText(L"Close without copying", L"不复制直接关闭") : ToolText(L"Copy and open editor", L"复制并打开编辑器");
+        if (id == L"colorpicker.format") return value;
+        if (id == L"colorpicker.history") return value;
         if (id == L"awake.until") return value.empty() ? ToolText(L"Not set", L"未设置") : std::wstring(value).replace(10, 1, L" ");
         if (id == L"awake.minutes") return value + ToolText(L" min", L" 分钟");
         if (id == L"dock.maximized") return value == L"keep" ? ToolText(L"Keep size", L"保持大小") : ToolText(L"Compact", L"紧凑");
@@ -468,6 +510,17 @@ private:
             int at = value == L"indefinite" ? 1 : value == L"timed" ? 2 : value == L"expirable" ? 3 : 0;
             at = (at + (direction < 0 ? 3 : 1)) % 4;
             value = at == 1 ? L"indefinite" : at == 2 ? L"timed" : at == 3 ? L"expirable" : L"passive";
+        } else if (id == L"colorpicker.activation") { value = value == L"editor" ? L"picker" : L"editor";
+        } else if (id == L"colorpicker.primary" || id == L"colorpicker.middle" || id == L"colorpicker.secondary") {
+            static std::vector<std::wstring> const kinds{L"editor", L"copy", L"close"};
+            size_t at = std::find(kinds.begin(), kinds.end(), value) - kinds.begin();
+            value = kinds[(at + (direction < 0 ? 2 : 1)) % 3];
+        } else if (id == L"colorpicker.format") {
+            auto const& list = ColorFormats();
+            size_t at = std::find(list.begin(), list.end(), value) - list.begin();
+            value = list[(at + (direction < 0 ? list.size() - 1 : 1)) % list.size()];
+        } else if (id == L"colorpicker.history") {
+            int n = _wtoi(value.c_str()); n = std::clamp(n + (direction < 0 ? -5 : 5), 1, 100); value = std::to_wstring(n);
         } else if (id == L"awake.until") {
             // Keyboard-friendly stepping in whole hours from the later of now and the current value.
             SYSTEMTIME t{}; FILETIME f; GetLocalTime(&t);
@@ -506,7 +559,7 @@ private:
         Text(m_content, ToolText(L"YDesk Settings", L"YDesk 设置"), 24, 20, m_width - 100, 30, 22, 1, true);
         Button(m_content, L"×", m_width - 52, 16, 34, [this](int) { RequestClose(); }, 16);
         for (int i = 0; i < 5; ++i) Button(m_content, PageName(i), 22, 78.0f + i * 43, m_nav - 34,
-            [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, 78.0f + i * 43, -1, i == m_page);
+            [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, 78.0f + i * 43, -1, i == (m_page >= 100 ? 4 : m_page));
         Text(m_content, ToolText(L"Tab to navigate\nEnter to change\nEsc to close", L"Tab 切换项目\nEnter 调整\nEsc 关闭"), 26, m_height - 94, m_nav - 38, 65, 11, 0.75f);
         Rows(); m_contentHeight = 0; for (auto const& row : m_rows) m_contentHeight += row.height;
         m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - BodyH()));

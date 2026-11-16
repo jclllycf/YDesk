@@ -8,7 +8,13 @@ param([Parameter(Mandatory)][string]$Dir, [Parameter(Mandatory)][string]$Exe, [P
                               @('Microsoft.CmdPal*', 'Microsoft.Extensions.AI*', 'OpenAI*', 'Azure.*', 'Markdig*')))
 $ErrorActionPreference = 'Stop'
 $Dir = (Resolve-Path $Dir).Path
-function Passes { & $TestExe (Join-Path $Dir $Exe) $Result *> $null; return ($LASTEXITCODE -eq 0) }
+function Passes {
+    & $TestExe (Join-Path $Dir $Exe) $Result *> $null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    # Launch/show/exit is not enough: a real pick must open the editor window (XAML resources).
+    $pick = & (Join-Path $PSScriptRoot 'ColorPicker-PickTest.ps1') -Exe (Join-Path $Dir $Exe) 2>&1 | Out-String
+    return ($pick -match 'EDITOR=yes')
+}
 if (-not (Passes)) { throw 'The folder does not pass the module test before trimming.' }
 foreach ($group in $Groups) {
     $hits = @(foreach ($pattern in $group) { Get-ChildItem $Dir -Recurse -File -Filter $pattern -ErrorAction SilentlyContinue }) | Sort-Object FullName -Unique

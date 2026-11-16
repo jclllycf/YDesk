@@ -9,6 +9,7 @@
 #include <vector>
 #include "awake_module.h"
 #include "module_manager.h"
+#include "colorpicker_options.h"
 
 namespace ydesk {
 struct SettingDefinition {
@@ -36,6 +37,14 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"awake.until", L"awake", L"until", L"", false},
     {L"colorpicker.enabled", L"colorpicker", L"enabled", L"0", false},
     {L"colorpicker.hotkey", L"colorpicker", L"hotkey", L"Win+Shift+C", false},
+    {L"colorpicker.changecursor", L"colorpicker", L"changecursor", L"1", false},
+    {L"colorpicker.showname", L"colorpicker", L"showname", L"0", false},
+    {L"colorpicker.activation", L"colorpicker", L"activation", L"picker", false},
+    {L"colorpicker.primary", L"colorpicker", L"primary", L"editor", false},
+    {L"colorpicker.middle", L"colorpicker", L"middle", L"copy", false},
+    {L"colorpicker.secondary", L"colorpicker", L"secondary", L"close", false},
+    {L"colorpicker.format", L"colorpicker", L"format", L"HEX", false},
+    {L"colorpicker.history", L"colorpicker", L"history", L"20", false},
 };
 inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
     for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;
@@ -47,6 +56,10 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     if (id == L"awake.mode") return ValidAwakeMode(value);
     if (id == L"awake.minutes") return ValidAwakeMinutes(value);
     if (id == L"awake.until") return ValidAwakeUntil(value);
+    if (id == L"colorpicker.activation") return value == L"picker" || value == L"editor";
+    if (id == L"colorpicker.primary" || id == L"colorpicker.middle" || id == L"colorpicker.secondary") return ValidClickAction(value);
+    if (id == L"colorpicker.format") return ValidColorFormat(value);
+    if (id == L"colorpicker.history") return ValidColorHistory(value);
     if (id == L"colorpicker.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";

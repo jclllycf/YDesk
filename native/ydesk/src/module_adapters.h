@@ -3,6 +3,7 @@
 #pragma once
 #include "awake_module.h"
 #include "colorpicker_module.h"
+#include "colorpicker_options.h"
 #include "module_manager.h"
 
 namespace ydesk {
@@ -51,8 +52,10 @@ public:
     bool Enable(std::wstring& error) override {
         if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Color Picker files are not installed"; return false; }
         m_lastUse = GetTickCount64();
+        SyncOptions();
         return true;  // nothing runs until the chord is used
     }
+    void Reconfigure() override { SyncOptions(); }
     void Disable() override { m_picker.Stop(); }
     void OnChord() override {
         m_lastUse = GetTickCount64();
@@ -74,6 +77,21 @@ public:
     ColorPickerModule& Core() { return m_picker; }
 
 private:
+    // YDesk owns the options (settings.ini); the original app reads them from its settings.json.
+    void SyncOptions() {
+        auto path = ColorPickerModule::SettingsPath();
+        if (path.empty()) return;
+        std::string json;
+        HANDLE in = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (in != INVALID_HANDLE_VALUE) { char buf[8192]; DWORD got = 0; while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got) json.append(buf, got); CloseHandle(in); }
+        if (json.empty() || json.find('{') == std::string::npos) json = "{\"properties\":{},\"name\":\"ColorPicker\",\"version\":\"1.2\"}";
+        auto before = json;
+        if (!ApplyColorPickerOptions(json, [this](std::wstring const& k, std::wstring const& fb) { return m_read(L"colorpicker", k, fb); })) { m_detail = L"could not update the Color Picker settings file"; return; }
+        if (json == before && in != INVALID_HANDLE_VALUE) return;
+        for (size_t i = path.find(L'\\', 3); i != std::wstring::npos; i = path.find(L'\\', i + 1)) CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+        HANDLE out = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(out, json.data(), static_cast<DWORD>(json.size()), &w, nullptr); CloseHandle(out); }
+    }
     ColorPickerModule m_picker;
     std::wstring m_exe, m_detail;
     ModuleManager::Reader m_read;
