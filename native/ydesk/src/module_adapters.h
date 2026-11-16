@@ -6,6 +6,7 @@
 #include "colorpicker_options.h"
 #include "module_manager.h"
 #include "pt_host_module.h"
+#include "package_module.h"
 
 namespace ydesk {
 // ---- Awake: native in-process, no process, no thread while passive -------------------------------

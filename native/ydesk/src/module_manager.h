@@ -247,6 +247,9 @@ public:
     // Enable: allocate only what the module needs while enabled (on-demand modules allocate nothing).
     virtual bool Enable(std::wstring& error) = 0;
     virtual void Disable() = 0;
+    // YDesk is exiting (not the user switching the tool off). Default: same as Disable. Shell-registered
+    // tools override it to stay registered, so a restart of YDesk never touches Explorer.
+    virtual void Shutdown() { Disable(); }
     virtual void Reconfigure() {}              // settings changed while enabled (router-independent)
     virtual void OnChord() {}                  // pool thread
     virtual void Tick(ULONGLONG nowMs) {}     // router thread every 5 s while enabled (idle release)
@@ -299,7 +302,7 @@ public:
     }
     void DisableAll() {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (auto& slot : m_modules) if (slot.enabled) Stop(slot);
+        for (auto& slot : m_modules) if (slot.enabled) { for (auto const& entry : slot.chords) m_router.Release(RouterId(slot.module->Id(), entry.first)); slot.chords.clear(); m_router.Release(slot.module->Id()); try { slot.module->Shutdown(); } catch (...) {} slot.enabled = false; Log(slot.module->Id() + L": stopped (YDesk exiting)"); }
     }
     std::vector<std::wstring> Ids() {
         std::lock_guard<std::mutex> lock(m_mutex);
