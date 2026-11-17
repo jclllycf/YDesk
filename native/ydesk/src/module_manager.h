@@ -10,6 +10,7 @@
 #pragma once
 #include <windows.h>
 #include <psapi.h>
+#include "foreground_assist.h"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -389,6 +390,7 @@ private:
         if (auto hash = key.find(L'#'); hash != std::wstring::npos) { id = key.substr(0, hash); slotName = key.substr(hash + 1); }
         Module* module = nullptr;
         { std::lock_guard<std::mutex> lock(m_mutex); auto* s = Find(id); if (s && s->enabled) module = s->module.get(); }
+        if (module && (id == L"colorpicker" || id == L"peek" || id == L"textextractor" || id == L"advancedpaste" || id == L"shortcutguide" || id == L"measure" || id == L"cropandlock")) RaiseNewPowerToysWindow();
         if (module) { try { module->OnSlotChord(slotName); } catch (...) { std::lock_guard<std::mutex> lock(m_mutex); if (auto* s = Find(id)) Fail(*s, L"exception in chord handler"); } }
     }
     void TickAll() {

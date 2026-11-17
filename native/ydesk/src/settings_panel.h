@@ -393,6 +393,7 @@ private:
         if (*c.openEvent) {
             std::wstring eventName = c.openEvent;
             Action(ToolText(L"Open ", L"打开") + std::wstring(ToolText(c.en, c.zh)), ToolText(L"Opens the tool now (the original module's own trigger). Needs the tool to be enabled.", L"立即打开该工具（原版模块自己的触发方式），需先启用。"), [eventName] {
+                RaiseNewPowerToysWindow();
                 HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName.c_str());
                 if (h) { SetEvent(h); CloseHandle(h); }
             }, 76);
