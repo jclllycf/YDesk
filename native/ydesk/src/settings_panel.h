@@ -368,7 +368,7 @@ private:
     std::wstring ModuleStatus(std::wstring const& module) const {
         bool on = module == L"awake" ? m_model.Value(L"awake.mode") != L"passive" : m_model.Value(module + L".enabled") == L"1";
         std::wstring text = on ? ToolText(L"On", L"已启用") : ToolText(L"Off", L"已关闭");
-        if (module == L"colorpicker" || module == L"peek") text += L" · " + m_model.Value(module + L".hotkey");
+        if (module == L"colorpicker" || module == L"peek" || module == L"cmdpal") text += L" · " + m_model.Value(module + L".hotkey");
         if (module == L"awake" && on) text += L" · " + ValueLabel(L"awake.mode");
         return text;
     }
@@ -402,8 +402,15 @@ private:
         ResetModule(std::wstring(c.id) + L".");
     }
     void BuildPackagePage(int i) {
-        wchar_t const* en[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+"}; wchar_t const* zh[] = {L"文件锁定小工具", L"图像大小调整器", L"PowerRename 批量重命名", L"新建+"};
+        wchar_t const* en[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+", L"Command Palette"}; wchar_t const* zh[] = {L"文件锁定小工具", L"图像大小调整器", L"PowerRename 批量重命名", L"新建+", L"命令面板"};
         ModuleBack();
+        if (i == 4) {
+            Note(ToolText(en[i], zh[i]), ToolText(L"The original signed Command Palette package from PowerToys. Switching it on installs it for your account (no admin rights); switching it off removes it. The shortcut is owned by YDesk and opens the palette. Logged in package-journal.jsonl.", L"PowerToys 原版已签名的命令面板包。启用时为当前账户安装（无需管理员权限），关闭时移除。快捷键由 YDesk 持有并打开面板。变更记录在 package-journal.jsonl。"), 120);
+            Setting(L"cmdpal.enabled", en[i], zh[i], L"Installs or removes the Command Palette package.", L"安装或移除命令面板包。");
+            Setting(L"cmdpal.hotkey", L"Activation shortcut", L"激活快捷键", L"Press Enter, then the new keys. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键。快捷键只由 YDesk 持有，冲突会提示。");
+            ResetModule(L"cmdpal.");
+            return;
+        }
         Note(ToolText(en[i], zh[i]), ToolText(L"An Explorer right-click tool. Switching it on registers its signed package for your account (no admin rights); switching it off removes it. Restarting YDesk leaves it as it is. Changes are logged in package-journal.jsonl.", L"资源管理器右键菜单工具。启用时为当前账户注册其已签名的包（无需管理员权限），关闭时移除。重启 YDesk 不会改变其状态。变更记录在 package-journal.jsonl。"), 130);
         Setting((std::wstring(kPackages[i].id) + L".enabled").c_str(), en[i], zh[i], L"Registers or removes the Explorer integration.", L"注册或移除资源管理器集成。");
         ResetModule(std::wstring(kPackages[i].id) + L".");
@@ -454,7 +461,7 @@ private:
             m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         }
         {
-            wchar_t const* en[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+"}; wchar_t const* zh[] = {L"文件锁定小工具", L"图像大小调整器", L"PowerRename 批量重命名", L"新建+"};
+            wchar_t const* en[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+", L"Command Palette"}; wchar_t const* zh[] = {L"文件锁定小工具", L"图像大小调整器", L"PowerRename 批量重命名", L"新建+", L"命令面板"};
             for (size_t i = 0; i < std::size(kPackages); ++i) {
                 std::wstring id = kPackages[i].id;
                 Action(ToolText(en[i], zh[i]), ModuleStatus(id), [this, i] { m_page = 200 + static_cast<int>(i); m_scroll = 0; m_focus = -1; Render(); }, 76);

@@ -54,6 +54,7 @@ public:
     bool Enable(std::wstring& error) override {
         if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Color Picker files are not installed"; return false; }
         m_lastUse = GetTickCount64();
+        if (!m_picker.Running()) ColorPickerModule::EnsureOwnedDataFolder();  // only while the app is not using its files
         SyncOptions();
         return true;  // nothing runs until the chord is used
     }

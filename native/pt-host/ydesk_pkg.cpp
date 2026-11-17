@@ -47,6 +47,18 @@ int wmain(int argc, wchar_t** argv) {
             }
             wprintf(L"registered\n"); Journal(L"register", argv[2], std::wstring(L"external=") + argv[3]); return 0;
         }
+        if (cmd == L"install" && argc == 3) {  // a complete signed package (no external location), e.g. Command Palette
+            Windows::Foundation::Uri pkg{argv[2]};
+            AddPackageOptions options;
+            options.ForceUpdateFromAnyVersion(true);
+            auto op = pm.AddPackageByUriAsync(pkg, options);
+            auto result = op.get();
+            if (op.Status() != Windows::Foundation::AsyncStatus::Completed || !result.IsRegistered()) {
+                std::wstring text = result.ErrorText().c_str();
+                wprintf(L"failed: %ls\n", text.c_str()); Journal(L"install-failed", argv[2], text); return 2;
+            }
+            wprintf(L"registered\n"); Journal(L"install", argv[2], L"full package"); return 0;
+        }
         if (cmd == L"remove") {
             bool found = false;
             for (auto const& p : pm.FindPackagesForUser(L"")) {

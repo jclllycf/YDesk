@@ -389,7 +389,7 @@ int RunShell(HINSTANCE instance) {
                 modules->Add(std::move(module));
             }
             {   // Explorer extensions: package registration by ydesk-pkg.exe (journaled; stays registered across YDesk restarts)
-                wchar_t const* titles[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+"};
+                wchar_t const* titles[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+", L"Command Palette"};
                 for (size_t i = 0; i < std::size(ydesk::kPackages); ++i)
                     modules->Add(std::make_unique<ydesk::PackageModule>(ydesk::kPackages[i], titles[i], folder + L"Modules\\ydesk-pkg.exe", folder + L"Modules\\PowerToys\\WinUI3Apps"));
             }

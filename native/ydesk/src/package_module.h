@@ -5,15 +5,18 @@
 // %LOCALAPPDATA%\YDesk\package-journal.jsonl.
 #pragma once
 #include "module_manager.h"
+#include <shellapi.h>
 #include <string>
 
 namespace ydesk {
-struct PackageSpec { wchar_t const* id; wchar_t const* msix; wchar_t const* packageName; };
+// full: a complete package (no external location) with a launch URI that YDesk's chord opens (Command Palette).
+struct PackageSpec { wchar_t const* id; wchar_t const* msix; wchar_t const* packageName; wchar_t const* launchUri = L""; };
 inline constexpr PackageSpec kPackages[] = {
     {L"filelocksmith", L"FileLocksmithContextMenuPackage.msix", L"Microsoft.PowerToys.FileLocksmithContextMenu"},
     {L"imageresizer", L"ImageResizerContextMenuPackage.msix", L"Microsoft.PowerToys.ImageResizerContextMenu"},
     {L"powerrename", L"PowerRenameContextMenuPackage.msix", L"Microsoft.PowerToys.PowerRenameContextMenu"},
     {L"newplus", L"NewPlusPackage.msix", L"Microsoft.PowerToys.NewPlusContextMenu"},
+    {L"cmdpal", L"CmdPal\\Microsoft.CmdPal.UI_0.13.13096.0_x64.msix", L"Microsoft.CommandPalette", L"x-cmdpal://"},
 };
 
 inline DWORD RunPkgTool(std::wstring const& tool, std::wstring const& args, std::wstring& output) {
@@ -48,7 +51,8 @@ public:
         if (RunPkgTool(m_tool, L"status " + std::wstring(m_spec.packageName), out) == 0 && out.rfind(L"registered", 0) == 0) { m_registered = true; return true; }  // already registered: keep it
         std::wstring msix = m_location + L"\\" + m_spec.msix;
         if (GetFileAttributesW(msix.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"package file not installed"; return false; }
-        if (RunPkgTool(m_tool, L"register \"" + msix + L"\" \"" + m_location + L"\"", out) != 0) { error = L"registration failed: " + out; return false; }
+        std::wstring verb = *m_spec.launchUri ? L"install \"" + msix + L"\"" : L"register \"" + msix + L"\" \"" + m_location + L"\"";
+        if (RunPkgTool(m_tool, verb, out) != 0) { error = L"registration failed: " + out; return false; }
         m_registered = true; return true;
     }
     void Disable() override {  // the user switched it off
@@ -57,6 +61,8 @@ public:
         m_registered = false;
     }
     void Shutdown() override {}  // YDesk exit/restart: stay registered
+    std::wstring DefaultChord() const override { return *m_spec.launchUri ? L"Win+Alt+Space" : L""; }
+    void OnChord() override { if (*m_spec.launchUri) ShellExecuteW(nullptr, L"open", m_spec.launchUri, nullptr, nullptr, SW_SHOWNORMAL); }
     ModuleState State() const override { return m_registered ? ModuleState::Running : ModuleState::Off; }
     std::wstring Detail() const override { return m_registered ? L"registered with Explorer" : L""; }
 

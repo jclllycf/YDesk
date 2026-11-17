@@ -1161,3 +1161,6 @@ User reported: Win+X still wrong place / not glass; Dock right-click and tray no
 3. Keep development inside this project. Do not interrupt running Claude sessions or change production Windows shell configuration without the user's authorization.
 4. Update this file only at meaningful, verified milestones. Historical documents remain evidence rather than authority.
 5. Project Brain and locally self-developed MCP, agent, skill or plugin integrations are retired for Claude; do not invoke or update them.
+
+## R33 (2026-11-17): PowerToys fusion continued
+See `PLANS/POWERTOYS_MIGRATION_STATUS.md` (R33 table). Deployed: Explorer tools on (File Locksmith, Image Resizer, PowerRename, New+, File Explorer add-ons), Peek (Ctrl+Space), Command Palette package + Win+Alt+Space, PowerRename Dock icon, foreground raise for hosted apps (awaiting user confirmation), Color Picker data via junction to `%LOCALAPPDATA%\YDesk\ColorPicker`, runtime trimmed by ~250 MB. Backups: `.local/modules-r32/` (ydesk.before-*.exe, settings.before-*.ini, trimmed-r33, colorpicker-data-before-junction). Rollback per tool: switch it off in YDesk Settings (removes registrations), or `Modules\ydesk-pkg.exe remove <package>`; restore a previous ydesk.exe from `.local/modules-r32`.

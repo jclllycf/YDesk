@@ -74,6 +74,45 @@ public:
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &known))) { path = known; path += L"\\Microsoft\\PowerToys\\ColorPicker\\settings.json"; }
         CoTaskMemFree(known); return path;
     }
+    // The original app hard-codes %LOCALAPPDATA%\Microsoft\PowerToys\ColorPicker. YDesk owns the data at
+    // %LOCALAPPDATA%\YDesk\ColorPicker and points that path at it with a directory junction (no admin, no
+    // rebuild of the app). Existing files are moved over first; nothing is deleted. Returns false if left as is.
+    static bool EnsureOwnedDataFolder() {
+        auto settings = SettingsPath(); if (settings.empty()) return false;
+        std::wstring link = settings.substr(0, settings.find_last_of(L'\\'));            // ...\Microsoft\PowerToys\ColorPicker
+        PWSTR known = nullptr; std::wstring local;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &known))) local = known;
+        CoTaskMemFree(known); if (local.empty()) return false;
+        std::wstring target = local + L"\\YDesk\\ColorPicker";
+        DWORD attrs = GetFileAttributesW(link.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;  // already redirected
+        CreateDirectoryW((local + L"\\YDesk").c_str(), nullptr); CreateDirectoryW(target.c_str(), nullptr);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {  // a real folder: move its entries (same volume), then it must be empty to be replaced
+            WIN32_FIND_DATAW fd; HANDLE find = FindFirstFileW((link + L"\\*").c_str(), &fd);
+            if (find != INVALID_HANDLE_VALUE) {
+                do {
+                    std::wstring name = fd.cFileName; if (name == L"." || name == L"..") continue;
+                    if (!MoveFileExW((link + L"\\" + name).c_str(), (target + L"\\" + name).c_str(), 0)) { FindClose(find); return false; }
+                } while (FindNextFileW(find, &fd));
+                FindClose(find);
+            }
+            if (!RemoveDirectoryW(link.c_str())) return false;  // not empty: leave everything as it was
+        } else {
+            for (size_t i = link.find(L'\\', 3); i != std::wstring::npos; i = link.find(L'\\', i + 1)) CreateDirectoryW(link.substr(0, i).c_str(), nullptr);
+            RemoveDirectoryW(link.c_str());
+        }
+        std::wstring command = L"cmd.exe /c mklink /J \"" + link + L"\" \"" + target + L"\"";
+        STARTUPINFOW si{sizeof(si)}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE; PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+        WaitForSingleObject(pi.hProcess, 10000); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        if (code != 0) { // restore: put the files back
+            CreateDirectoryW(link.c_str(), nullptr);
+            WIN32_FIND_DATAW fd; HANDLE find = FindFirstFileW((target + L"\\*").c_str(), &fd);
+            if (find != INVALID_HANDLE_VALUE) { do { std::wstring name = fd.cFileName; if (name != L"." && name != L"..") MoveFileExW((target + L"\\" + name).c_str(), (link + L"\\" + name).c_str(), 0); } while (FindNextFileW(find, &fd)); FindClose(find); }
+            return false;
+        }
+        return true;
+    }
     DWORD LastError() const { return m_lastError; }
     bool ForcedStop() const { return m_forced; }
     unsigned Pid() const { return m_pid; }

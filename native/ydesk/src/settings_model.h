@@ -100,6 +100,8 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"imageresizer.enabled", L"imageresizer", L"enabled", L"0", false},
     {L"powerrename.enabled", L"powerrename", L"enabled", L"0", false},
     {L"newplus.enabled", L"newplus", L"enabled", L"0", false},
+    {L"cmdpal.enabled", L"cmdpal", L"enabled", L"0", false},
+    {L"cmdpal.hotkey", L"cmdpal", L"hotkey", L"Win+Alt+Space", false},
     {L"peek.enabled", L"peek", L"enabled", L"0", false},
     {L"peek.hotkey", L"peek", L"hotkey", L"Ctrl+Space", false},
     {L"colorpicker.enabled", L"colorpicker", L"enabled", L"0", false},
@@ -128,7 +130,7 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     if (id == L"colorpicker.primary" || id == L"colorpicker.middle" || id == L"colorpicker.secondary") return ValidClickAction(value);
     if (id == L"colorpicker.format") return ValidColorFormat(value);
     if (id == L"colorpicker.history") return ValidColorHistory(value);
-    if (id == L"colorpicker.hotkey" || id == L"peek.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
+    if (id == L"colorpicker.hotkey" || id == L"peek.hotkey" || id == L"cmdpal.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
     if (id == L"glass.strength" || id == L"glass.rainbow") {
