@@ -385,6 +385,12 @@ inline AppEntry ResolveIconApp(AppEntry app) {
     return app;
 }
 inline HBITMAP LoadAppIconUncached(AppEntry const& app, int size) {
+    // PowerRename's EXE carries no icon resource (the original sets its window icon at run time);
+    // use the artwork the original ships beside it, exactly named, never a directory scan.
+    if(Lower(std::filesystem::path(app.targetPath).filename().wstring())==L"powertoys.powerrename.exe") {
+        auto ico=std::filesystem::path(app.targetPath).parent_path()/L"Assets"/L"PowerRename"/L"PowerRenameUI.ico";
+        if(std::filesystem::exists(ico))if(auto bitmap=LoadNativeIconArtwork(ico.wstring()))return bitmap;
+    }
     // Explicit shortcut artwork (including browser profiles) is user intent.
     if(Lower(std::filesystem::path(app.launchPath).extension().wstring())==L".lnk") {
         auto source=ResolveShortcutIcon(app.launchPath);
@@ -420,7 +426,7 @@ inline IconDiskCache& SharedAppIconCache() {
     static IconDiskCache cache(std::filesystem::path(LogPath()).parent_path()/L"icon-cache-v2");return cache;
 }
 inline std::wstring AppIconCacheKey(AppEntry const& app,int size) {
-    std::wstring key=L"native-v3|"+app.appId;
+    std::wstring key=L"native-v4|"+app.appId;
     for(auto const* path:{&app.iconPath,&app.launchPath,&app.targetPath}) {
         key+=L"|"+IconDiskCache::Key(*path,size);
         if(Lower(std::filesystem::path(*path).extension().wstring())==L".lnk") {
