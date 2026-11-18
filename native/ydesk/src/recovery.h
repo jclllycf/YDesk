@@ -66,10 +66,10 @@ inline DWORD WaitForYDesk(DWORD ms, HANDLE standDown) {
     return 0;
 }
 
-inline void StartYDesk() {
+inline void StartYDesk(bool safe = false) {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring command = L"\"" + std::wstring(exe) + L"\"";
+    std::wstring command = L"\"" + std::wstring(exe) + L"\"" + (safe ? L" --safe-mode" : L"");
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
@@ -87,6 +87,18 @@ inline int Run(DWORD pid) {
     HANDLE standDown = CreateEventW(nullptr, TRUE, FALSE, kGuardianStandDown);
     ResetEvent(standDown);
     Log(L"Recovery guardian: watching YDesk %lu", pid);
+    // The YDesk Toolkit hotkey lives here, in a process that shares nothing with the renderer, so it works when the main UI is stuck.
+    std::thread([] {
+        if (!RegisterHotKey(nullptr, 0x5954, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'Y')) { Log(L"Toolkit hotkey Ctrl+Alt+Shift+Y is taken (%lu)", GetLastError()); return; }
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) if (msg.message == WM_HOTKEY) {
+            AllowSetForegroundWindow(ASFW_ANY);  // the hotkey is input: let the Toolkit window come to the front
+            wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            std::wstring command = L"\"" + std::wstring(exe) + L"\" --toolkit";
+            STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+        }
+    }).detach();
     std::vector<ULONGLONG> restarts;
     while (pid) {
         HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -118,7 +130,7 @@ inline int Run(DWORD pid) {
         if (restarts.size() < 3) {
             restarts.push_back(now);
             Log(L"Recovery guardian: YDesk %lu stopped unexpectedly (%08lX); starting it again (%zu of 3)", pid, code, restarts.size());
-            StartYDesk();
+            StartYDesk(restarts.size() >= 3);  // the last attempt: safe mode (no modules, no extra hooks)
             pid = WaitForYDesk(15000, standDown);
             if (pid) continue;
         }

@@ -12,6 +12,7 @@
 #include "menu_bar.h"
 #include "native_desktop.h"
 #include "recovery.h"
+#include "toolkit.h"
 #include "start_panel.h"
 #include "status_bar.h"
 #include "native_panel_skin.h"
@@ -182,6 +183,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     ydesk::g_watchThread = GetCurrentThreadId();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (unsigned parent = ArgNumber(L"--tray-host")) return ydesk::tray_windows::Host::Run(parent);
+    if (HasArg(L"--safe-mode")) ydesk::SafeModeFlag() = true;  // safe_mode.h: nothing optional starts
+    if (HasArg(L"--toolkit")) return ydesk::RunToolkit(instance);  // toolkit.h: separate small process
     if (HasArg(L"--runtime")) {
         ydesk::Log(L"Integrated runtime is not part of the mainline build; no provider was changed");
         return ERROR_CALL_NOT_IMPLEMENTED;
@@ -397,6 +400,7 @@ int RunShell(HINSTANCE instance) {
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
         }
         auto applyModules = [&modules](std::wstring const& id = L"") {
+            if (ydesk::SafeModeActive()) return;  // safe mode: no module starts
             if (id.empty()) modules->Apply(); else modules->Apply(id);
             auto json = modules->ReportJson();
             auto path = ydesk::SettingsPath(); path.resize(path.find_last_of(L'\\') + 1); path += L"modules-state.json";

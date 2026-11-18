@@ -7,7 +7,6 @@
 #include "module_manager.h"
 #include "pt_host_module.h"
 #include "package_module.h"
-#include "peek_extras.h"
 
 namespace ydesk {
 // ---- Awake: native in-process, no process, no thread while passive -------------------------------
@@ -173,25 +172,21 @@ private:
 class PeekAdapter : public Module {
 public:
     PeekAdapter(std::wstring exe, ModuleManager::Reader read, ULONGLONG idleMs = 10ull * 60 * 1000) : m_exe(std::move(exe)), m_read(std::move(read)), m_idleMs(idleMs) {}
-    ~PeekAdapter() override { PeekSpaceHook::Instance().Stop(); PeekHoverInfo::Instance().Stop(); Stop(); }
+    ~PeekAdapter() override { PeekSpaceHook::Instance().Stop(); Stop(); }
     std::wstring Id() const override { return L"peek"; }
     std::wstring Title() const override { return L"Peek"; }
     std::wstring DefaultChord() const override { return L"Ctrl+Space"; }
     bool Enable(std::wstring& error) override {
         if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Peek files are not installed"; return false; }
-        ApplySpace(); SyncTooltipOption();
+        ApplySpace(); NoFileTooltip();
         return true;  // nothing runs until the chord is used
     }
-    void Disable() override { PeekSpaceHook::Instance().Stop(); PeekHoverInfo::Instance().Stop(); Stop(); }
+    void Disable() override { PeekSpaceHook::Instance().Stop(); Stop(); }
     void Reconfigure() override { ApplySpace(); }
     void OnChord() override {
         m_lastUse = GetTickCount64();
-        if (HWND fg = GetForegroundWindow()) {  // remember what Peek will show (for the top-bar info tooltip)
-            wchar_t cls[64]{}; GetClassNameW(fg, cls, 64); std::wstring c = cls;
-            if (c == L"CabinetWClass" || c == L"Progman" || c == L"WorkerW") { auto path = ExplorerSelectedPath(fg); if (!path.empty()) PeekHoverInfo::Instance().SetFile(path); }
-        }
         if (!Running()) {
-            CloseProcess(); SyncTooltipOption();
+            CloseProcess();
             std::wstring folder = m_exe.substr(0, m_exe.find_last_of(L'\\'));
             std::wstring command = L"\"" + m_exe + L"\"";
             STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
@@ -200,7 +195,6 @@ public:
             }
             CloseHandle(pi.hThread); m_process = pi.hProcess; m_pid = pi.dwProcessId;
         }
-        PeekHoverInfo::Instance().Watch(m_pid);
         for (int i = 0; i < 300; ++i) {  // cold start of the self-contained app can take several seconds
             HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\ShowPeekEvent");
             if (event) { SetEvent(event); CloseHandle(event); m_detail.clear(); return; }
@@ -215,16 +209,18 @@ public:
     std::wstring Detail() const override { return !m_detail.empty() ? m_detail : Running() ? L"Peek process running" : L"idle, no process"; }
 
 private:
-    // The original shows a large file tooltip anywhere over the preview; YDesk shows its own on the top bar instead.
-    static void SyncTooltipOption() {
+    // The user does not want Peek's large file-info tooltip: switch it off through the original's own option.
+    static void NoFileTooltip() {
         PWSTR known = nullptr; std::wstring path;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &known))) path = std::wstring(known) + L"\\Microsoft\\PowerToys\\Peek\\settings.json";
         CoTaskMemFree(known); if (path.empty()) return;
         std::string json; HANDLE in = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (in == INVALID_HANDLE_VALUE) return;
-        char buf[8192]; DWORD got = 0; while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got) json.append(buf, got); CloseHandle(in);
+        if (in != INVALID_HANDLE_VALUE) { char buf[8192]; DWORD got = 0; while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got) json.append(buf, got); CloseHandle(in); }
         auto before = json;
-        if (!JsonPatchProperty(json, "ShowFilePreviewTooltip", "{\"value\":false}") || json == before) return;
+        if (json.find('{') == std::string::npos) {  // no settings yet: the original's defaults with the tooltip off
+            json = "{\"properties\":{\"ActivationShortcut\":{\"win\":false,\"ctrl\":true,\"alt\":false,\"shift\":false,\"code\":32,\"key\":\"\"},\"AlwaysRunNotElevated\":{\"value\":true},\"AlwaysOnTop\":{\"value\":true},\"ShowTaskbarIcon\":{\"value\":true},\"CloseAfterLosingFocus\":{\"value\":true},\"ConfirmFileDelete\":{\"value\":true},\"EnableSpaceToActivate\":{\"value\":true},\"ShowFilePreviewTooltip\":{\"value\":false}},\"name\":\"Peek\",\"version\":\"1.0\"}";
+            for (size_t i = path.find(L'\\', 3); i != std::wstring::npos; i = path.find(L'\\', i + 1)) CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+        } else if (!JsonPatchProperty(json, "ShowFilePreviewTooltip", "{\"value\":false}") || json == before) return;
         HANDLE out = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (out != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(out, json.data(), static_cast<DWORD>(json.size()), &w, nullptr); CloseHandle(out); }
     }

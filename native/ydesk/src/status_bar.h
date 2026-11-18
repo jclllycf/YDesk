@@ -775,7 +775,7 @@ private:
 
     // The YDesk menu: YDesk's own places, the glass look, the way back to Windows.
     void ShowYDeskMenu(POINT at) {
-        enum { kApps = 1, kDesktop, kTaskManager, kTools, kSettings, kGlass = 10, kQuit = 20 };
+        enum { kApps = 1, kDesktop, kTaskManager, kTools, kSettings, kToolkit, kGlass = 10, kQuit = 20 };
         m_toolsTarget = GetForegroundWindow();
         m_toolsAnchor = at;
         int mode = static_cast<int>(CurrentGlassMode());
@@ -785,6 +785,7 @@ private:
         items.push_back(MenuItem::Command(Ui().taskManager, kTaskManager));
         items.push_back(MenuItem::Command(ToolText(L"Tools", L"工具"), kTools));
         items.push_back(MenuItem::Command(ToolText(L"YDesk Settings", L"YDesk 设置"), kSettings));
+        items.push_back(MenuItem::Command(L"YDesk Toolkit", kToolkit));
         items.push_back(MenuItem::Separator());
         items.push_back(MenuItem::Header(Ui().glassLook));
         for (int m = 0; m < 3; m++) items.push_back(MenuItem::Command(Ui().glassModes[m], kGlass + m, m == mode));
@@ -795,6 +796,7 @@ private:
             else if (id == kDesktop) m_desktop->Toggle(at);
             else if (id == kTaskManager) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
             else if (id == kTools) PostMessageW(m_hwnd, kToolsMessage, 0, 0);
+            else if (id == kToolkit) { AllowSetForegroundWindow(ASFW_ANY); wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH); ShellExecuteW(nullptr, L"open", exe, L"--toolkit", nullptr, SW_SHOWNORMAL); }
             else if (id == kSettings && onSettings) {
                 if (IsWindow(m_toolsTarget) && IsWindowVisible(m_toolsTarget)) SetForegroundWindow(m_toolsTarget);
                 onSettings();
