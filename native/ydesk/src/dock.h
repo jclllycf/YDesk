@@ -8,6 +8,7 @@
 // Search is open, since they rise from the same place.
 #pragma once
 #include "app_termination.h"
+#include "safe_mode.h"
 
 #include "desktop_stack.h"
 #include "dock_pins.h"
@@ -281,6 +282,7 @@ public:
     std::function<void()> onWindowsStart;
     std::function<void(unsigned)> onWinKey;  // a Win+key YDesk took (not X): main routes it
     std::function<void(bool)> onHidden;  // the dock hid for a full-screen app (or came back)
+    std::function<void(int)> onVolumeStep;  // wheel over the dock: main routes it to the system volume
 
     // The Apps collection opened or closed: the dock shrinks while it is open.
     void SetLauncherOpen(bool open) {
@@ -1203,6 +1205,30 @@ private:
         wchar_t mode[16]{};
         GetPrivateProfileStringW(L"dock", L"maximized", L"shrink", mode, 16, SettingsPath().c_str());
         return _wcsicmp(mode, L"keep") != 0;
+    }
+
+    int m_wheel = 0;
+
+    // Middle click closes the app's windows; Ctrl + middle click ends its process (never Explorer, Windows or YDesk: AppTaskTargets).
+    void OnMiddleClick(float x, bool ctrl) {
+        if (SafeModeActive()) return;
+        Entry* e = EntryAt(x);
+        if (!e || e->app.kind != 0) return;
+        AppEntry app = e->app;
+        std::erase_if(app.windows, [](HWND w) { return !IsWindow(w); });
+        if (app.windows.empty()) return;
+        if (ctrl) {
+            if (GetPrivateProfileIntW(L"dock", L"middlekill", 1, SettingsPath().c_str()) == 0) return;
+            auto targets = AppTaskTargets::Capture(app.targetPath);
+            if (targets->Empty()) { Log(L"Dock: Ctrl+middle click on %ls: protected app, nothing ended", app.name.c_str()); return; }
+            Log(L"Dock: Ctrl+middle click ends %ls", app.name.c_str());
+            targets->End();
+        } else {
+            if (GetPrivateProfileIntW(L"dock", L"middleclose", 1, SettingsPath().c_str()) == 0) return;
+            Log(L"Dock: middle click closes %ls", app.name.c_str());
+            CloseApp(app);
+        }
+        SetTimer(m_hwnd, kSoonRefreshTimer, 400, nullptr);
     }
 
     Entry* EntryAt(float x) {
@@ -2153,6 +2179,15 @@ private:
                 return 0;
             }
             case WM_LBUTTONUP: OnRelease(ToLayout(lp).x); return 0;
+            case WM_MBUTTONUP: OnMiddleClick(ToLayout(lp).x, (GetKeyState(VK_CONTROL) & 0x8000) != 0); return 0;
+            case WM_MOUSEWHEEL: {
+                // Taskbar Volume Control, on the Dock: the wheel over it steps the system volume (2 % a notch, like the status bar).
+                if (SafeModeActive() || !onVolumeStep || GetPrivateProfileIntW(L"dock", L"volumewheel", 1, SettingsPath().c_str()) == 0) return 0;
+                m_wheel += GET_WHEEL_DELTA_WPARAM(wp);
+                int steps = m_wheel / WHEEL_DELTA; m_wheel -= steps * WHEEL_DELTA;
+                if (steps) onVolumeStep(steps);
+                return 0;
+            }
             case WM_CAPTURECHANGED:
                 // Capture taken away mid-drag (a dialog, Alt+Tab): keep what was done.
                 if (!m_releasing && m_drag.pressed) {

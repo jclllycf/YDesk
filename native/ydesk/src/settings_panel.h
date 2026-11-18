@@ -350,6 +350,9 @@ private:
             break;
         case 2:
             Setting(L"dock.maximized", L"When an app is maximized", L"应用最大化时", L"Keep the Dock size or use the compact Dock.", L"保持 Dock 大小，或使用紧凑尺寸。");
+            Setting(L"dock.middleclose", L"Middle click closes the app", L"中键单击关闭应用", L"Middle-click an app icon to close its windows.", L"鼠标中键单击应用图标，关闭其窗口。");
+            Setting(L"dock.middlekill", L"Ctrl + middle click ends the task", L"Ctrl + 中键强制结束任务", L"Ctrl + middle-click ends the app's process without asking. Explorer, Windows and YDesk are protected.", L"Ctrl + 中键单击将直接结束应用进程，不再询问。资源管理器、Windows 和 YDesk 受保护。");
+            Setting(L"dock.volumewheel", L"Wheel over the Dock changes volume", L"在 Dock 上滚轮调节音量", L"Scroll over the Dock to change the system volume, 2% a notch.", L"在 Dock 上滚动鼠标滚轮调节系统音量，每格 2%。");
             Action(ToolText(L"Arrange Apps", L"整理 Apps"), ToolText(L"Open Apps to move items, edit collections and change collection size.", L"打开 Apps，移动应用、编辑收纳盒并调整收纳盒大小。"), [this] {
                 if (!ConfirmDraft()) return; Hide(); if (onEditApps) onEditApps();
             });

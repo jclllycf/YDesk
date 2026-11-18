@@ -478,6 +478,7 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
+        dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
         dock.onWinKey = [&](unsigned key) {
             if (statusBar && key == 'B') statusBar->OpenTray();
             else if (key == 'V' && ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"advanced-paste");
