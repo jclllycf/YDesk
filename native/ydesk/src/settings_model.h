@@ -104,6 +104,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"cmdpal.hotkey", L"cmdpal", L"hotkey", L"Win+Alt+Space", false},
     {L"peek.enabled", L"peek", L"enabled", L"0", false},
     {L"peek.hotkey", L"peek", L"hotkey", L"Ctrl+Space", false},
+    {L"peek.space", L"peek", L"space", L"1", false},
     {L"colorpicker.enabled", L"colorpicker", L"enabled", L"0", false},
     {L"colorpicker.hotkey", L"colorpicker", L"hotkey", L"Win+Shift+C", false},
     {L"colorpicker.changecursor", L"colorpicker", L"changecursor", L"1", false},

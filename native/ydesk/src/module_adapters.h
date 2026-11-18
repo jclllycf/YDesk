@@ -101,21 +101,88 @@ private:
     ULONGLONG m_idleMs, m_lastUse{}, m_lastCpu{};
 };
 
+// Bare Space for Peek, as in the original module: only while File Explorer / the desktop (or Peek itself)
+// is the foreground window and the keyboard focus is not in a text box. Everywhere else Space is untouched.
+// One tiny WH_KEYBOARD_LL hook on its own thread, installed only while this option is on.
+class PeekSpaceHook {
+public:
+    static PeekSpaceHook& Instance() { static PeekSpaceHook h; return h; }
+    void Start(std::function<void()> onSpace) {
+        if (m_thread.joinable()) return;
+        m_onSpace = std::move(onSpace);
+        m_thread = std::thread([this] {
+            m_tid = GetCurrentThreadId();
+            MSG msg; PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &PeekSpaceHook::Proc, GetModuleHandleW(nullptr), 0);
+            while (m_hook && GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            if (m_hook) { UnhookWindowsHookEx(m_hook); m_hook = nullptr; }
+        });
+    }
+    void Stop() {
+        if (!m_thread.joinable()) return;
+        PostThreadMessageW(m_tid, WM_QUIT, 0, 0);
+        m_thread.join();
+    }
+private:
+    static bool Eligible() {
+        HWND fg = GetForegroundWindow(); if (!fg) return false;
+        wchar_t cls[64]{}; GetClassNameW(fg, cls, 64);
+        std::wstring c = cls;
+        bool shell = c == L"CabinetWClass" || c == L"Progman" || c == L"WorkerW";
+        if (!shell) {  // Peek's own window: Space closes it again
+            DWORD pid = 0; GetWindowThreadProcessId(fg, &pid);
+            HANDLE p = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+            if (!p) return false;
+            wchar_t path[MAX_PATH]{}; DWORD n = MAX_PATH; bool ok = QueryFullProcessImageNameW(p, 0, path, &n) != 0; CloseHandle(p);
+            std::wstring s = ok ? path : L""; for (auto& ch : s) ch = static_cast<wchar_t>(towlower(ch));
+            return s.size() >= 20 && s.compare(s.size() - 20, 20, L"powertoys.peek.ui.exe") == 0 ? true : false;
+        }
+        GUITHREADINFO info{sizeof(info)};
+        if (GetGUIThreadInfo(GetWindowThreadProcessId(fg, nullptr), &info) && info.hwndFocus) {
+            wchar_t f[64]{}; GetClassNameW(info.hwndFocus, f, 64); std::wstring fc = f;
+            for (auto& ch : fc) ch = static_cast<wchar_t>(towlower(ch));
+            if (fc.find(L"edit") != std::wstring::npos || fc.find(L"combobox") != std::wstring::npos || fc.find(L"search") != std::wstring::npos || fc.find(L"textbox") != std::wstring::npos) return false;
+        }
+        return true;
+    }
+    static LRESULT CALLBACK Proc(int code, WPARAM wp, LPARAM lp) {
+        auto& self = Instance();
+        if (code == HC_ACTION) {
+            auto* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
+            if (k->vkCode == VK_SPACE && !(k->flags & LLKHF_INJECTED)) {
+                bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+                if (down) {
+                    bool mods = (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
+                    if (!mods && Eligible()) {
+                        self.m_swallowed = true;
+                        if (!(k->flags & 0x80) && self.m_lastRepeat == 0) { self.m_lastRepeat = 1; std::thread(self.m_onSpace).detach(); }
+                        return 1;
+                    }
+                } else if (self.m_swallowed) { self.m_swallowed = false; self.m_lastRepeat = 0; return 1; }
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+    std::thread m_thread; DWORD m_tid{}; HHOOK m_hook{}; std::function<void()> m_onSpace; bool m_swallowed{}; int m_lastRepeat{};
+};
+
 // ---- Peek: the original PowerToys.Peek.UI.exe (no module interface DLL exists), hosted on demand ----
 // Started without arguments (no runner PID, which the app would validate against PowerToys.exe),
 // shown through its original named event, ended with its terminate event.
 class PeekAdapter : public Module {
 public:
-    explicit PeekAdapter(std::wstring exe, ULONGLONG idleMs = 10ull * 60 * 1000) : m_exe(std::move(exe)), m_idleMs(idleMs) {}
-    ~PeekAdapter() override { Stop(); }
+    PeekAdapter(std::wstring exe, ModuleManager::Reader read, ULONGLONG idleMs = 10ull * 60 * 1000) : m_exe(std::move(exe)), m_read(std::move(read)), m_idleMs(idleMs) {}
+    ~PeekAdapter() override { PeekSpaceHook::Instance().Stop(); Stop(); }
     std::wstring Id() const override { return L"peek"; }
     std::wstring Title() const override { return L"Peek"; }
     std::wstring DefaultChord() const override { return L"Ctrl+Space"; }
     bool Enable(std::wstring& error) override {
         if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Peek files are not installed"; return false; }
+        ApplySpace();
         return true;  // nothing runs until the chord is used
     }
-    void Disable() override { Stop(); }
+    void Disable() override { PeekSpaceHook::Instance().Stop(); Stop(); }
+    void Reconfigure() override { ApplySpace(); }
     void OnChord() override {
         m_lastUse = GetTickCount64();
         if (!Running()) {
@@ -142,6 +209,10 @@ public:
     std::wstring Detail() const override { return !m_detail.empty() ? m_detail : Running() ? L"Peek process running" : L"idle, no process"; }
 
 private:
+    void ApplySpace() {
+        if (m_read(L"peek", L"space", L"1") == L"1") PeekSpaceHook::Instance().Start([this] { RaiseNewPowerToysWindow(); OnChord(); });
+        else PeekSpaceHook::Instance().Stop();
+    }
     bool Running() const { return m_process && WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT; }
     void CloseProcess() { if (m_process) { CloseHandle(m_process); m_process = nullptr; } }
     void Stop() {
@@ -154,6 +225,7 @@ private:
         CloseProcess();
     }
     std::wstring m_exe, m_detail;
+    ModuleManager::Reader m_read;
     HANDLE m_process{};
     ULONGLONG m_idleMs, m_lastUse{};
 };

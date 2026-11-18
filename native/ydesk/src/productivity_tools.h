@@ -85,7 +85,7 @@ inline std::wstring ToolHealthJson(ProviderInfo const& info) {
     return json + L"\n  ],\n";
 }
 inline bool ProductivityEnabled() {
-    return GetPrivateProfileIntW(L"productivity", L"enabled", 0, SettingsPath().c_str()) != 0;
+    return false;  // retired: Win+V stays Windows' own clipboard history; Advanced Paste is a YDesk module with its own shortcuts
 }
 inline std::wstring ToolRegistryString(HKEY key, wchar_t const* name) {
     wchar_t value[32768]{}; DWORD size = sizeof(value);

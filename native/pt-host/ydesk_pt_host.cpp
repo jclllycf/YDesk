@@ -8,6 +8,7 @@
 // stdout (one line per event):   ready key=<key> name=<name> | hotkeys <n> then "hk <i> win ctrl shift alt vk" | ex <mods> <vk> | enabled <0|1> | error <text>
 // Layout of PowertoyModuleIface follows src/modules/interface/powertoy_module_interface.h (v0.102.3101).
 #include <windows.h>
+#include <objbase.h>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -44,6 +45,7 @@ static void Out(char const* fmt, ...) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // the Runner is an MTA process; some modules (Find My Mouse) create a DispatcherQueue and need COM initialised
     if (argc != 3 && argc != 4) { Out("error usage"); return 2; }
     bool keep = argc == 4 && std::wstring(argv[3]) == L"keep";  // leave what enable()/config applied in place when the host exits (shell registrations)
     std::wstring dir = argv[1];

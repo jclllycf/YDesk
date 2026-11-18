@@ -420,6 +420,7 @@ private:
             ModuleBack();
             Note(L"Peek", ToolText(L"The original PowerToys Peek: select a file in Explorer and press the shortcut for a quick preview. YDesk starts it on the shortcut and releases it when idle. A bare Space key is not offered, because it would take Space away from every app.", L"原版 PowerToys 预览（Peek）：在资源管理器中选中文件后按快捷键即可快速预览。由 YDesk 在快捷键触发时启动，空闲后释放。不提供单独的空格键，因为这会让所有应用失去空格键。"), 130);
             Setting(L"peek.enabled", L"Enable Peek", L"启用预览", L"Nothing runs until the shortcut is pressed.", L"按下快捷键前不运行任何进程。");
+            Setting(L"peek.space", L"Activate with Space in Explorer", L"在资源管理器中按空格预览", L"Like the original: only when File Explorer or the desktop is in front and no text box has focus. Space is untouched everywhere else.", L"与原版一致：仅当资源管理器或桌面在前台且没有文本框获得焦点时有效，其他场景空格键不受影响。");
             Setting(L"peek.hotkey", L"Activation shortcut", L"激活快捷键", L"Press Enter, then the new keys. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键。快捷键只由 YDesk 持有，冲突会提示。");
             ResetModule(L"peek.");
             return;
@@ -471,7 +472,7 @@ private:
         Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        Setting(L"productivity.enabled", L"Advanced Paste / Win+V", L"高级粘贴 / Win+V", L"Routes Win+V to the original Advanced Paste implementation after restart.", L"重启后使用原版高级粘贴响应 Win+V。");
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        
         Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
             ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
             ToolText(L"Installed · process stopped · opening a tool may start PowerToys", L"已安装 · 进程未运行 · 打开工具可能启动 PowerToys"), [] { LaunchProductivityTool(L"settings", true); });

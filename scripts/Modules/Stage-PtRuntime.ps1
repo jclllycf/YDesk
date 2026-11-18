@@ -15,6 +15,6 @@ $excludeFiles = @('PowerToys.exe', 'PowerToys.ActionRunner.exe', 'PowerToys.Upda
 $excludeDirs = @('CmdPal', 'Assets\Settings', 'Assets\Hosts', 'Assets\KeyboardManager', 'Assets\KeyboardManagerEditor', 'Assets\PowerDisplay', 'Assets\FileLocksmith', 'Assets\ImageResizer', 'Assets\NewPlus', 'Assets\PowerRename', 'Assets\Peek', 'Assets\RegistryPreview', 'Assets\ColorPicker')
 $args = @($Source, $pt, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:1', '/W:1', '/XF') + $excludeFiles + @('/XD') + ($excludeDirs | ForEach-Object { Join-Path $Source $_ })
 & robocopy @args | Out-Null
-Copy-Item $HostExe (Join-Path $Dest 'Modules\ydesk-pt-host.exe') -Force
+Copy-Item $HostExe (Join-Path $Dest 'Modules\PowerToys\ydesk-pt-host.exe') -Force
 $bytes = (Get-ChildItem (Join-Path $Dest 'Modules') -Recurse -File | Measure-Object Length -Sum).Sum
 "staged $((Get-ChildItem $pt -Recurse -File | Measure-Object).Count) files, $([math]::Round($bytes / 1MB)) MB -> $Dest\Modules"

@@ -375,7 +375,7 @@ int RunShell(HINSTANCE instance) {
             std::wstring folder = self; folder.resize(folder.find_last_of(L'\\') + 1);
             modules->Add(std::make_unique<ydesk::AwakeAdapter>(readModule));
             for (auto const& entry : ydesk::kCatalog) {   // the original module DLLs, run by ydesk-pt-host.exe
-                auto module = std::make_unique<ydesk::PtHostModule>(ydesk::PtHostSpec{entry.id, entry.en, entry.dll}, folder + L"Modules\\ydesk-pt-host.exe", folder + L"Modules\\PowerToys");
+                auto module = std::make_unique<ydesk::PtHostModule>(ydesk::PtHostSpec{entry.id, entry.en, entry.dll}, folder + L"Modules\\PowerToys\\ydesk-pt-host.exe", folder + L"Modules\\PowerToys");  // beside the runtime: side-by-side WinAppSDK activation resolves DLLs next to the exe
                 if (std::wstring(entry.id) == L"fileexplorer") {
                     // all 13 original handler toggles on while the tool is on (see PLANS/EXPLORER_EXTENSIONS_PLAN)
                     std::string props; for (auto const* name : {"svg-previewer-toggle-setting","svg-thumbnail-toggle-setting","md-previewer-toggle-setting","monaco-previewer-toggle-setting","pdf-previewer-toggle-setting","pdf-thumbnail-toggle-setting","gcode-previewer-toggle-setting","gcode-thumbnail-toggle-setting","bgcode-previewer-toggle-setting","bgcode-thumbnail-toggle-setting","stl-thumbnail-toggle-setting","qoi-previewer-toggle-setting","qoi-thumbnail-toggle-setting"}) props += std::string(props.empty() ? "" : ",") + "\"" + name + "\":{\"value\":true}";
@@ -393,7 +393,7 @@ int RunShell(HINSTANCE instance) {
                 for (size_t i = 0; i < std::size(ydesk::kPackages); ++i)
                     modules->Add(std::make_unique<ydesk::PackageModule>(ydesk::kPackages[i], titles[i], folder + L"Modules\\ydesk-pkg.exe", folder + L"Modules\\PowerToys\\WinUI3Apps"));
             }
-            modules->Add(std::make_unique<ydesk::PeekAdapter>(folder + L"Modules\\PowerToys\\WinUI3Apps\\PowerToys.Peek.UI.exe"));
+            modules->Add(std::make_unique<ydesk::PeekAdapter>(folder + L"Modules\\PowerToys\\WinUI3Apps\\PowerToys.Peek.UI.exe", readModule));
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
         }
         auto applyModules = [&modules](std::wstring const& id = L"") {
