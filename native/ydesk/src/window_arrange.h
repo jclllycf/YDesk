@@ -9,7 +9,8 @@
 //    pixels of an edge) and the window is moved there with an eased animation, one step per compositor frame;
 //  - holding Alt at release turns snapping off for that drag; any other move of the window (the user grabbing it
 //    again, the app moving itself) stops the animation at once.
-// Not reproduced: snapping live while the drag is still going on (that needs code inside the dragged program).
+// While dragging, a visible edge within `distance` of a screen/window edge is held on it (a magnet), set from outside
+// right after each move step; the in-process version of this lives in the shell adapter (native/inject).
 // Elevated windows cannot be moved by YDesk and are left alone.
 #pragma once
 #include <windows.h>
@@ -25,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 25; };
+    struct Options { bool snap = true; bool slide = true; int distance = 40; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -77,13 +78,67 @@ private:
         if (!m_options.snap && !m_options.slide) return;
         RECT r{}; GetWindowRect(hwnd, &r);
         m_window = hwnd; m_startRect = r;
+        POINT cursor{}; GetCursorPos(&cursor); m_grab = {cursor.x - r.left, cursor.y - r.top}; m_startCursor = cursor;
+        m_edges = m_options.snap ? CollectEdges(hwnd) : Edges{};
         m_samples.push_back({GetTickCount64(), r.left, r.top});
         if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     void Track(HWND hwnd) {
+        if (m_adjusting) return;  // our own correction raises this event again
         RECT r{}; GetWindowRect(hwnd, &r);
-        m_samples.push_back({GetTickCount64(), r.left, r.top});
+        POINT cursor{}; GetCursorPos(&cursor);
+        // Where the system's move loop puts the window: the grab point follows the cursor. The release speed is measured on
+        // that raw position, so the magnet below does not distort it.
+        RECT raw{cursor.x - m_grab.x, cursor.y - m_grab.y, cursor.x - m_grab.x + (r.right - r.left), cursor.y - m_grab.y + (r.bottom - r.top)};
+        m_samples.push_back({GetTickCount64(), raw.left, raw.top});
         if (m_samples.size() > 40) m_samples.erase(m_samples.begin(), m_samples.begin() + 20);
+        // Magnet: while a visible edge is within `distance` of a screen/window edge, the window is held exactly on it
+        // (until the cursor has pulled it further than `distance` away, so it also peels off cleanly).
+        if (!m_options.snap || (GetAsyncKeyState(VK_MENU) & 0x8000) || m_edges.xs.empty()) return;
+        if (cursor.x == m_startCursor.x && cursor.y == m_startCursor.y) return;  // a keyboard move: the pointer did not move, so there is nothing to follow
+        RECT want = Magnet(hwnd, raw);
+        if (want.left != r.left || want.top != r.top) {
+            m_adjusting = true;
+            SetWindowPos(hwnd, nullptr, want.left, want.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            m_adjusting = false;
+        }
+    }
+    struct Edges { std::vector<int> xs, ys; };
+    // Edges a dragged window can stick to: every monitor's work area and the visible edges of the other windows.
+    static Edges CollectEdges(HWND window) {
+        Edges e;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
+            auto* e = reinterpret_cast<Edges*>(p); MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(m, &mi)) { e->xs.push_back(mi.rcWork.left); e->xs.push_back(mi.rcWork.right); e->ys.push_back(mi.rcWork.top); e->ys.push_back(mi.rcWork.bottom); }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&e));
+        struct Ctx { HWND self; Edges* e; } ctx{window, &e};
+        EnumWindows([](HWND other, LPARAM p) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(p);
+            if (other == c->self || !IsWindowVisible(other) || IsIconic(other)) return TRUE;
+            LONG_PTR ex = GetWindowLongPtrW(other, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
+            BOOL cloaked = FALSE; DwmGetWindowAttribute(other, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)); if (cloaked) return TRUE;
+            wchar_t cls[64]{}; GetClassNameW(other, cls, 64);
+            if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") || !_wcsicmp(cls, L"Shell_TrayWnd") || !_wcsicmp(cls, L"YDeskDock") || !_wcsicmp(cls, L"YDeskStatusBar")) return TRUE;
+            RECT r = Visible(other); if (r.right - r.left < 50 || r.bottom - r.top < 30) return TRUE;
+            c->e->xs.push_back(r.left); c->e->xs.push_back(r.right); c->e->ys.push_back(r.top); c->e->ys.push_back(r.bottom);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return e;
+    }
+    // `want` (a window rectangle) moved so that its visible edges sit on the nearest cached edges within `distance`.
+    RECT Magnet(HWND window, RECT want) const {
+        RECT vis = Visible(window), win{}; GetWindowRect(window, &win);
+        int offL = vis.left - win.left, offT = vis.top - win.top, vw = vis.right - vis.left, vh = vis.bottom - vis.top;
+        int vl = want.left + offL, vt = want.top + offT;
+        auto best = [&](int low, int size, std::vector<int> const& edges) {
+            int bestShift = 0, bestAbs = m_options.distance + 1;
+            for (int edge : edges) for (int d : {edge - low, edge - (low + size)}) if (std::abs(d) <= m_options.distance && std::abs(d) < bestAbs) { bestShift = d; bestAbs = std::abs(d); }
+            return bestShift;
+        };
+        vl += best(vl, vw, m_edges.xs); vt += best(vt, vh, m_edges.ys);
+        return RECT{vl - offL, vt - offT, vl - offL + (win.right - win.left), vt - offT + (win.bottom - win.top)};
     }
     void RemoveLocationHook() { if (m_locationHook) { UnhookWinEvent(m_locationHook); m_locationHook = nullptr; } }
     void End(HWND hwnd) {
@@ -98,72 +153,39 @@ private:
         double vx = 0, vy = 0; ULONGLONG t1 = GetTickCount64();
         if (m_options.slide && m_samples.size() >= 2) {
             auto last = m_samples.back();
-            if (t1 - last.t < 80) {
+            if (t1 - last.t < 120) {
                 for (auto it = m_samples.rbegin(); it != m_samples.rend(); ++it)
-                    if (last.t - it->t >= 60 || std::next(it) == m_samples.rend()) {
+                    if (last.t - it->t >= 70 || std::next(it) == m_samples.rend()) {
                         double dt = (last.t - it->t) / 1000.0; if (dt > 0.01) { vx = (last.x - it->x) / dt; vy = (last.y - it->y) / dt; } break;
                     }
             }
         }
         double speed = std::hypot(vx, vy);
-        if (speed < 150) vx = vy = 0;
+        if (speed < 100) vx = vy = 0;
         speed = std::hypot(vx, vy);
-        double max = 4500; if (speed > max) { vx *= max / speed; vy *= max / speed; }
-        POINT glide{static_cast<LONG>(vx * 0.18), static_cast<LONG>(vy * 0.18)};  // travel of a short glide
+        double max = 7000; if (speed > max) { vx *= max / speed; vy *= max / speed; }
+        const double travel = 0.55;  // seconds of release speed that the window still travels (the glide)
+        POINT glide{static_cast<LONG>(vx * travel), static_cast<LONG>(vy * travel)};
         RECT target = now; OffsetRect(&target, glide.x, glide.y);
-        target = Settle(window, target, !noSnap && m_options.snap, m_options.distance);
+        target = Clamp(window, target);
+        if (!noSnap && m_options.snap && !m_edges.xs.empty()) target = Magnet(window, target);
         if (target.left == now.left && target.top == now.top) return;
         double distance = std::hypot(static_cast<double>(target.left - now.left), static_cast<double>(target.top - now.top));
-        int duration = static_cast<int>(std::clamp(180.0 + distance * 0.35, 180.0, 520.0));
+        int duration = static_cast<int>(std::clamp(260.0 + distance * 0.7, 260.0, 950.0));
         if (m_anim.joinable()) m_anim.join();
         m_anim = std::thread([this, window, now, target, duration] { Animate(window, now, target, duration); });
     }
-    // Where the window rests: kept inside the work area (title bar reachable), then snapped to edges within `distance`.
-    static RECT Settle(HWND window, RECT want, bool snap, int distance) {
+    // The title bar must stay reachable: keep the window inside its monitor's work area (at least a strip of it).
+    static RECT Clamp(HWND window, RECT want) {
         HMONITOR monitor = MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(monitor, &mi);
-        RECT work = mi.rcWork;
-        RECT vis = Visible(window), win{}; GetWindowRect(window, &win);
-        int offL = vis.left - win.left, offT = vis.top - win.top, offR = win.right - vis.right, offB = win.bottom - vis.bottom;
-        int w = win.right - win.left, h = win.bottom - win.top;
-        // Visible rectangle at the wanted place.
-        int vl = want.left + offL, vt = want.top + offT, vw = vis.right - vis.left, vh = vis.bottom - vis.top;
-        // Keep the title bar inside the work area.
+        RECT work = mi.rcWork, vis = Visible(window), win{}; GetWindowRect(window, &win);
+        int offL = vis.left - win.left, offT = vis.top - win.top, vw = vis.right - vis.left;
+        int vl = want.left + offL, vt = want.top + offT;
         vt = std::clamp<int>(vt, work.top, std::max<int>(work.top, work.bottom - 40));
         vl = std::clamp<int>(vl, work.left - vw + 120, work.right - 120);
-        if (snap) {
-            std::vector<int> xs, ys;  // candidate edge positions for the left/top (and right/bottom) of the visible rect
-            auto addX = [&](int edge) { xs.push_back(edge); };
-            addX(work.left); addX(work.right);
-            addY(ys, work.top); addY(ys, work.bottom);
-            struct Ctx { HWND self; std::vector<RECT> rects; } ctx{window, {}};
-            EnumWindows([](HWND other, LPARAM p) -> BOOL {
-                auto* c = reinterpret_cast<Ctx*>(p);
-                if (other == c->self || !IsWindowVisible(other) || IsIconic(other)) return TRUE;
-                LONG_PTR ex = GetWindowLongPtrW(other, GWL_EXSTYLE);
-                if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
-                BOOL cloaked = FALSE; DwmGetWindowAttribute(other, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)); if (cloaked) return TRUE;
-                wchar_t cls[64]{}; GetClassNameW(other, cls, 64);
-                if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") || !_wcsicmp(cls, L"Shell_TrayWnd") || !_wcsicmp(cls, L"YDeskDock") || !_wcsicmp(cls, L"YDeskStatusBar")) return TRUE;
-                RECT r = Visible(other); if (r.right - r.left < 50 || r.bottom - r.top < 30) return TRUE;
-                c->rects.push_back(r); return TRUE;
-            }, reinterpret_cast<LPARAM>(&ctx));
-            for (auto const& r : ctx.rects) { addX(r.left); addX(r.right); addY(ys, r.top); addY(ys, r.bottom); }
-            auto bestShift = [&](int low, int size, std::vector<int> const& edges) {
-                int best = 0, bestAbs = distance + 1;
-                for (int edge : edges) {
-                    for (int d : {edge - low, edge - (low + size)}) if (std::abs(d) <= distance && std::abs(d) < bestAbs) { best = d; bestAbs = std::abs(d); }
-                }
-                return best;
-            };
-            vl += bestShift(vl, vw, xs);
-            vt += bestShift(vt, vh, ys);
-        }
-        RECT out{vl - offL, vt - offT, vl - offL + w, vt - offT + h};
-        (void)offR; (void)offB;
-        return out;
+        return RECT{vl - offL, vt - offT, vl - offL + (win.right - win.left), vt - offT + (win.bottom - win.top)};
     }
-    static void addY(std::vector<int>& v, int edge) { v.push_back(edge); }
     void Animate(HWND window, RECT from, RECT to, int durationMs) {
         timeBeginPeriod(1);
         ULONGLONG start = GetTickCount64(); RECT last = from;
@@ -184,7 +206,7 @@ private:
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
     HWINEVENTHOOK m_startHook{}, m_locationHook{};
-    HWND m_window{}; RECT m_startRect{}; std::vector<Sample> m_samples;
+    HWND m_window{}; RECT m_startRect{}; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
     std::atomic<bool> m_cancel{false};
 };
 }  // namespace ydesk

@@ -259,7 +259,7 @@ public:
             WindowArrangement::Options o;
             o.snap = r(L"windowarrange", L"snap", L"1") == L"1";
             o.slide = r(L"windowarrange", L"slide", L"1") == L"1";
-            int d = _wtoi(r(L"windowarrange", L"distance", L"25").c_str()); o.distance = d >= 5 && d <= 100 ? d : 25;
+            int d = _wtoi(r(L"windowarrange", L"distance", L"40").c_str()); o.distance = d >= 5 && d <= 100 ? d : 40;
             return o;
         });
         return true;
