@@ -7,6 +7,8 @@
 #include "module_manager.h"
 #include "pt_host_module.h"
 #include "package_module.h"
+#include "classic_menu_module.h"
+#include "window_arrange.h"
 
 namespace ydesk {
 // ---- Awake: native in-process, no process, no thread while passive -------------------------------
@@ -243,5 +245,29 @@ private:
     ModuleManager::Reader m_read;
     HANDLE m_process{}; DWORD m_pid{};
     ULONGLONG m_idleMs, m_lastUse{};
+};
+
+// ---- Window arrangement: glide and snap after a window drag (window_arrange.h), no code inside other programs ----
+class WindowArrangeModule : public Module {
+public:
+    explicit WindowArrangeModule(ModuleManager::Reader read) : m_read(std::move(read)) {}
+    std::wstring Id() const override { return L"windowarrange"; }
+    std::wstring Title() const override { return L"Window arrangement"; }
+    std::wstring DefaultChord() const override { return L""; }
+    bool Enable(std::wstring&) override {
+        WindowArrangement::Instance().Start([r = m_read] {
+            WindowArrangement::Options o;
+            o.snap = r(L"windowarrange", L"snap", L"1") == L"1";
+            o.slide = r(L"windowarrange", L"slide", L"1") == L"1";
+            int d = _wtoi(r(L"windowarrange", L"distance", L"25").c_str()); o.distance = d >= 5 && d <= 100 ? d : 25;
+            return o;
+        });
+        return true;
+    }
+    void Disable() override { WindowArrangement::Instance().Stop(); }
+    ModuleState State() const override { return ModuleState::Running; }
+    std::wstring Detail() const override { return L"hook active only for window drags"; }
+private:
+    ModuleManager::Reader m_read;
 };
 } // namespace ydesk

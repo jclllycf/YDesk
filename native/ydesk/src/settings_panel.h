@@ -419,6 +419,22 @@ private:
         ResetModule(std::wstring(kPackages[i].id) + L".");
     }
     void BuildModulePage(int module) {
+        if (module >= 410) {
+            ModuleBack();
+            Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"After you drag a window it keeps gliding a little and settles snapped to the screen edges and to other windows. Hold Alt when you release to skip snapping. Works from outside the apps (no injection); elevated windows are left alone. Snapping during the drag itself is not part of this.", L"拖动窗口松手后，窗口会继续滑行一小段并吸附到屏幕边缘和其他窗口。松手时按住 Alt 可跳过吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。拖动过程中的实时吸附不在此功能内。"), 150);
+            Setting(L"windowarrange.enabled", L"Window arrangement", L"窗口排列", L"Glide and snap after dragging a window.", L"拖动窗口后滑行并吸附。");
+            Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"Settle against the screen's work area and other windows (25 px).", L"贴靠屏幕工作区和其他窗口边缘（25 像素）。");
+            Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");
+            ResetModule(L"windowarrange.");
+            return;
+        }
+        if (module >= 400) {
+            ModuleBack();
+            Note(ToolText(L"Classic context menu", L"经典右键菜单"), ToolText(L"Shows the full classic right-click menu in Explorer and the desktop, without \"Show more options\". YDesk sets one per-user Windows override (no injection); switching it off removes it. Explorer windows opened before the change need Explorer restarted. Logged in package-journal.jsonl.", L"在资源管理器和桌面直接显示完整的经典右键菜单，无需点击“显示更多选项”。YDesk 只设置一项当前用户的 Windows 覆盖（不注入任何进程），关闭时移除。变更前已打开的资源管理器窗口需重启资源管理器。变更记录在 package-journal.jsonl。"), 150);
+            Setting(L"classicmenu.enabled", L"Classic context menu", L"经典右键菜单", L"Sets or removes the per-user override.", L"设置或移除当前用户的覆盖项。");
+            ResetModule(L"classicmenu.");
+            return;
+        }
         if (module >= 300) {
             ModuleBack();
             Note(L"Peek", ToolText(L"The original PowerToys Peek: select a file in Explorer and press the shortcut for a quick preview. YDesk starts it on the shortcut and releases it when idle. A bare Space key is not offered, because it would take Space away from every app.", L"原版 PowerToys 预览（Peek）：在资源管理器中选中文件后按快捷键即可快速预览。由 YDesk 在快捷键触发时启动，空闲后释放。不提供单独的空格键，因为这会让所有应用失去空格键。"), 130);
@@ -472,6 +488,10 @@ private:
                 m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
             }
         }
+        Action(ToolText(L"Classic context menu", L"经典右键菜单"), ModuleStatus(L"classicmenu"), [this] { m_page = 500; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        Action(ToolText(L"Window arrangement", L"窗口排列"), ModuleStatus(L"windowarrange"), [this] { m_page = 510; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
