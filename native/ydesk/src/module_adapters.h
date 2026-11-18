@@ -8,6 +8,7 @@
 #include "pt_host_module.h"
 #include "package_module.h"
 #include "classic_menu_module.h"
+#include "shell_adapter_module.h"
 #include "window_arrange.h"
 
 namespace ydesk {

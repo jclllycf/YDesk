@@ -419,6 +419,13 @@ private:
         ResetModule(std::wstring(kPackages[i].id) + L".");
     }
     void BuildModulePage(int module) {
+        if (module >= 420) {
+            ModuleBack();
+            Note(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ToolText(L"Programs that still show the old \"Browse For Folder\" tree get the modern folder picker instead. This runs inside those programs through YDesk's shell adapter (ydesk-inject.exe): only your own normal processes, never elevated or system hosts, games or anti-cheat. Switching it off unloads it everywhere. Process lists: %LOCALAPPDATA%\\YDesk\\inject\\mods.ini (include= / exclude=).", L"仍使用旧版“浏览文件夹”树形窗口的程序，会改用现代文件夹选择器。该功能通过 YDesk 的外壳适配器（ydesk-inject.exe）在这些程序内运行：仅限当前用户的普通进程，不包含管理员权限进程、系统组件、游戏和反作弊程序。关闭后会从所有进程中卸载。进程名单：%LOCALAPPDATA%\\YDesk\\inject\\mods.ini（include= / exclude=）。"), 170);
+            Setting(L"folderpicker.enabled", L"Modern folder picker", L"现代文件夹选择器", L"Loads the folder-picker mod into allowed processes.", L"将文件夹选择器模块加载到允许的进程中。");
+            ResetModule(L"folderpicker.");
+            return;
+        }
         if (module >= 410) {
             ModuleBack();
             Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"After you drag a window it keeps gliding a little and settles snapped to the screen edges and to other windows. Hold Alt when you release to skip snapping. Works from outside the apps (no injection); elevated windows are left alone. Snapping during the drag itself is not part of this.", L"拖动窗口松手后，窗口会继续滑行一小段并吸附到屏幕边缘和其他窗口。松手时按住 Alt 可跳过吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。拖动过程中的实时吸附不在此功能内。"), 150);
@@ -491,6 +498,8 @@ private:
         Action(ToolText(L"Classic context menu", L"经典右键菜单"), ModuleStatus(L"classicmenu"), [this] { m_page = 500; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Window arrangement", L"窗口排列"), ModuleStatus(L"windowarrange"), [this] { m_page = 510; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        Action(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ModuleStatus(L"folderpicker"), [this] { m_page = 520; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));

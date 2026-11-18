@@ -21,10 +21,11 @@ struct Fake { std::wstring selection; };
 LRESULT CALLBACK FakeProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     auto* fake = reinterpret_cast<Fake*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (message) {
-    case BFFM_SETSELECTIONW: if (fake && !wp && lp) fake->selection = reinterpret_cast<wchar_t const*>(lp); else if (fake && wp) {
+    case BFFM_SETSELECTIONW: // wParam TRUE: lParam is a path string; FALSE: lParam is an item id list
+        if (fake && wp && lp) fake->selection = reinterpret_cast<wchar_t const*>(lp); else if (fake && lp) {
             wchar_t path[MAX_PATH]{}; if (SHGetPathFromIDListW(reinterpret_cast<PCIDLIST_ABSOLUTE>(lp), path)) fake->selection = path; }
         return 1;
-    case BFFM_SETSELECTIONA: if (fake && !wp && lp) { int n = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<char const*>(lp), -1, nullptr, 0); std::wstring w(n > 0 ? n - 1 : 0, L'\0'); if (n > 1) MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<char const*>(lp), -1, w.data(), n); fake->selection = w; }
+    case BFFM_SETSELECTIONA: if (fake && wp && lp) { int n = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<char const*>(lp), -1, nullptr, 0); std::wstring w(n > 0 ? n - 1 : 0, L'\0'); if (n > 1) MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<char const*>(lp), -1, w.data(), n); fake->selection = w; }
         return 1;
     case BFFM_ENABLEOK: case BFFM_SETSTATUSTEXTW: case BFFM_SETSTATUSTEXTA: case BFFM_SETOKTEXT: case BFFM_SETEXPANDED: return 0;
     }
