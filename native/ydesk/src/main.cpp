@@ -13,6 +13,7 @@
 #include "native_desktop.h"
 #include "recovery.h"
 #include "toolkit.h"
+#include "volume_osd.h"
 #include "start_panel.h"
 #include "status_bar.h"
 #include "native_panel_skin.h"
@@ -481,7 +482,13 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
-        dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
+        ydesk::VolumeOsd volumeOsd(instance);
+        dock.onVolumeStep = [&](int steps) {
+            if (!statusBar) return;
+            statusBar->StepVolume(steps);
+            int percent = -1; bool muted = false;
+            if (statusBar->VolumeNow(percent, muted)) volumeOsd.Show(percent, muted);
+        };
         dock.onWinKey = [&](unsigned key) {
             if (statusBar && key == 'B') statusBar->OpenTray();
             else if (key == 'V' && ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"advanced-paste");

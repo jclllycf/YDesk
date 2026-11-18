@@ -201,7 +201,8 @@ public:
 
 private:
 public:
-    void StepVolume(int steps) { if (m_services) m_services->StepVolume(steps); }  // the wheel over the dock (main routes it here)
+    void StepVolume(int steps) { if (m_services) m_services->StepVolume(steps); }
+    bool VolumeNow(int& percent, bool& muted) { if (!m_services) return false; auto s = m_services->Snapshot(); percent = s.volume; muted = s.muted; return percent >= 0; }  // the wheel over the dock (main routes it here)
     // `ydesk.exe --show-panel controls|wifi|media|calendar|none` (development checks): opens one of the panels.
     static constexpr UINT kShowPanelMessage = WM_APP + 44;
     static constexpr UINT kStripNoticeMessage = WM_APP + 41;  // (= kAppBarMessage: the strip helper passes Windows' notices on)
