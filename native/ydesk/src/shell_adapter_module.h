@@ -22,6 +22,7 @@ public:
         for (size_t i = ini.find(L'\\', 3); i != std::wstring::npos; i = ini.find(L'\\', i + 1)) CreateDirectoryW(ini.substr(0, i).c_str(), nullptr);
         wchar_t has[8]{}; GetPrivateProfileStringW(m_id.c_str(), L"include", L"", has, 8, ini.c_str());
         if (!has[0]) WritePrivateProfileStringW(m_id.c_str(), L"include", m_include.c_str(), ini.c_str());  // editable in the file; the controller's safety filters always apply
+        if (m_id == L"filesizes") DeleteFileW((ini.substr(0, ini.find_last_of(L'\\')) + L"\\filesizes-guard.ini").c_str());  // switching it on again clears the crash guard
         WritePrivateProfileStringW(m_id.c_str(), L"enabled", L"1", ini.c_str());
         StartController();
         m_on = true; return true;

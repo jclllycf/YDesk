@@ -156,11 +156,13 @@ public:
 
     // The wheel: +/- steps of 2 %.
     void StepVolume(int steps) {
-        if (!m_volume) return;
+        if (!m_volume) { Log(L"StepVolume: no endpoint"); return; }
         float level = 0;
-        m_volume->GetMasterVolumeLevelScalar(&level);
+        HRESULT got = m_volume->GetMasterVolumeLevelScalar(&level);
+        float before = level;
         level = std::clamp(level + steps * 0.02f, 0.0f, 1.0f);
-        m_volume->SetMasterVolumeLevelScalar(level, nullptr);
+        HRESULT set = m_volume->SetMasterVolumeLevelScalar(level, nullptr);
+        Log(L"StepVolume: %d steps, %.3f -> %.3f (get %08X set %08X)", steps, before, level, static_cast<unsigned>(got), static_cast<unsigned>(set));
         if (steps > 0) m_volume->SetMute(FALSE, nullptr);
         ReadVolume();
     }

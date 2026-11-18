@@ -13,11 +13,11 @@ foreach ($c in 'src\buffer.c', 'src\hook.c', 'src\trampoline.c', 'src\hde\hde64.
     & $cc --target=x86_64-w64-mingw32 -O2 -c (Join-Path $mh $c) -I (Join-Path $mh 'include') -I (Join-Path $mh 'src') -o $o; if ($LASTEXITCODE) { throw "minhook: $c" }
     $objs += $o
 }
-& $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -municode -static -mconsole -DUNICODE -D_UNICODE (Join-Path $src 'ydesk_inject.cpp') -o (Join-Path $out 'ydesk-inject.exe') -lole32 -lshell32 -lpsapi -luuid
+& $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -municode -static -mconsole -DUNICODE -D_UNICODE (Join-Path $src 'ydesk_inject.cpp') -o (Join-Path $out 'ydesk-inject.exe') -lole32 -lshell32 -lpsapi -luuid -ldbghelp
 if ($LASTEXITCODE) { throw 'ydesk-inject.exe' }
 foreach ($mod in Get-ChildItem (Join-Path $src 'mods') -Filter *.cpp) {
     $id = $mod.BaseName
-    & $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -shared -static -DUNICODE -D_UNICODE $mod.FullName $objs -I $src -o (Join-Path $out "Mods\ydmod-$id.dll") -lole32 -lshell32 -luuid -loleaut32 -ladvapi32
+    & $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -shared -static -DUNICODE -D_UNICODE $mod.FullName $objs -I $src -o (Join-Path $out "Mods\ydmod-$id.dll") -lole32 -lshell32 -lshlwapi -luuid -loleaut32 -ladvapi32
     if ($LASTEXITCODE) { throw "mod $id" }
 }
 Get-ChildItem $out -Recurse -Include *.exe, *.dll | Select-Object FullName, Length | Format-Table -AutoSize | Out-String

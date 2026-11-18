@@ -419,6 +419,13 @@ private:
         ResetModule(std::wstring(kPackages[i].id) + L".");
     }
     void BuildModulePage(int module) {
+        if (module >= 440) {
+            ModuleBack();
+            Note(ToolText(L"Folder sizes in Explorer", L"资源管理器文件夹大小"), ToolText(L"Shows the total size of each folder in the Size column of Explorer's Details view. Sizes are computed in the background (never on Explorer's UI thread), so a cell fills in a moment after the folder appears; results are cached for two minutes. Junctions and symbolic links are not entered and network folders are skipped. It runs inside Explorer only, through YDesk's shell adapter, and needs Microsoft's symbols for your build of windows.storage.dll in %LOCALAPPDATA%\\YDesk\\inject\\symbols (the current build is installed). If Explorer ever crashes with it three starts in a row it switches itself off. Switching it off unloads it immediately.", L"在资源管理器详细信息视图的“大小”列显示每个文件夹的总大小。大小在后台计算（不占用资源管理器界面线程），所以文件夹出现后稍等片刻才会显示；结果缓存两分钟。不会进入联接点和符号链接，网络文件夹会被跳过。它只在资源管理器内通过 YDesk 的外壳适配器运行，并需要本机 windows.storage.dll 版本对应的微软符号文件（位于 %LOCALAPPDATA%\\YDesk\\inject\\symbols，当前版本已安装）。若资源管理器连续三次启动都崩溃，它会自动关闭。关闭后立即卸载。"), 240);
+            Setting(L"filesizes.enabled", L"Folder sizes in Explorer", L"资源管理器文件夹大小", L"Loads the folder-size mod into Explorer.", L"将文件夹大小模块加载到资源管理器。");
+            ResetModule(L"filesizes.");
+            return;
+        }
         if (module >= 430) {
             ModuleBack();
             Note(ToolText(L"Resource redirect", L"资源重定向"), ToolText(L"Icons and other resources that Explorer loads from system files (for example imageres.dll) come from an alternative file in a theme folder instead, without changing system files. It runs inside Explorer through YDesk's shell adapter. Set the theme folder in %LOCALAPPDATA%\\YDesk\\inject\\resource-redirect.ini ([theme] path=...); the folder holds a theme.ini with [redirections] lines such as %SystemRoot%\\System32\\imageres.dll=imageres.dll. With no theme nothing is changed. Switching it off unloads it.", L"资源重定向：资源管理器从系统文件（例如 imageres.dll）加载的图标等资源，改为从主题文件夹中的替代文件加载，不修改系统文件。该功能通过 YDesk 的外壳适配器在资源管理器内运行。主题文件夹在 %LOCALAPPDATA%\\YDesk\\inject\\resource-redirect.ini 中设置（[theme] path=...）；文件夹内的 theme.ini 用 [redirections] 列出如 %SystemRoot%\\System32\\imageres.dll=imageres.dll 的规则。没有主题时不会改变任何内容。关闭后立即卸载。"), 220);
@@ -509,6 +516,8 @@ private:
         Action(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ModuleStatus(L"folderpicker"), [this] { m_page = 520; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Resource redirect", L"资源重定向"), ModuleStatus(L"resredirect"), [this] { m_page = 530; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        Action(ToolText(L"Folder sizes in Explorer", L"资源管理器文件夹大小"), ModuleStatus(L"filesizes"), [this] { m_page = 540; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));

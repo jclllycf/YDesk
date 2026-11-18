@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <dbghelp.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <map>
@@ -116,6 +117,13 @@ bool Inject(DWORD pid, std::wstring const& dll) {
     return ok;
 }
 
+// ---- Explorer file sizes: private-symbol resolution ----------------------------------------------------------------
+// The filesizes mod hooks CFSFolder::_GetSize inside windows.storage.dll, a function with no export. Its address is
+// found here, once per build of that DLL, from Microsoft's public symbols (a local copy of the PDB under
+// %LOCALAPPDATA%\YDesk\inject\symbols; this program downloads nothing) and written to inject\symbols.ini together
+// with the DLL's identity and the first bytes of the function. The mod refuses to hook if any of it does not match.
+void PrepareFileSizeSymbols();
+
 void Loadconfig(std::map<std::wstring, ModConfig>& mods, std::wstring const& ini) {
     for (auto* id : kKnownMods) {
         auto& m = mods[id];
@@ -130,8 +138,47 @@ void Loadconfig(std::map<std::wstring, ModConfig>& mods, std::wstring const& ini
             m.unload = CreateEventW(nullptr, TRUE, FALSE, name.c_str());  // manual reset: every instance sees it
         }
         if (m.enabled && !wasEnabled && m.unload) ResetEvent(m.unload);
+        if (m.enabled && !wasEnabled && !wcscmp(id, L"filesizes")) PrepareFileSizeSymbols();
         if (!m.enabled && wasEnabled && m.unload) { SetEvent(m.unload); m.done.clear(); }  // unload every instance
     }
+}
+
+void PrepareFileSizeSymbols() {
+    std::wstring cache = ConfigPath(); cache = cache.substr(0, cache.find_last_of(L'\\'));
+    std::wstring dir = cache; cache += L"\\symbols.ini";
+    HMODULE module = LoadLibraryW(L"windows.storage.dll"); if (!module) return;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(module);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(module) + dos->e_lfanew);
+    wchar_t stamp[32], size[32];
+    wsprintfW(stamp, L"%08X", nt->FileHeader.TimeDateStamp); wsprintfW(size, L"%08X", nt->OptionalHeader.SizeOfImage);
+    if (Ini(cache, L"windows.storage", L"stamp", L"") == stamp && Ini(cache, L"windows.storage", L"size", L"") == size && !Ini(cache, L"windows.storage", L"getsize", L"").empty()) return;  // already resolved for this build
+    WritePrivateProfileStringW(L"windows.storage", L"getsize", L"", cache.c_str());
+    WritePrivateProfileStringW(L"windows.storage", L"status", L"no symbols for this build of windows.storage.dll", cache.c_str());
+    HANDLE process = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS);
+    char path[MAX_PATH * 2]{}; WideCharToMultiByte(CP_UTF8, 0, (dir + L"\\symbols").c_str(), -1, path, sizeof(path), nullptr, nullptr);
+    if (!SymInitialize(process, path, FALSE)) return;
+    wchar_t file[MAX_PATH]{}; GetModuleFileNameW(module, file, MAX_PATH);
+    char file8[MAX_PATH * 2]{}; WideCharToMultiByte(CP_UTF8, 0, file, -1, file8, sizeof(file8), nullptr, nullptr);
+    DWORD64 base = SymLoadModuleEx(process, nullptr, file8, nullptr, reinterpret_cast<DWORD64>(module), nt->OptionalHeader.SizeOfImage, nullptr, 0);
+    if (base) {
+        struct Found { DWORD64 address = 0; int count = 0; } found;
+        SymEnumSymbols(process, base, "CFSFolder::_GetSize", [](PSYMBOL_INFO info, ULONG, PVOID context) -> BOOL { auto* f = static_cast<Found*>(context); f->address = info->Address; ++f->count; return TRUE; }, &found);
+        if (found.count == 1) {
+            DWORD rva = static_cast<DWORD>(found.address - base);
+            BYTE* code = reinterpret_cast<BYTE*>(module) + rva;
+            wchar_t bytes[40]{}, rvaText[16];
+            for (int i = 0; i < 12; ++i) wsprintfW(bytes + i * 2, L"%02X", code[i]);
+            wsprintfW(rvaText, L"%08X", rva);
+            WritePrivateProfileStringW(L"windows.storage", L"stamp", stamp, cache.c_str());
+            WritePrivateProfileStringW(L"windows.storage", L"size", size, cache.c_str());
+            WritePrivateProfileStringW(L"windows.storage", L"bytes", bytes, cache.c_str());
+            WritePrivateProfileStringW(L"windows.storage", L"getsize", rvaText, cache.c_str());
+            WritePrivateProfileStringW(L"windows.storage", L"status", L"ok", cache.c_str());
+        }
+        SymUnloadModule64(process, base);
+    }
+    SymCleanup(process);
 }
 
 void UnloadAll(std::map<std::wstring, ModConfig>& mods) {

@@ -2185,6 +2185,7 @@ private:
                 if (SafeModeActive() || !onVolumeStep || GetPrivateProfileIntW(L"dock", L"volumewheel", 1, SettingsPath().c_str()) == 0) return 0;
                 m_wheel += GET_WHEEL_DELTA_WPARAM(wp);
                 int steps = m_wheel / WHEEL_DELTA; m_wheel -= steps * WHEEL_DELTA;
+                Log(L"Dock wheel: delta=%d steps=%d", GET_WHEEL_DELTA_WPARAM(wp), steps);
                 if (steps) onVolumeStep(steps);
                 return 0;
             }
