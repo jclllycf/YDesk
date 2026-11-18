@@ -162,7 +162,7 @@ public:
         float before = level;
         level = std::clamp(level + steps * 0.02f, 0.0f, 1.0f);
         HRESULT set = m_volume->SetMasterVolumeLevelScalar(level, nullptr);
-        Log(L"StepVolume: %d steps, %.3f -> %.3f (get %08X set %08X)", steps, before, level, static_cast<unsigned>(got), static_cast<unsigned>(set));
+        (void)got; (void)set; (void)before;
         if (steps > 0) m_volume->SetMute(FALSE, nullptr);
         ReadVolume();
     }
