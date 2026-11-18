@@ -397,7 +397,7 @@ int RunShell(HINSTANCE instance) {
                     modules->Add(std::make_unique<ydesk::PackageModule>(ydesk::kPackages[i], titles[i], folder + L"Modules\\ydesk-pkg.exe", folder + L"Modules\\PowerToys\\WinUI3Apps"));
             }
             modules->Add(std::make_unique<ydesk::ClassicMenuModule>());
-            { auto inject = folder + L"Modules\\Inject\\ydesk-inject.exe"; modules->Add(std::make_unique<ydesk::ShellAdapterMod>(L"folderpicker", L"Modern folder picker", inject)); }
+            { auto inject = folder + L"Modules\\Inject\\ydesk-inject.exe"; modules->Add(std::make_unique<ydesk::ShellAdapterMod>(L"folderpicker", L"Modern folder picker", inject)); modules->Add(std::make_unique<ydesk::ShellAdapterMod>(L"resredirect", L"Resource redirect", inject, L"explorer.exe")); }
             modules->Add(std::make_unique<ydesk::WindowArrangeModule>(readModule));
             modules->Add(std::make_unique<ydesk::PeekAdapter>(folder + L"Modules\\PowerToys\\WinUI3Apps\\PowerToys.Peek.UI.exe", readModule));
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));

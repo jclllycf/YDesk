@@ -107,6 +107,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"cmdpal.hotkey", L"cmdpal", L"hotkey", L"Win+Alt+Space", false},
     {L"classicmenu.enabled", L"classicmenu", L"enabled", L"0", false},
     {L"folderpicker.enabled", L"folderpicker", L"enabled", L"0", false},
+    {L"resredirect.enabled", L"resredirect", L"enabled", L"0", false},
     {L"windowarrange.enabled", L"windowarrange", L"enabled", L"0", false},
     {L"windowarrange.snap", L"windowarrange", L"snap", L"1", false},
     {L"windowarrange.slide", L"windowarrange", L"slide", L"1", false},

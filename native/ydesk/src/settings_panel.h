@@ -419,6 +419,13 @@ private:
         ResetModule(std::wstring(kPackages[i].id) + L".");
     }
     void BuildModulePage(int module) {
+        if (module >= 430) {
+            ModuleBack();
+            Note(ToolText(L"Resource redirect", L"资源重定向"), ToolText(L"Icons and other resources that Explorer loads from system files (for example imageres.dll) come from an alternative file in a theme folder instead, without changing system files. It runs inside Explorer through YDesk's shell adapter. Set the theme folder in %LOCALAPPDATA%\\YDesk\\inject\\resource-redirect.ini ([theme] path=...); the folder holds a theme.ini with [redirections] lines such as %SystemRoot%\\System32\\imageres.dll=imageres.dll. With no theme nothing is changed. Switching it off unloads it.", L"资源重定向：资源管理器从系统文件（例如 imageres.dll）加载的图标等资源，改为从主题文件夹中的替代文件加载，不修改系统文件。该功能通过 YDesk 的外壳适配器在资源管理器内运行。主题文件夹在 %LOCALAPPDATA%\\YDesk\\inject\\resource-redirect.ini 中设置（[theme] path=...）；文件夹内的 theme.ini 用 [redirections] 列出如 %SystemRoot%\\System32\\imageres.dll=imageres.dll 的规则。没有主题时不会改变任何内容。关闭后立即卸载。"), 220);
+            Setting(L"resredirect.enabled", L"Resource redirect", L"资源重定向", L"Loads the resource-redirect mod into Explorer.", L"将资源重定向模块加载到资源管理器。");
+            ResetModule(L"resredirect.");
+            return;
+        }
         if (module >= 420) {
             ModuleBack();
             Note(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ToolText(L"Programs that still show the old \"Browse For Folder\" tree get the modern folder picker instead. This runs inside those programs through YDesk's shell adapter (ydesk-inject.exe): only your own normal processes, never elevated or system hosts, games or anti-cheat. Switching it off unloads it everywhere. Process lists: %LOCALAPPDATA%\\YDesk\\inject\\mods.ini (include= / exclude=).", L"仍使用旧版“浏览文件夹”树形窗口的程序，会改用现代文件夹选择器。该功能通过 YDesk 的外壳适配器（ydesk-inject.exe）在这些程序内运行：仅限当前用户的普通进程，不包含管理员权限进程、系统组件、游戏和反作弊程序。关闭后会从所有进程中卸载。进程名单：%LOCALAPPDATA%\\YDesk\\inject\\mods.ini（include= / exclude=）。"), 170);
@@ -500,6 +507,8 @@ private:
         Action(ToolText(L"Window arrangement", L"窗口排列"), ModuleStatus(L"windowarrange"), [this] { m_page = 510; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ModuleStatus(L"folderpicker"), [this] { m_page = 520; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
+        Action(ToolText(L"Resource redirect", L"资源重定向"), ModuleStatus(L"resredirect"), [this] { m_page = 530; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));

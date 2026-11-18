@@ -11,7 +11,7 @@
 namespace ydesk {
 class ShellAdapterMod : public Module {
 public:
-    ShellAdapterMod(std::wstring id, std::wstring title, std::wstring controllerExe) : m_id(std::move(id)), m_title(std::move(title)), m_exe(std::move(controllerExe)) {}
+    ShellAdapterMod(std::wstring id, std::wstring title, std::wstring controllerExe, std::wstring defaultInclude = L"*") : m_id(std::move(id)), m_title(std::move(title)), m_exe(std::move(controllerExe)), m_include(std::move(defaultInclude)) {}
     std::wstring Id() const override { return m_id; }
     std::wstring Title() const override { return m_title; }
     std::wstring DefaultChord() const override { return L""; }
@@ -21,7 +21,7 @@ public:
         std::wstring ini = IniPath(); if (ini.empty()) { error = L"no data folder"; return false; }
         for (size_t i = ini.find(L'\\', 3); i != std::wstring::npos; i = ini.find(L'\\', i + 1)) CreateDirectoryW(ini.substr(0, i).c_str(), nullptr);
         wchar_t has[8]{}; GetPrivateProfileStringW(m_id.c_str(), L"include", L"", has, 8, ini.c_str());
-        if (!has[0]) WritePrivateProfileStringW(m_id.c_str(), L"include", L"*", ini.c_str());  // editable in the file; the controller's safety filters always apply
+        if (!has[0]) WritePrivateProfileStringW(m_id.c_str(), L"include", m_include.c_str(), ini.c_str());  // editable in the file; the controller's safety filters always apply
         WritePrivateProfileStringW(m_id.c_str(), L"enabled", L"1", ini.c_str());
         StartController();
         m_on = true; return true;
@@ -47,6 +47,6 @@ private:
         STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
         if (CreateProcessW(m_exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
     }
-    std::wstring m_id, m_title, m_exe; bool m_on{};
+    std::wstring m_id, m_title, m_exe, m_include; bool m_on{};
 };
 }  // namespace ydesk

@@ -8,6 +8,9 @@
 // right-click tools, preview handlers, Command Palette, classic menu) stays until it is switched off in Settings.
 #pragma once
 #include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
 #include <string>
 #include <vector>
 #include "dock.h"
@@ -88,46 +91,163 @@ inline LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }  // namespace toolkit_detail
 
+
+// ---- the window: one dark card drawn with Direct2D (no GPU service, no composition: it must open when YDesk is stuck) ----
+namespace toolkit_ui {
+struct Row { int id; wchar_t const* glyph; wchar_t const* en; wchar_t const* zh; wchar_t key; bool danger; };
+struct State {
+    ID2D1Factory* d2d = nullptr; IDWriteFactory* dw = nullptr; ID2D1HwndRenderTarget* rt = nullptr;
+    IDWriteTextFormat *title = nullptr, *label = nullptr, *small = nullptr, *icon = nullptr, *keycap = nullptr;
+    std::vector<Row> rows; int hover = -1, pressed = -1; bool trackingLeave = false, safe = false, closeHover = false;
+    float dpi = 96;
+};
+inline float Scale(State const& s) { return s.dpi / 96.0f; }
+inline constexpr float kWidth = 380, kHeaderH = 64, kStatusH = 34, kRowH = 52, kGap = 8, kPad = 16;
+inline float RowTop(int i) { return kHeaderH + kStatusH + 22 + i * (kRowH + kGap); }
+inline float TotalHeight(State const& s) { return RowTop(static_cast<int>(s.rows.size())) + kPad - kGap + 4; }
+
+inline D2D1_COLOR_F Col(unsigned rgb, float a = 1) { return D2D1::ColorF(rgb, a); }
+
+inline int RowAt(State const& s, float x, float y) {  // DIPs
+    if (x < kPad || x > kWidth - kPad) return -1;
+    for (int i = 0; i < static_cast<int>(s.rows.size()); ++i) if (y >= RowTop(i) && y < RowTop(i) + kRowH) return i;
+    return -1;
+}
+inline bool OverClose(float x, float y) { return x >= kWidth - 52 && x < kWidth - 12 && y >= 12 && y < 52; }
+
+inline void EnsureTarget(HWND hwnd, State& s) {
+    if (s.rt) return;
+    RECT rc; GetClientRect(hwnd, &rc);
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(); props.dpiX = s.dpi; props.dpiY = s.dpi;
+    s.d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top)), &s.rt);
+}
+
+inline void Draw(HWND hwnd, State& s) {
+    EnsureTarget(hwnd, s); if (!s.rt) return;
+    s.rt->BeginDraw();
+    s.rt->Clear(Col(0x1D1F24));
+    ID2D1SolidColorBrush* brush = nullptr; s.rt->CreateSolidColorBrush(Col(0xFFFFFF), &brush);
+    auto fill = [&](D2D1_RECT_F r, float radius, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush); };
+    auto text = [&](IDWriteTextFormat* f, std::wstring const& t, D2D1_RECT_F r, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->DrawText(t.c_str(), static_cast<UINT32>(t.size()), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE); };
+    // Header: accent badge, title, close.
+    fill(D2D1::RectF(0, 0, kWidth, kHeaderH), 0, Col(0x23262C));
+    fill(D2D1::RectF(0, kHeaderH - 1, kWidth, kHeaderH), 0, Col(0xFFFFFF, 0.06f));
+    fill(D2D1::RectF(kPad, 18, kPad + 28, 46), 8, Col(0xC4776F));
+    text(s.icon, L"\xE713", D2D1::RectF(kPad, 18, kPad + 28, 46), Col(0xFFFFFF));
+    text(s.title, L"YDesk Toolkit", D2D1::RectF(kPad + 40, 12, kWidth - 60, 40), Col(0xF4F5F7));
+    text(s.small, ToolText(L"Control and recovery", L"控制与恢复"), D2D1::RectF(kPad + 40, 38, kWidth - 60, 58), Col(0x9BA1AB));
+    if (s.closeHover) fill(D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), 8, Col(0xE5484D, 0.9f));
+    text(s.icon, L"\xE711", D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), Col(0xFFFFFF, s.closeHover ? 1.0f : 0.7f));
+    // Status pill.
+    D2D1_RECT_F pill = D2D1::RectF(kPad, kHeaderH + 14, kWidth - kPad, kHeaderH + 14 + kStatusH - 6);
+    fill(pill, 10, s.safe ? Col(0xF5A623, 0.14f) : Col(0x3DD68C, 0.12f));
+    brush->SetColor(s.safe ? Col(0xF5A623) : Col(0x3DD68C)); s.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pill.left + 16, (pill.top + pill.bottom) / 2), 4.5f, 4.5f), brush);
+    text(s.label, s.safe ? ToolText(L"Safe mode: modules and add-ons are off", L"安全模式：模块和附加功能已关闭") : ToolText(L"YDesk is running normally", L"YDesk 正常运行"),
+         D2D1::RectF(pill.left + 32, pill.top, pill.right - 8, pill.bottom), s.safe ? Col(0xFFD28A) : Col(0xB5F0D2));
+    // Rows.
+    for (int i = 0; i < static_cast<int>(s.rows.size()); ++i) {
+        auto const& row = s.rows[i];
+        D2D1_RECT_F r = D2D1::RectF(kPad, RowTop(i), kWidth - kPad, RowTop(i) + kRowH);
+        bool hot = s.hover == i, down = s.pressed == i;
+        D2D1_COLOR_F base = row.danger ? Col(0xE5484D, hot ? (down ? 0.30f : 0.22f) : 0.10f) : Col(hot ? (down ? 0x41454F : 0x363A43) : 0x2A2D34);
+        fill(r, 12, base);
+        if (hot) { brush->SetColor(Col(0xFFFFFF, 0.08f)); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), brush, 1.0f); }
+        D2D1_RECT_F badge = D2D1::RectF(r.left + 12, r.top + 11, r.left + 42, r.top + 41);
+        fill(badge, 9, row.danger ? Col(0xE5484D, 0.22f) : Col(0xC4776F, 0.22f));
+        text(s.icon, row.glyph, badge, row.danger ? Col(0xFF8A8E) : Col(0xF0B5AE));
+        text(s.label, ToolText(row.en, row.zh), D2D1::RectF(r.left + 56, r.top, r.right - 56, r.bottom), row.danger ? Col(0xFFB4B7) : Col(0xF4F5F7));
+        D2D1_RECT_F cap = D2D1::RectF(r.right - 40, r.top + 15, r.right - 12, r.top + 37);
+        fill(cap, 6, Col(0x14161A)); brush->SetColor(Col(0xFFFFFF, 0.10f)); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(cap, 6, 6), brush, 1.0f);
+        wchar_t k[2] = {row.key, 0}; text(s.keycap, k, cap, Col(0xC3C8D0));
+    }
+    brush->Release();
+    if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) { s.rt->Release(); s.rt = nullptr; }
+}
+
+inline LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* s = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto dip = [&](LPARAM l, float& x, float& y) { x = GET_X_LPARAM(l) / Scale(*s); y = GET_Y_LPARAM(l) / Scale(*s); };
+    switch (message) {
+    case WM_NCHITTEST: {
+        if (!s) break;
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(hwnd, &pt);
+        float x = pt.x / Scale(*s), y = pt.y / Scale(*s);
+        if (y < kHeaderH && !OverClose(x, y)) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); if (s) Draw(hwnd, *s); EndPaint(hwnd, &ps); return 0; }
+    case WM_SIZE: if (s && s->rt) s->rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp))); return 0;
+    case WM_MOUSEMOVE: {
+        if (!s) break; float x, y; dip(lp, x, y);
+        int hover = RowAt(*s, x, y); bool close = OverClose(x, y);
+        if (!s->trackingLeave) { TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&t); s->trackingLeave = true; }
+        if (hover != s->hover || close != s->closeHover) { s->hover = hover; s->closeHover = close; InvalidateRect(hwnd, nullptr, FALSE); }
+        SetCursor(LoadCursorW(nullptr, (hover >= 0 || close) ? IDC_HAND : IDC_ARROW));
+        return 0;
+    }
+    case WM_MOUSELEAVE: if (s) { s->trackingLeave = false; s->hover = -1; s->pressed = -1; s->closeHover = false; InvalidateRect(hwnd, nullptr, FALSE); } return 0;
+    case WM_LBUTTONDOWN: if (s) { float x, y; dip(lp, x, y); s->pressed = RowAt(*s, x, y); SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); } return 0;
+    case WM_LBUTTONUP: {
+        if (!s) break; ReleaseCapture(); float x, y; dip(lp, x, y);
+        int at = RowAt(*s, x, y), was = s->pressed; s->pressed = -1; InvalidateRect(hwnd, nullptr, FALSE);
+        if (OverClose(x, y)) { DestroyWindow(hwnd); return 0; }
+        if (at >= 0 && at == was) SendMessageW(hwnd, WM_COMMAND, s->rows[at].id, 0);
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        if (!s) break;
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        wchar_t key = static_cast<wchar_t>(towupper(static_cast<wint_t>(wp)));
+        for (auto const& row : s->rows) if (row.key == key) { SendMessageW(hwnd, WM_COMMAND, row.id, 0); return 0; }
+        break;
+    }
+    }
+    return toolkit_detail::Proc(hwnd, message, wp, lp);  // commands (WM_COMMAND), destroy
+}
+}  // namespace toolkit_ui
+
 inline int RunToolkit(HINSTANCE instance) {
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\YDesk.Toolkit");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {  // already open: bring it to the front
         if (HWND open = FindWindowW(kToolkitClass, nullptr)) { ShowWindow(open, SW_SHOW); SetForegroundWindow(open); }
         return 0;
     }
-    WNDCLASSW wc{}; wc.lpfnWndProc = toolkit_detail::Proc; wc.hInstance = instance; wc.lpszClassName = kToolkitClass;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    toolkit_ui::State state; state.safe = SafeModeActive(); state.dpi = static_cast<float>(GetDpiForSystem());
+    using namespace toolkit_detail;
+    state.rows = {{kOpen, L"\xE713", L"Open YDesk settings", L"打开 YDesk 设置", L'O', false}, {kModules, L"\xE71D", L"Loaded modules", L"已加载的模块", L'M', false},
+                  {kSafe, state.safe ? L"\xE73E" : L"\xEA18", state.safe ? L"Leave safe mode" : L"Safe mode", state.safe ? L"退出安全模式" : L"安全模式", L'S', false},
+                  {kExit, L"\xE7E8", L"Exit YDesk", L"退出 YDesk", L'E', true}, {kClose, L"\xE711", L"Close Toolkit", L"关闭 Toolkit", L'C', false}};
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &state.d2d);
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&state.dw));
+    auto format = [&](wchar_t const* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        IDWriteTextFormat* f = nullptr; state.dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
+        if (f) { f->SetTextAlignment(align); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+        return f; };
+    state.title = format(L"Segoe UI Variable Display", 17, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    state.label = format(L"Segoe UI Variable Text", 14, DWRITE_FONT_WEIGHT_NORMAL);
+    state.small = format(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    state.icon = format(L"Segoe Fluent Icons", 16, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    state.keycap = format(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    WNDCLASSW wc{}; wc.lpfnWndProc = toolkit_ui::Proc; wc.hInstance = instance; wc.lpszClassName = kToolkitClass; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
-    NONCLIENTMETRICSW metrics{sizeof(metrics)}; SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-    HFONT font = CreateFontIndirectW(&metrics.lfMessageFont);
-    UINT dpi = GetDpiForSystem(); auto px = [dpi](int v) { return MulDiv(v, dpi, 96); };
-    int width = px(340), height = px(330);
+    float scale = toolkit_ui::Scale(state);
+    int width = static_cast<int>(toolkit_ui::kWidth * scale), height = static_cast<int>(toolkit_ui::TotalHeight(state) * scale);
     RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kToolkitClass, L"YDesk Toolkit", WS_POPUPWINDOW | WS_CAPTION, (work.left + work.right - width) / 2, (work.top + work.bottom - height) / 2, width, height, nullptr, nullptr, instance, nullptr);
-    struct Item { int id; wchar_t const* en; wchar_t const* zh; };
-    bool safe = SafeModeActive();
-    Item items[] = {{toolkit_detail::kOpen, L"(O) Open YDesk settings", L"(O) 打开 YDesk 设置"}, {toolkit_detail::kModules, L"(M) Loaded modules", L"(M) 已加载的模块"},
-                    {toolkit_detail::kExit, L"(E) Exit YDesk", L"(E) 退出 YDesk"}, {toolkit_detail::kSafe, safe ? L"(S) Leave safe mode" : L"(S) Safe mode", safe ? L"(S) 退出安全模式" : L"(S) 安全模式"},
-                    {toolkit_detail::kClose, L"(C) Close Toolkit", L"(C) 关闭 Toolkit"}};
-    int top = px(14);
-    HWND status = CreateWindowExW(0, L"STATIC", safe ? ToolText(L"Safe mode: modules and add-ons are off", L"安全模式：模块和附加功能已关闭") : ToolText(L"YDesk is running normally", L"YDesk 正常运行"), WS_CHILD | WS_VISIBLE | SS_CENTER, px(12), top, width - px(24) - 2 * GetSystemMetrics(SM_CXFIXEDFRAME), px(22), hwnd, nullptr, instance, nullptr);
-    SendMessageW(status, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    top += px(34);
-    for (auto const& item : items) {
-        HWND b = CreateWindowExW(0, L"BUTTON", ToolText(item.en, item.zh), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, px(16), top, width - px(32) - 2 * GetSystemMetrics(SM_CXFIXEDFRAME), px(40), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(item.id)), instance, nullptr);
-        SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        top += px(48);
-    }
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kToolkitClass, L"YDesk Toolkit", WS_POPUP, (work.left + work.right - width) / 2, (work.top + work.bottom - height) / 2, width, height, nullptr, nullptr, instance, nullptr);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    int corner = 2; DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE: round*/, &corner, sizeof(corner));
+    COLORREF border = RGB(70, 74, 84); DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+    BOOL dark = TRUE; DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd);
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { DestroyWindow(hwnd); continue; }
-        if (msg.message == WM_KEYDOWN || msg.message == WM_CHAR) {  // the underlined accelerators
-            wchar_t key = static_cast<wchar_t>(towupper(static_cast<wint_t>(msg.wParam)));
-            if (msg.message == WM_KEYDOWN) { int id = key == L'O' ? toolkit_detail::kOpen : key == L'M' ? toolkit_detail::kModules : key == L'E' ? toolkit_detail::kExit : key == L'S' ? toolkit_detail::kSafe : key == L'C' ? toolkit_detail::kClose : 0; if (id) { SendMessageW(hwnd, WM_COMMAND, id, 0); continue; } }
-        }
-        TranslateMessage(&msg); DispatchMessageW(&msg);
-    }
-    DeleteObject(font); CloseHandle(single);
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    if (state.rt) state.rt->Release();
+    for (auto* f : {state.title, state.label, state.small, state.icon, state.keycap}) if (f) f->Release();
+    if (state.dw) state.dw->Release();
+    if (state.d2d) state.d2d->Release();
+    CloseHandle(single);
     return 0;
 }
 }  // namespace ydesk
