@@ -1207,7 +1207,7 @@ private:
         return _wcsicmp(mode, L"keep") != 0;
     }
 
-    int m_wheel = 0, m_wheelDir = 0; ULONGLONG m_wheelAt = 0;
+    int m_wheel = 0, m_wheelDir = 0, m_wheelOpposite = 0; ULONGLONG m_wheelAt = 0;
 
     // Middle click closes the app's windows; Ctrl + middle click ends its process (never Explorer, Windows or YDesk: AppTaskTargets).
     void OnMiddleClick(float x, bool ctrl) {
@@ -2183,13 +2183,20 @@ private:
             case WM_MOUSEWHEEL: {
                 // Taskbar Volume Control, on the Dock: the wheel over it steps the system volume (2 % a notch, like the status bar).
                 if (SafeModeActive() || !onVolumeStep || GetPrivateProfileIntW(L"dock", L"volumewheel", 1, SettingsPath().c_str()) == 0) return 0;
-                // Some mice / smooth-scroll helpers send a stray opposite notch right after a burst (the log of a real
-                // session showed down, down, up every time), which undid the last step: a reversal within 250 ms of
-                // the previous notch is treated as that bounce and dropped.
+                // This user's wheel sends stray opposite notches inside a burst (real log: down, down, up, ...), which
+                // cancelled the steps so only the first one counted. Inside a burst (notches < 300 ms apart) the direction
+                // only flips after three opposite notches in a row; after a pause any direction is accepted at once.
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                int dir = delta > 0 ? 1 : -1;
                 ULONGLONG now = GetTickCount64();
-                if (m_wheelDir && (delta > 0) != (m_wheelDir > 0) && now - m_wheelAt < 250) { m_wheelAt = now; return 0; }
-                m_wheelDir = delta > 0 ? 1 : -1; m_wheelAt = now;
+                bool burst = m_wheelDir != 0 && now - m_wheelAt < 300;
+                m_wheelAt = now;
+                if (burst && dir != m_wheelDir) {
+                    if (++m_wheelOpposite < 3) return 0;
+                    m_wheel = 0;
+                }
+                if (!burst || dir == m_wheelDir || m_wheelOpposite >= 3) m_wheelOpposite = 0;
+                m_wheelDir = dir;
                 m_wheel += delta;
                 int steps = m_wheel / WHEEL_DELTA; m_wheel -= steps * WHEEL_DELTA;
                 if (steps) onVolumeStep(steps);
