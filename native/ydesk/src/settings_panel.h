@@ -90,7 +90,7 @@ private:
         bool adjustable = false;
     };
     static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62;
-    static constexpr float kPad = 20, kTitle = 70, kFooter = 82;
+    static constexpr float kPad = 40;
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
     HINSTANCE m_instance{};
@@ -111,7 +111,7 @@ private:
     RECT m_window{};
     float m_bodyTop = 120, m_bodyBottom = 600;
     float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
-    int m_page = 0, m_toolGroup = 1, m_focus = -1, m_pressed = -1;
+    int m_page = 0, m_focus = -1, m_pressed = -1, m_hover = -1;
     std::wstring m_capturing;  // setting id whose shortcut is being captured
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
     bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
@@ -130,7 +130,7 @@ private:
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassExW(&wc);
         HWND created = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW, wc.lpszClassName,
-            ToolText(L"YDesk Settings", L"YDesk 设置"), WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, m_instance, this);
+            ToolText(L"YDesk Settings", L"YDesk 设置"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, nullptr, nullptr, m_instance, this);
         if (!created) winrt::throw_last_error();
         // Publish the HWND only after every graphics object and listener exists.
         // On a device/COM allocation failure, locals release before this guard
@@ -140,6 +140,7 @@ private:
             ~PendingWindow() { if (hwnd) DestroyWindow(hwnd); }
         } pending{created};
         DWORD corner = 1; DwmSetWindowAttribute(created, 33, &corner, sizeof(corner));
+        COLORREF noBorder = 0xFFFFFFFE; DwmSetWindowAttribute(created, 34, &noBorder, sizeof(noBorder));  // DWMWA_BORDER_COLOR: none
         auto const& c = m_gpu.Compositor();
         winrt::com_ptr<interop::ICompositorDesktopInterop> desktop;
         winrt::check_hresult(winrt::get_unknown(c)->QueryInterface(interop::IID_ICompositorDesktopInterop, desktop.put_void()));
@@ -188,7 +189,11 @@ private:
         m_root.Size({static_cast<float>(w), static_cast<float>(h)});
         m_root.Children().RemoveAll();
         // Match Start exactly: no Apps wallpaper-only override or extra blur.
-        m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaper, m_behind.get(), PanelStyle(30), m_scale);
+        LiquidStyle style = PanelStyle(30);
+        style.shadowOpacity = 0.14f;  // (a soft lift, never a dark ring)
+        style.shadowBlur = 22;
+        style.shadowOffset = 10;
+        m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         auto const& c = m_gpu.Compositor();
         m_veil = c.CreateSpriteVisual();
@@ -731,14 +736,15 @@ private:
     void Switch(wuc::ContainerVisual const& root, float x, float y, bool on, bool focused) {
         if (focused) Plate(root, x - 4, y - 4, 54, 36, 18, 0x33FFFFFF);
         if (on) Raised(root, x, y, 46, 28, 14, 0xFF5AAEFF, 0xFF2D78EC, false);
-        else Raised(root, x, y, 46, 28, 14, 0x30FFFFFF, 0x14FFFFFF, true);
-        auto knob = Raised(root, on ? x + 20 : x + 2, y + 2, 24, 24, 12, 0xFFFFFFFF, 0xFFE9EEF5, false);
-        (void)knob;
+        else Raised(root, x, y, 46, 28, 14, static_cast<int>(m_hits.size()) == m_hover ? 0x46FFFFFF : 0x30FFFFFF, 0x14FFFFFF, true);
+        Plate(root, x + 3, y + 2, 40, 10, 5, on ? 0x38FFFFFF : 0x1CFFFFFF);  // the gloss on the track
+        Plate(root, on ? x + 20 : x + 2, y + 4, 24, 24, 12, 0x30000000);       // the knob's shadow
+        Raised(root, on ? x + 20 : x + 2, y + 2, 24, 24, 12, 0xFFFFFFFF, 0xFFE4EAF2, false);
     }
     void Chip(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, bool focused, wchar_t const* glyph = nullptr, bool accent = false) {
         if (focused) Plate(root, x - 3, y - 3, w + 6, 36, 18, 0x40FFFFFF);
         if (accent) Raised(root, x, y, w, 30, 15, 0xFF5AAEFF, 0xFF2D78EC, false);
-        else Raised(root, x, y, w, 30, 15, 0x30FFFFFF, 0x12FFFFFF, true);
+        else Raised(root, x, y, w, 30, 15, static_cast<int>(m_hits.size()) == m_hover ? 0x48FFFFFF : 0x30FFFFFF, 0x12FFFFFF, true);
         float textW = Measure(text, 400, 12.5f).width, glyphW = glyph ? 16.0f : 0.0f;
         float tx = x + (w - textW - glyphW) / 2;
         Text(root, text, tx, y + 6, textW + 4, 20, 12.5f, 1, accent);
@@ -753,58 +759,79 @@ private:
         float W = m_width, H = m_height, cx = kContentX, cw = ContentW();
         int navPage = m_page >= 100 ? 4 : std::min(m_page, 4);
 
-        // ---- sidebar: a frosted column of glass (the badge, then the pages), raised a little off the panel.
-        Frosted(m_content, 10, 12, kSide + 4, H - 24, 22);
-        Raised(m_content, 10, 12, kSide + 4, H - 24, 22, 0x1CFFFFFF, 0x08FFFFFF, true);
-        Raised(m_content, 24, 26, 38, 38, 12, 0x46FFFFFF, 0x16FFFFFF, true);
-        Text(m_content, L"\xE713", 34, 35, 20, 20, 17, 1, false, L"Segoe Fluent Icons");
-        Text(m_content, L"YDesk", 78, 27, kSide - 80, 24, 16, 1, true);
-        Text(m_content, ToolText(L"Settings", L"设置"), 78, 48, kSide - 80, 20, 11.5f, 0.66f);
+        // ---- sidebar (as macOS System Settings): a frosted glass column inset in the panel; the window buttons, the
+        // app, then the pages, each with its coloured glass tile.
+        Frosted(m_content, 10, 10, kSide + 4, H - 20, 22);
+        Raised(m_content, 10, 10, kSide + 4, H - 20, 22, 0x1EFFFFFF, 0x08FFFFFF, true);
+        {
+            // Window buttons: close (red glass) and minimize (amber glass); zoom has nothing to do here, so it is shown
+            // as a clear dot, as macOS shows an unavailable one.
+            struct Light { unsigned top, bottom; wchar_t const* glyph; std::function<void(int)> action; };
+            Light lights[3] = {{0xFFFF7B72, 0xFFE5453B, L"\xE711", [this](int) { RequestClose(); }},
+                               {0xFFFFD36A, 0xFFE8A517, L"\xE921", [this](int) { ShowWindow(m_hwnd, SW_MINIMIZE); }},
+                               {0x36FFFFFF, 0x14FFFFFF, nullptr, {}}};
+            for (int i = 0; i < 3; ++i) {
+                float lx = 30.0f + i * 22, ly = 28;
+                int index = static_cast<int>(m_hits.size());
+                bool hot = lights[i].action && (index == m_hover || index == m_focus);
+                if (index == m_focus && lights[i].action) Plate(m_content, lx - 3, ly - 3, 20, 20, 10, 0x50FFFFFF);
+                Raised(m_content, lx, ly, 14, 14, 7, lights[i].top, lights[i].bottom, false);
+                Plate(m_content, lx + 3, ly + 1.5f, 8, 4, 2, 0x55FFFFFF);  // the gloss
+                if (hot && lights[i].glyph) Text(m_content, lights[i].glyph, lx + 3, ly + 2.5f, 10, 10, 7, 0.75f, false, L"Segoe Fluent Icons");
+                if (lights[i].action) AddHit(lx - 4, ly - 4, lx + 18, ly + 18, lights[i].action);
+            }
+        }
+        Text(m_content, L"YDesk", 30, 58, kSide - 40, 26, 19, 1, true);
+        Text(m_content, ToolText(L"Settings", L"设置"), 30, 84, kSide - 40, 20, 12, 0.62f);
+        struct Tile { unsigned top, bottom; };
+        static Tile const kTile[5] = {{0xFFA9AEB8, 0xFF6E737D}, {0xFF8E8BFF, 0xFF5A4FE0}, {0xFF52A8FF, 0xFF1A6FE8}, {0xFF52D3E8, 0xFF1D9DB8}, {0xFFFFB84D, 0xFFF08A12}};
         static wchar_t const* const kGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
         for (int i = 0; i < 5; ++i) {
-            float y = 94.0f + i * 44;
+            float y = 120.0f + i * 40;
             bool current = i == navPage;
             int index = static_cast<int>(m_hits.size());
-            if (current) Raised(m_content, 20, y, kSide - 22, 38, 14, 0x40FFFFFF, 0x16FFFFFF, true);
-            else if (index == m_focus) Plate(m_content, 20, y, kSide - 22, 38, 14, 0x1EFFFFFF);
-            Text(m_content, kGlyph[i], 34, y + 10, 20, 20, 14.5f, current ? 1.0f : 0.78f, false, L"Segoe Fluent Icons");
-            Text(m_content, PageName(i), 64, y + 9, kSide - 70, 22, 13.5f, current ? 1.0f : 0.8f, current);
-            AddHit(20, y, kSide - 2, y + 38, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
+            if (current) {
+                Raised(m_content, 18, y, kSide - 18, 34, 11, 0xC04C9BFF, 0xB02F79EC, false);  // the selection: accent glass
+                Plate(m_content, 19, y + 1, kSide - 20, 12, 10, 0x22FFFFFF);
+            } else if (index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 18, 34, 11, index == m_focus ? 0x2AFFFFFF : 0x18FFFFFF);
+            Raised(m_content, 26, y + 6, 22, 22, 6.5f, kTile[i].top, kTile[i].bottom, false);
+            Plate(m_content, 27, y + 7, 20, 8, 5, 0x30FFFFFF);
+            Text(m_content, kGlyph[i], 30, y + 9.5f, 14, 14, 11.5f, 1, false, L"Segoe Fluent Icons");
+            Text(m_content, PageName(i), 58, y + 7, kSide - 64, 22, 13.5f, 1, current);
+            AddHit(18, y, kSide, y + 34, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
         }
 
-        // ---- close.
-        {
-            float bx = W - 26 - 30;
-            int index = static_cast<int>(m_hits.size());
-            if (index == m_focus) Plate(m_content, bx - 3, 23, 36, 36, 18, 0x40FFFFFF);
-            Raised(m_content, bx, 26, 30, 30, 15, 0x30FFFFFF, 0x12FFFFFF, true);
-            Text(m_content, L"\xE711", bx + 9, 34, 14, 14, 10, 0.9f, false, L"Segoe Fluent Icons");
-            AddHit(bx, 26, bx + 30, 56, [this](int) { RequestClose(); });
-        }
-
-        // ---- header: on a tool's page its first note is the hero (title and what it does) under a way back.
+        // ---- the toolbar: the pane's name (and on a tool's page, the way back to Tools).
         Rows();
         size_t first = 0;
         std::wstring title = PageName(navPage), intro = m_page >= 100 ? L"" : PageIntro(m_page);
         if (m_page >= 100 && !m_rows.empty() && m_rows[0].kind == RowKind::Note) { title = m_rows[0].title; intro = m_rows[0].detail; first = 1; }
-        float hy = 26;
+        float tx = cx;
         if (m_page >= 100) {
-            std::wstring back = PageName(4);
-            float bw = Measure(back, 300, 12.5f).width + 40;
             int index = static_cast<int>(m_hits.size());
-            if (index == m_focus) Plate(m_content, cx - 3, hy - 3, bw + 6, 34, 17, 0x40FFFFFF);
-            Raised(m_content, cx, hy, bw, 28, 14, 0x2CFFFFFF, 0x10FFFFFF, true);
-            Text(m_content, L"\xE76B", cx + 11, hy + 8, 14, 14, 10, 0.85f, false, L"Segoe Fluent Icons");
-            Text(m_content, back, cx + 27, hy + 5, bw - 30, 20, 12.5f, 0.95f);
-            AddHit(cx, hy, cx + bw, hy + 28, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
-            hy += 40;
+            if (index == m_focus) Plate(m_content, cx - 3, 19, 36, 36, 18, 0x40FFFFFF);
+            Raised(m_content, cx, 22, 30, 30, 15, index == m_hover ? 0x40FFFFFF : 0x2CFFFFFF, 0x10FFFFFF, true);
+            Text(m_content, L"\xE76B", cx + 9, 30, 14, 14, 10.5f, 0.95f, false, L"Segoe Fluent Icons");
+            AddHit(cx, 22, cx + 30, 52, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
+            tx += 42;
         }
-        Text(m_content, title, cx, hy, cw - 46, 36, 25, 1, true);
-        hy += 40;
-        if (!intro.empty()) {
-            float ih = std::min(Measure(intro, cw, 12.5f).height, 96.0f);
-            Text(m_content, intro, cx, hy, cw, ih + 4, 12.5f, 0.74f);
-            hy += ih + 4;
+        Text(m_content, title, tx, 25, cw - (tx - cx), 26, 16, 1, true);
+
+        // ---- the hero: the pane's tile, name and what it is for, on its own piece of glass (as macOS opens a pane).
+        float hy = 68;
+        {
+            float textW = cw - 32 - 64 - 16;
+            float ih = intro.empty() ? 0 : std::min(Measure(intro, textW, 12.5f).height, 132.0f);
+            float hh = std::max(92.0f, 18 + 26 + (ih > 0 ? 4 + ih : 0) + 18);
+            Frosted(m_content, cx, hy, cw, hh, 18);
+            Raised(m_content, cx, hy, cw, hh, 18, 0x2AFFFFFF, 0x0EFFFFFF, true);
+            Raised(m_content, cx + 18, hy + (hh - 56) / 2, 56, 56, 15, kTile[navPage].top, kTile[navPage].bottom, false);
+            Plate(m_content, cx + 20, hy + (hh - 56) / 2 + 2, 52, 22, 12, 0x30FFFFFF);
+            Text(m_content, kGlyph[navPage], cx + 18 + 16, hy + (hh - 56) / 2 + 16, 26, 26, 22, 1, false, L"Segoe Fluent Icons");
+            float ty = hy + (hh - 26 - (ih > 0 ? 4 + ih : 0)) / 2;
+            Text(m_content, title, cx + 92, ty, textW, 28, 18, 1, true);
+            if (ih > 0) Text(m_content, intro, cx + 92, ty + 30, textW, ih + 4, 12.5f, 0.78f);
+            hy += hh;
         }
         bool bar = m_model.Dirty() || m_restartPending || !m_error.empty();
         m_bodyTop = hy + 16;
@@ -903,7 +930,7 @@ private:
                 }
                 int index = static_cast<int>(m_hits.size());
                 if (visible) {
-                    if (index == m_focus) Plate(m_body, ox + 4, at + 4, cw - 8, s.h - 8, 14, 0x1EFFFFFF);
+                    if (index == m_focus || index == m_hover) Plate(m_body, ox + 4, at + 4, cw - 8, s.h - 8, 14, index == m_focus ? 0x22FFFFFF : 0x12FFFFFF);
                     Text(m_body, L"\xE76C", right - 14, mid - 7, 14, 14, 10, 0.7f, false, L"Segoe Fluent Icons");
                 }
                 AddHit(cx - 6 + ox, panelY, cx - 6 + ox + cw, panelY + s.h, [action](int) { action(); }, s.y);
@@ -1017,6 +1044,24 @@ private:
     LRESULT Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_ERASEBKGND: return 1;
+        // An app window with its frame hidden: the whole window is the glass's (and Windows still animates it).
+        case WM_NCCALCSIZE: if (wp) return 0; break;
+        case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, wp, -1);  // (no frame to repaint)
+        case WM_NCPAINT: return 0;
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) { if (m_behind) m_behind->SetSuspended(true); }
+            else if (wp == SIZE_RESTORED && m_shown && m_glass && m_behind) { m_behind->SetSuspended(false); GetWindowRect(hwnd, &m_window); LayoutGlass(); RefreshBehind(); }
+            break;
+        case WM_MOUSEMOVE: {
+            int hot = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad);
+            if (hot != m_hover) {
+                m_hover = hot;
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&track);
+                Render();
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: if (m_hover >= 0) { m_hover = -1; Render(); } return 0;
         case WM_PAINT: { PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); return 0; }
         case WM_CLOSE: RequestClose(); return 0;
         case WM_GETDLGCODE: return DLGC_WANTALLKEYS;
