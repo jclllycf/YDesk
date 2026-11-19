@@ -166,7 +166,7 @@ inline bool IsAppWindow(HWND hwnd) {
     wchar_t cls[64]{};
     GetClassNameW(hwnd, cls, 64);
     std::wstring c = cls;
-    return c != L"Progman" && c != L"Shell_TrayWnd" && c != L"Shell_SecondaryTrayWnd" && c.rfind(L"YDesk", 0) != 0;
+    return c != L"Progman" && c != L"Shell_TrayWnd" && c != L"Shell_SecondaryTrayWnd" && (c.rfind(L"YDesk", 0) != 0 || c == L"YDeskSettings");  // (YDesk Settings is an app of its own in the Dock)
 }
 
 inline std::wstring WindowAppId(HWND hwnd) {

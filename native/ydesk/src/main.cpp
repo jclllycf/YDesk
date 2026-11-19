@@ -41,6 +41,33 @@ bool HasArg(wchar_t const* name) {
     return found;
 }
 
+// `--settings <page>` (general, appearance, dock, statusbar, tools): the page to open, handed to the running YDesk
+// through a one-line file that it reads and deletes when the window opens.
+std::wstring SettingsPageHintPath() {
+    PWSTR local = nullptr; std::wstring p;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) p = std::wstring(local) + L"\\YDesk\\settings-page.txt";
+    CoTaskMemFree(local); return p;
+}
+void WriteSettingsPageHint() {
+    int argc = 0; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i + 1 < argc; i++)
+        if (_wcsicmp(argv[i], L"--settings") == 0 && argv[i + 1][0] != L'-') {
+            std::wstring path = SettingsPageHintPath();
+            if (HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); f != INVALID_HANDLE_VALUE) {
+                DWORD written; WriteFile(f, argv[i + 1], static_cast<DWORD>(wcslen(argv[i + 1]) * sizeof(wchar_t)), &written, nullptr); CloseHandle(f);
+            }
+        }
+    LocalFree(argv);
+}
+std::wstring TakeSettingsPageHint() {
+    std::wstring path = SettingsPageHintPath(), page;
+    if (HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); f != INVALID_HANDLE_VALUE) {
+        wchar_t buffer[32]{}; DWORD read{}; ReadFile(f, buffer, sizeof(buffer) - sizeof(wchar_t), &read, nullptr); CloseHandle(f); page = buffer;
+    }
+    DeleteFileW(path.c_str());
+    return page;
+}
+
 // The text after `name` on the command line (empty if absent).
 std::wstring ArgText(wchar_t const* name) {
     int argc = 0;
@@ -191,6 +218,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return ERROR_CALL_NOT_IMPLEMENTED;
     }
     if (HasArg(L"--settings")) {
+        WriteSettingsPageHint();
         if (HWND dock = FindWindowW(ydesk::Dock::kClassName, nullptr)) {
             DWORD pid{}; GetWindowThreadProcessId(dock, &pid);
             AllowSetForegroundWindow(pid);
@@ -439,7 +467,7 @@ int RunShell(HINSTANCE instance) {
                                                      L"YDesk 无法重新启动，已保存的设置仍然保留。");
                     };
                 }
-                settings->Show();
+                settings->Show(TakeSettingsPageHint());
             } catch (winrt::hresult_error const& error) {
                 ydesk::Log(L"Settings could not open: %08X", static_cast<unsigned>(error.code()));
                 ydesk::ProductivityError(L"YDesk settings could not open. The desktop is still running.",

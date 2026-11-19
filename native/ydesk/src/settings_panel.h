@@ -74,7 +74,7 @@ private:
 #ifdef YDESK_PREVIEW
     friend struct SettingsPanelLifecycleTest;
 #endif
-    enum class RowKind { Setting, Action, Group, Tool, Note };
+    enum class RowKind { Setting, Action, Group, Tool, Note, Module, Header };
     struct Row {
         RowKind kind = RowKind::Note;
         std::wstring id, title, detail;
@@ -171,9 +171,9 @@ private:
         // Put the HWND on the selected monitor before reading its actual DPI.
         SetWindowPos(m_hwnd, nullptr, mi.rcWork.left, mi.rcWork.top, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
         m_scale = std::max(1.0f, GetDpiForWindow(m_hwnd) / 96.0f);
-        m_width = std::min(800.0f, (mi.rcWork.right - mi.rcWork.left) / m_scale - 32);
-        m_height = std::min(660.0f, (mi.rcWork.bottom - mi.rcWork.top) / m_scale - 32);
-        m_nav = m_width < 650 ? 142 : 178;
+        m_width = std::min(940.0f, (mi.rcWork.right - mi.rcWork.left) / m_scale - 32);
+        m_height = std::min(720.0f, (mi.rcWork.bottom - mi.rcWork.top) / m_scale - 32);
+        m_nav = m_width < 650 ? 142 : 204;
         LONG w = static_cast<LONG>(Px(m_width + 2 * kPad)), h = static_cast<LONG>(Px(m_height + 2 * kPad));
         // Margins are inside the work area as well, above the Dock and below the status bar.
         w = std::min(w, mi.rcWork.right - mi.rcWork.left);
@@ -219,6 +219,12 @@ private:
         // Same solve, veil and text protection as StartPanel::Show; keep the
         // sampled look stable until this panel is opened/moved again.
         auto look = SolveGlass(Glass::Tinted, m_backdrop);
+        // A reading surface: whatever is behind (a busy window, bright wallpaper), the words stay legible. A dark
+        // veil of at least this strength, more frost under the words and a firmer halo.
+        constexpr unsigned kReadingVeil = 0x3C;
+        if ((look.veil >> 24) < kReadingVeil) look.veil = (kReadingVeil << 24) | 0x0C1018;
+        look.frost = std::max(look.frost, 4.5f);
+        look.halo = std::max(look.halo, 0.45f);
         m_veil.Brush(m_gpu.Compositor().CreateColorBrush(Argb(look.veil)));
         m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
         m_glass->SetDepth(look.depth);
@@ -278,12 +284,12 @@ private:
         root.Children().InsertAtTop(v);
     }
     void Text(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, float h,
-              float font = 13, float alpha = 1, bool strong = false) {
+              float font = 13, float alpha = 1, bool strong = false, wchar_t const* family = L"Segoe UI Variable Display") {
         if (text.empty() || w <= 0 || h <= 0) return;
         int width = static_cast<int>(std::ceil(Px(w))), height = static_cast<int>(std::ceil(Px(h)));
         auto surface = m_gpu.NewSurface(width, height);
         winrt::com_ptr<IDWriteTextFormat> format;
-        if (FAILED(m_gpu.DWrite()->CreateTextFormat(L"Segoe UI Variable Display", nullptr,
+        if (FAILED(m_gpu.DWrite()->CreateTextFormat(family, nullptr,
             strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, Px(font), L"", format.put()))) return;
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -302,9 +308,9 @@ private:
         root.Children().InsertAtTop(v); m_frost->Under(v);
     }
     void Button(wuc::ContainerVisual const& root, std::wstring const& title, float x, float y, float w,
-                std::function<void(int)> action, float hitY, float contentY = -1, bool selected = false, bool enabled = true) {
+                std::function<void(int)> action, float hitY, float contentY = -1, bool selected = false, bool enabled = true, bool accent = false) {
         int index = static_cast<int>(m_hits.size());
-        Plate(root, x, y, w, 32, 12, !enabled ? 0x12FFFFFF : index == m_focus ? 0x6AFFFFFF : selected ? 0x46FFFFFF : 0x25FFFFFF);
+        Plate(root, x, y, w, 32, 12, !enabled ? 0x12FFFFFF : index == m_focus ? 0x6AFFFFFF : accent ? 0xE03C9DEA : selected ? 0x46FFFFFF : 0x25FFFFFF);
         Text(root, title, x + 11, y + 7, w - 20, 24, 12.5f, enabled ? 1 : 0.55f, selected);
         if (enabled) m_hits.push_back({{x, hitY, x + w, hitY + 32}, std::move(action), contentY});
     }
@@ -323,6 +329,17 @@ private:
     }
     void Action(std::wstring title, std::wstring detail, std::function<void()> action, float height = 76) {
         m_rows.push_back({RowKind::Action, L"", std::move(title), std::move(detail), nullptr, std::move(action), height});
+    }
+    // A tool as one card: its state, a switch (the module's own on/off) and Options, which opens its page.
+    void Module(wchar_t const* id, std::wstring title, int page) {
+        m_rows.push_back({RowKind::Module, id, std::move(title), ModuleStatus(id), nullptr, [this, page] { m_page = page; m_scroll = 0; m_focus = -1; Render(); }, 72});
+    }
+    void Header(std::wstring title) { m_rows.push_back({RowKind::Header, L"", std::move(title), L"", nullptr, {}, 44}); }
+    static void LaunchToolkit() {
+        wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring command = std::wstring(L"\"") + exe + L"\" --toolkit";
+        STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+        if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
     }
     void Note(std::wstring title, std::wstring detail, float height = 88) {
         m_rows.push_back({RowKind::Note, L"", std::move(title), std::move(detail), nullptr, {}, height});
@@ -490,42 +507,26 @@ private:
             ResetModule(L"colorpicker.");
         }
     }    void BuildTools() {
-        Note(ToolText(L"Integrated tools", L"便捷操作"), BundledPowerToysDirectory().empty() ?
-            ToolText(L"The installed providers (PowerToys, Windhawk) supply these tools; YDesk only opens them and reports their state below.", L"这些功能由已安装的 PowerToys、Windhawk 提供，YDesk 只负责打开并在下方显示其状态。") :
-            ToolText(L"Original tool implementations are included in YDesk. Runtime shows which copy is running and lets you take over an existing instance.", L"YDesk 已携带原功能实现。在“运行管理”查看实际运行归属并接管已有实例。"), 104);
-        if (!m_providerSummary.empty()) Note(ToolText(L"Installed providers (read-only)", L"已安装的外部组件（只读）"), m_providerSummary, 104);
-        Action(L"Awake", ModuleStatus(L"awake"), [this] { m_page = 100; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        for (size_t i = 0; i < std::size(kCatalog); ++i) {
-            auto const& c = kCatalog[i];
-            Action(ToolText(c.en, c.zh), ModuleStatus(c.id), [this, i] { m_page = 102 + static_cast<int>(i); m_scroll = 0; m_focus = -1; Render(); }, 76);
-            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        }
+        Note(ToolText(L"Everything is built into YDesk", L"全部功能已内置于 YDesk"), ToolText(L"PowerToys features and the Windows enhancements are YDesk's own modules. Switch each one here; Options opens its page with every setting. Press Apply to keep changes.", L"PowerToys 功能和 Windows 增强都是 YDesk 自带的模块。在这里逐个开关；“选项”打开该功能的全部设置。修改后点击“应用”保存。"), 84);
+        Header(ToolText(L"PowerToys features", L"PowerToys 功能"));
+        Module(L"awake", ToolText(L"Awake", L"保持唤醒"), 100);
+        for (size_t i = 0; i < std::size(kCatalog); ++i) Module(kCatalog[i].id, ToolText(kCatalog[i].en, kCatalog[i].zh), 102 + static_cast<int>(i));
+        Module(L"colorpicker", ToolText(L"Color Picker", L"取色器"), 101);
+        Module(L"peek", L"Peek", 400);
         {
             wchar_t const* en[] = {L"File Locksmith", L"Image Resizer", L"PowerRename", L"New+", L"Command Palette"}; wchar_t const* zh[] = {L"文件锁定小工具", L"图像大小调整器", L"PowerRename 批量重命名", L"新建+", L"命令面板"};
-            for (size_t i = 0; i < std::size(kPackages); ++i) {
-                std::wstring id = kPackages[i].id;
-                Action(ToolText(en[i], zh[i]), ModuleStatus(id), [this, i] { m_page = 200 + static_cast<int>(i); m_scroll = 0; m_focus = -1; Render(); }, 76);
-                m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-            }
+            for (size_t i = 0; i < std::size(kPackages); ++i) Module(kPackages[i].id, ToolText(en[i], zh[i]), 200 + static_cast<int>(i));
         }
-        Action(ToolText(L"Classic context menu", L"经典右键菜单"), ModuleStatus(L"classicmenu"), [this] { m_page = 500; m_scroll = 0; m_focus = -1; Render(); }, 76);
+        Header(ToolText(L"Windows enhancements (Windhawk-style, built into YDesk)", L"Windows 增强（Windhawk 类功能，已内置于 YDesk）"));
+        Module(L"classicmenu", ToolText(L"Classic context menu", L"经典右键菜单"), 500);
+        Module(L"windowarrange", ToolText(L"Window arrangement", L"窗口排列"), 510);
+        Module(L"folderpicker", ToolText(L"Modern folder picker", L"现代文件夹选择器"), 520);
+        Module(L"resredirect", ToolText(L"Resource redirect", L"资源重定向"), 530);
+        Module(L"filesizes", ToolText(L"Folder sizes in Explorer", L"资源管理器文件夹大小"), 540);
+        Header(ToolText(L"Control", L"总控"));
+        Action(L"YDesk Toolkit", ToolText(L"The safety panel that works even if YDesk's own UI is stuck: settings, loaded modules, safe mode, exit. Hotkey Ctrl+Alt+Shift+Y.", L"即使 YDesk 界面卡住也能用的安全面板：设置、已加载模块、安全模式、退出。快捷键 Ctrl+Alt+Shift+Y。"), [] { LaunchToolkit(); }, 88);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(ToolText(L"Window arrangement", L"窗口排列"), ModuleStatus(L"windowarrange"), [this] { m_page = 510; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(ToolText(L"Modern folder picker", L"现代文件夹选择器"), ModuleStatus(L"folderpicker"), [this] { m_page = 520; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(ToolText(L"Resource redirect", L"资源重定向"), ModuleStatus(L"resredirect"), [this] { m_page = 530; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(ToolText(L"Folder sizes in Explorer", L"资源管理器文件夹大小"), ModuleStatus(L"filesizes"), [this] { m_page = 540; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(L"Peek", ModuleStatus(L"peek"), [this] { m_page = 400; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
-        Action(ToolText(L"Color Picker", L"取色器"), ModuleStatus(L"colorpicker"), [this] { m_page = 101; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));        
-        Action(ToolText(L"PowerToys settings", L"PowerToys 设置"), !m_powerInstalled ? ToolText(L"Not installed · external provider", L"未安装 · 外部提供程序") : m_powerRunning ?
-            ToolText(L"Installed · process running · module enablement is in PowerToys", L"已安装 · 进程运行中 · 各模块开关在 PowerToys 内") :
-            ToolText(L"Installed · process stopped · opening a tool may start PowerToys", L"已安装 · 进程未运行 · 打开工具可能启动 PowerToys"), [] { LaunchProductivityTool(L"settings", true); });
+        Header(ToolText(L"Other Windows add-ons", L"其他 Windows 附加功能"));
         Action(ToolText(L"Browser tab wheel", L"浏览器标签栏滚轮"), ProviderStatus(m_wheelState) + L"\n" + (m_providerNotice.empty() ?
             (BundledAdapterDirectory().empty() ? ToolText(L"Uses the separately installed module.", L"使用独立安装的模块。") : ToolText(L"Included adapter. Complete an action, then refresh status.", L"内置适配。操作完成后刷新状态。")) : m_providerNotice), [this] {
             RequestBrowserWheelEnabled(BrowserWheelState() != 1);
@@ -533,18 +534,6 @@ private:
             RefreshProviders(); Render();
         }, 96);
         m_rows.back().id = L"browser-wheel";
-        Action(ToolText(L"Folder sizes", L"文件夹大小显示"), ProviderStatus(m_folderState) + L"\n" + ToolText(L"Configure selected adapters on the Runtime page.", L"在“运行管理”中配置选中的适配组件。"), [this] { if (!BundledAdapterDirectory().empty()) { m_page = 5; m_scroll = 0; Render(); } else OpenWindhawk(); }, 90);
-        for (int group = 1; group <= 4; ++group) {
-            wchar_t const* name = group == 1 ? ToolText(L"Text & clipboard", L"文字与剪贴板") : group == 2 ? ToolText(L"Windows & mouse", L"窗口与鼠标") :
-                group == 3 ? ToolText(L"Files", L"文件") : ToolText(L"System", L"系统");
-            m_rows.push_back({RowKind::Group, std::to_wstring(group), name, L"", nullptr, [this, group] { m_toolGroup = m_toolGroup == group ? 0 : group; Render(); }, 48});
-            if (m_toolGroup != group) continue;
-            for (auto const& tool : kProductivityTools) if (tool.group == group) {
-                m_rows.push_back({RowKind::Tool, tool.id, ToolText(tool.en, tool.zh),
-                    BundledPowerToysDirectory().empty() ? ToolText(L"External runtime", L"外部运行组件") : ToolText(L"Included original implementation", L"内置原版功能实现"), &tool, {}, 84});
-            }
-        }
-        Action(ToolText(L"Refresh provider status", L"刷新提供程序状态"), ToolText(L"Checks installation and process state when requested; no background polling.", L"按需检查安装和运行状态，不在后台持续轮询。"), [this] { m_providerNotice.clear(); RefreshProviders(); Render(); });
     }
     void BuildRuntime() {
         bool bundled = !BundledPowerToysDirectory().empty();
@@ -612,6 +601,11 @@ private:
         if (id == L"glass.strength" || id == L"glass.rainbow") return value + L" %";
         return value == L"0" ? ToolText(L"Off", L"关") : ToolText(L"On", L"开");
     }
+    // A plain on/off setting (drawn as a switch); everything else keeps its labelled value button.
+    bool IsToggle(std::wstring const& id) const {
+        auto label = ValueLabel(id);
+        return label == ToolText(L"Off", L"关") || label == ToolText(L"On", L"开");
+    }
     void Change(std::wstring const& id, int direction) {
         auto value = m_model.Value(id);
         if (id == L"glass.mode") value = std::to_wstring(((_wtoi(value.c_str()) % 3) + (direction < 0 ? 2 : 1)) % 3);
@@ -664,12 +658,26 @@ private:
         m_rendering = true;
         struct Reset { bool& value; ~Reset() { value = false; } } reset{m_rendering};
         m_frost->Reset(); m_content.Children().RemoveAll(); m_body.Children().RemoveAll(); m_hits.clear();
-        Plate(m_content, 12, 64, m_nav - 14, m_height - 80, 20, 0x12FFFFFF);
-        Text(m_content, ToolText(L"YDesk Settings", L"YDesk 设置"), 24, 20, m_width - 100, 30, 22, 1, true);
+        // Sidebar: a darker glass well, the page icons, the current page marked with the accent.
+        Plate(m_content, 12, 64, m_nav - 14, m_height - 80, 22, 0x1AFFFFFF);
+        Plate(m_content, 12, 64, m_nav - 14, 1, 0.5f, 0x18FFFFFF);
+        Text(m_content, L"YDesk", 26, 18, m_nav - 40, 32, 22, 1, true);
+        Text(m_content, m_page >= 100 ? PageName(4) : PageName(m_page), m_nav + 22, 18, m_width - m_nav - 90, 36, 22, 1, true);
         Button(m_content, L"×", m_width - 52, 16, 34, [this](int) { RequestClose(); }, 16);
-        for (int i = 0; i < 5; ++i) Button(m_content, PageName(i), 22, 78.0f + i * 43, m_nav - 34,
-            [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, 78.0f + i * 43, -1, i == (m_page >= 100 ? 4 : m_page));
-        Text(m_content, ToolText(L"Tab to navigate\nEnter to change\nEsc to close", L"Tab 切换项目\nEnter 调整\nEsc 关闭"), 26, m_height - 94, m_nav - 38, 65, 11, 0.75f);
+        static wchar_t const* const kPageGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
+        for (int i = 0; i < 5; ++i) {
+            float itemY = 80.0f + i * 46;
+            bool current = i == (m_page >= 100 ? 4 : m_page);
+            int index = static_cast<int>(m_hits.size());
+            if (current) {
+                Plate(m_content, 22, itemY, m_nav - 34, 38, 13, 0x3AFFFFFF);
+                Plate(m_content, 22, itemY + 11, 3.5f, 16, 1.75f, 0xFF6CC7FF);
+            } else if (index == m_focus) Plate(m_content, 22, itemY, m_nav - 34, 38, 13, 0x22FFFFFF);
+            Text(m_content, kPageGlyph[i], 36, itemY + 8, 24, 24, 15, current ? 1.0f : 0.85f, false, L"Segoe Fluent Icons");
+            Text(m_content, PageName(i), 66, itemY + 9, m_nav - 90, 24, 13, current ? 1.0f : 0.88f, current);
+            m_hits.push_back({{22, itemY, 22 + m_nav - 34, itemY + 38}, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, -1, false});
+        }
+        Text(m_content, ToolText(L"Tab to navigate\nEnter to change\nEsc to close", L"Tab 切换项目\nEnter 调整\nEsc 关闭"), 26, m_height - 94, m_nav - 38, 65, 11, 0.7f);
         Rows(); m_contentHeight = 0; for (auto const& row : m_rows) m_contentHeight += row.height;
         m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - BodyH()));
         m_body.Offset({Px(m_nav + 14), Px(kTitle), 0}); m_body.Size({Px(m_width - m_nav - 34), Px(BodyH())});
@@ -681,9 +689,16 @@ private:
             bool visible = y + row.height > m_scroll && y < m_scroll + BodyH();
             float at = y - m_scroll;
             float controlW = std::min(118.0f, width * 0.3f);
+            if (row.kind == RowKind::Header) {  // a section label, no card
+                if (visible) Text(m_body, row.title, 8, at + 14, width - 16, 24, 12.5f, 0.78f, true);
+                y += row.height;
+                continue;
+            }
             if (visible) {
-                Plate(m_body, 0, at, width, row.height - 8, 16, row.kind == RowKind::Group ? 0x20FFFFFF : 0x0FFFFFFF);
-                float titleWidth = row.kind == RowKind::Note || row.kind == RowKind::Tool ? width - 24 : width - controlW - 34;
+                // A card: a hairline rim around a darker glass interior, so rows read as separate objects.
+                Plate(m_body, 0, at, width, row.height - 8, 16, row.kind == RowKind::Group ? 0x4CFFFFFF : 0x3AFFFFFF);
+                Plate(m_body, 1, at + 1, width - 2, row.height - 10, 15, row.kind == RowKind::Group ? 0x30FFFFFF : 0x24FFFFFF);
+                float titleWidth = row.kind == RowKind::Note || row.kind == RowKind::Tool ? width - 24 : row.kind == RowKind::Module ? width - 230 : width - controlW - 34;
                 Text(m_body, row.title, 14, at + 10, titleWidth, 26, 13.5f, 1, true);
                 if (!row.detail.empty()) Text(m_body, row.detail, 14, at + 36, width - 28, row.height - 43, 11.5f, 0.9f);
             }
@@ -695,7 +710,29 @@ private:
                 }
                 m_hits.push_back({{m_nav + 14 + x, kTitle + at + localY, m_nav + 14 + x + w, kTitle + at + localY + 28}, std::move(action), y, adjustable});
             };
-            if (row.kind == RowKind::Setting) {
+            // The on/off switch of a setting (or of a tool card), at the right edge of the card.
+            auto toggle = [&](std::wstring const& id) {
+                bool on = m_model.Value(id) != L"0";
+                int index = static_cast<int>(m_hits.size());
+                float sx = width - 68, sy = (row.height - 8) / 2 - 13;
+                if (visible) {
+                    if (index == m_focus) Plate(m_body, sx - 4, at + sy - 4, 60, 34, 17, 0x30FFFFFF);
+                    Plate(m_body, sx, at + sy, 52, 26, 13, on ? 0xFF3C9DEA : 0x40FFFFFF);
+                    if (!on) Plate(m_body, sx + 1, at + sy + 1, 50, 24, 12, 0x30101820);
+                    Plate(m_body, on ? sx + 29 : sx + 4, at + sy + 4, 18, 18, 9, 0xFFFFFFFF);
+                    auto const* def = FindYDeskSetting(id);
+                    if (def && def->restart) Text(m_body, ToolText(L"Restart", L"重启"), width - 76, at + row.height - 24, 64, 16, 9.5f, 0.7f);
+                }
+                m_hits.push_back({{m_nav + 14 + sx - 4, kTitle + at + sy - 4, m_nav + 14 + sx + 56, kTitle + at + sy + 30}, [this, id](int d) { Change(id, d); }, y, true});
+            };
+            if (row.kind == RowKind::Module) {
+                auto action = row.action;
+                bool hasSwitch = row.id != L"awake";  // Awake is switched by its mode, on its own page
+                actionButton(ToolText(L"Options", L"选项") + std::wstring(L"  ›"), width - (hasSwitch ? 68 + 100 : 112), (row.height - 8) / 2 - 14, 92, [action](int) { action(); });
+                if (hasSwitch) toggle(row.id + L".enabled");
+            } else if (row.kind == RowKind::Setting && IsToggle(row.id)) {
+                toggle(row.id);
+            } else if (row.kind == RowKind::Setting) {
                 auto id = row.id;
                 actionButton(ValueLabel(id), width - controlW - 12, 8, controlW, [this, id](int d) { Change(id, d); }, true);
                 if (visible && FindYDeskSetting(id)->restart) Text(m_body, ToolText(L"Restart", L"重启"), width - 60, at + row.height - 22, 52, 16, 9.5f, 0.7f);
@@ -724,7 +761,7 @@ private:
         Button(m_content, ToolText(L"Discard", L"撤销"), m_nav + 20, footerY + 28, 86,
             [this](int) { m_model.Discard(); m_error.clear(); Render(); }, footerY + 28, -1, false, m_model.Dirty());
         Button(m_content, ToolText(L"Apply", L"应用"), m_nav + 114, footerY + 28, 86,
-            [this](int) { Apply(); }, footerY + 28, -1, true, m_model.Dirty());
+            [this](int) { Apply(); }, footerY + 28, -1, true, m_model.Dirty(), m_model.Dirty());
         if (m_restartPending) Button(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), m_width - 142, footerY + 28, 124,
             [this](int) { if (ConfirmDraft() && onRestart) onRestart(); }, footerY + 28);
         if (m_focus >= static_cast<int>(m_hits.size())) m_focus = -1;
