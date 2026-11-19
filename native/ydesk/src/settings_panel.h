@@ -113,7 +113,10 @@ private:
     float m_bodyTop = 120, m_bodyBottom = 600;
     float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
     int m_page = 0, m_focus = -1, m_pressed = -1, m_hover = -1;
-    bool m_maximized = false, m_animFrom = false;
+    bool m_maximized = false;
+    bool m_dragMoved = false;
+    float m_animFromOffset = 0, m_dragStartX = 0, m_dragDX = 0, m_lensBaseX = 0, m_lensTop = 0, m_lensRest = 0;
+    wuc::ContainerVisual m_lens{nullptr};  // the held knob (a lens), moved directly while dragged
     std::wstring m_animSwitch, m_pressedSwitch;  // the switch whose knob springs across now / is held
     std::wstring m_capturing;  // setting id whose shortcut is being captured
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
@@ -203,7 +206,6 @@ private:
         style.shadowOpacity = 0.14f;  // (a soft lift, never a dark ring)
         style.shadowBlur = 22;
         style.shadowOffset = 10;
-        style.blur = 16;  // the Apps folders' frosted jelly glass: a large window of text over other windows stays readable
         m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         auto const& c = m_gpu.Compositor();
@@ -698,8 +700,8 @@ private:
         } catch (winrt::hresult_error const&) { m_groupFrost = c.CreateColorBrush(Argb(0)); }
         return m_groupFrost;
     }
-    void Frosted(wuc::ContainerVisual const&, float, float, float, float, float) {}  // (YDesk panels are clear glass)
-    void FrostedUnused(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r) {
+    // Frost under a card of words (the panel itself stays clear jelly glass).
+    void Frosted(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r) {
         auto const& c = m_gpu.Compositor();
         auto v = c.CreateSpriteVisual(); v.Brush(GroupFrost());
         auto shape = c.CreateRoundedRectangleGeometry(); shape.Size({Px(w), Px(h)}); shape.CornerRadius({Px(r), Px(r)});
@@ -762,49 +764,73 @@ private:
         auto ch = [&](int shift) { unsigned v = (argb >> shift) & 0xFF; return static_cast<unsigned>(v * (1 - t)) << shift; };
         return (argb & 0xFF000000) | ch(16) | ch(8) | ch(0);
     }
-    // The switch of the control centre (46 x 26, a 22 knob; YDesk blue when on). Held, the knob becomes a clear lens
-    // a size larger (the track shows through it); let go, it springs to its new side with a squash.
+    // A glyph centred in a box (dips): measured, so every icon sits in the middle whatever its own metrics.
+    wuc::SpriteVisual Icon(wuc::ContainerVisual const& root, wchar_t const* glyph, float size, float x, float y, float w, float h, float alpha = 0.96f) {
+        auto const& c = m_gpu.Compositor();
+        auto v = c.CreateSpriteVisual();
+        auto t = m_gpu.MakeText(glyph, Px(size), D2D1::ColorF(1, 1, 1, alpha), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons", 0);
+        if (!t.surface) return v;
+        v.Brush(c.CreateSurfaceBrush(t.surface));
+        v.Size({t.width, t.height});
+        v.Offset({std::round(Px(x) + (Px(w) - t.width) / 2), std::round(Px(y) + (Px(h) - t.height) / 2), 0});
+        SetTextHalo(v, m_halo, Px(4));
+        root.Children().InsertAtTop(v);
+        return v;
+    }
+    // The switch, as macOS's: a 52 x 28 track (YDesk blue when on) and a wide white pill of a knob. Held, the knob
+    // becomes a clear glass lens a size larger, which can be dragged along the track; let go, it springs to the side
+    // it is nearer to (a plain click flips it), squashing as it lands.
+    static constexpr float kTrackW = 52, kTrackH = 28, kKnobW = 32, kKnobH = 24, kTravel = kTrackW - 4 - kKnobW;
     void Switch(wuc::ContainerVisual const& root, std::wstring const& id, float x, float y, bool on, bool focused, bool hot) {
-        if (focused) Plate(root, x - 4, y - 4, 54, 34, 17, 0x40FFFFFF);
-        Plate(root, x, y, 46, 26, 13, on ? kAccent : (hot ? 0x48FFFFFF : 0x38FFFFFF));
-        float kx = on ? x + 22 : x + 2, ky = y + 2;
+        auto const& c = m_gpu.Compositor();
+        if (focused) Plate(root, x - 4, y - 4, kTrackW + 8, kTrackH + 8, (kTrackH + 8) / 2, 0x40FFFFFF);
+        Plate(root, x, y, kTrackW, kTrackH, kTrackH / 2, on ? kAccent : (hot ? 0x48FFFFFF : 0x38FFFFFF));
+        float rest = on ? kTravel : 0, kx = x + 2 + rest, ky = y + 2;
         if (m_pressedSwitch == id) {
-            float lw = 34, lh = 30, lx = kx + 11 - lw / 2, ly = y + 13 - lh / 2;
-            Plate(root, lx, ly, lw, lh, lh / 2, 0x30FFFFFF);
-            FolderRim edge; edge.Make(m_gpu.Compositor(), Px(1.2f));
-            edge.Place(Px(lx), Px(ly), Px(lw), Px(lh), Px(lh / 2));
-            root.Children().InsertAtTop(edge.visual);
-            Plate(root, lx + 6, ly + 3, lw - 12, 6, 3, 0x40FFFFFF);
+            // The lens, in a layer of its own so a drag moves it without drawing the page again.
+            float lw = kKnobW + 12, lh = kKnobH + 12;
+            auto lens = c.CreateContainerVisual();
+            lens.Offset({Px(kx + kKnobW / 2 - lw / 2), Px(ky + kKnobH / 2 - lh / 2), 0});
+            Plate(lens, 0, 0, lw, lh, lh / 2, 0x2CFFFFFF);
+            Plate(lens, 5, 3, lw - 10, lh * 0.38f, lh * 0.19f, 0x2EFFFFFF);  // the light caught along its top
+            FolderRim edge; edge.Make(c, Px(1.3f));
+            edge.Place(0, 0, Px(lw), Px(lh), Px(lh / 2));
+            lens.Children().InsertAtTop(edge.visual);
+            root.Children().InsertAtTop(lens);
+            m_lens = lens;
+            m_lensBaseX = kx + kKnobW / 2 - lw / 2;
+            m_lensTop = ky + kKnobH / 2 - lh / 2;
+            m_lensRest = rest;
             return;
         }
-        auto knob = Plate(root, kx, ky, 22, 22, 11, 0xF8FFFFFF);
+        Plate(root, kx, ky + 1.5f, kKnobW, kKnobH, kKnobH / 2, 0x30000000);  // the knob's shadow
+        auto knob = Plate(root, kx, ky, kKnobW, kKnobH, kKnobH / 2, 0xFAFFFFFF);
         if (m_animSwitch == id) {
-            auto const& c = m_gpu.Compositor();
-            float fromX = m_animFrom ? x + 22 : x + 2;
+            float fromX = x + 2 + std::clamp(m_animFromOffset, 0.0f, kTravel);
             knob.Offset({Px(fromX), Px(ky), 0});
             auto spring = c.CreateSpringVector3Animation();
             spring.FinalValue(winrt::box_value(winrt::Windows::Foundation::Numerics::float3{Px(kx), Px(ky), 0}).as<winrt::Windows::Foundation::IReference<winrt::Windows::Foundation::Numerics::float3>>());
-            spring.DampingRatio(0.58f);
-            spring.Period(std::chrono::milliseconds(42));
+            spring.DampingRatio(0.55f);
+            spring.Period(std::chrono::milliseconds(40));
             knob.StartAnimation(L"Offset", spring);
             auto squash = c.CreateVector3KeyFrameAnimation();
-            squash.InsertKeyFrame(0.0f, {1, 1, 1});
-            squash.InsertKeyFrame(0.35f, {1.25f, 0.85f, 1});
+            squash.InsertKeyFrame(0.0f, {1.18f, 1.18f, 1});
+            squash.InsertKeyFrame(0.4f, {1.16f, 0.86f, 1});
             squash.InsertKeyFrame(1.0f, {1, 1, 1});
-            squash.Duration(std::chrono::milliseconds(300));
-            knob.CenterPoint({Px(11), Px(11), 0});
+            squash.Duration(std::chrono::milliseconds(320));
+            knob.CenterPoint({Px(kKnobW / 2), Px(kKnobH / 2), 0});
             knob.StartAnimation(L"Scale", squash);
         }
     }
-    // A button: the control centre's tile (translucent white), its words and a chevron; YDesk blue for the main one.
+    // A button: the control centre's tile (translucent white) with its words (and a centred glyph); YDesk blue for the main one.
     void Chip(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, bool focused, wchar_t const* glyph = nullptr, bool accent = false) {
         bool hot = static_cast<int>(m_hits.size()) == m_hover;
         if (focused) Plate(root, x - 3, y - 3, w + 6, 34, 17, 0x40FFFFFF);
         Plate(root, x, y, w, 28, 14, accent ? kAccent : hot ? 0x36FFFFFF : kTile);
-        float textW = Measure(text, 400, 12.5f).width, glyphW = glyph ? 16.0f : 0.0f;
-        float tx = x + (w - textW - glyphW) / 2;
-        Text(root, text, tx, y + 5, textW + 4, 20, 12.5f, 0.96f, accent);
-        if (glyph) Text(root, glyph, tx + textW + 5, y + 9, 12, 12, 9, 0.8f, false, L"Segoe Fluent Icons");
+        auto ts = Measure(text, 400, 12.5f, accent);
+        float glyphW = glyph ? 14.0f : 0.0f, tx = x + (w - ts.width - glyphW) / 2;
+        Text(root, text, tx, y + (28 - ts.height) / 2 - 1, ts.width + 4, ts.height + 2, 12.5f, 0.96f, accent);
+        if (glyph) Icon(root, glyph, 9, tx + ts.width + 1, y, 14, 28, 0.8f);
     }
     // Minimize, maximize / restore, close: Windows' buttons, Windows' glyphs, top right as in every app.
     void CaptionButtons() {
@@ -821,7 +847,7 @@ private:
             if (hot) {
                 Plate(m_content, x + 2, y0, bw - 4, bh, 10, buttons[i].close ? 0xF0C42B1C : 0x24FFFFFF);
             }
-            Text(m_content, buttons[i].glyph, x + bw / 2 - 5.5f, y0 + 11, 12, 12, 10, hot ? 1.0f : 0.85f, false, L"Segoe Fluent Icons");
+            Icon(m_content, buttons[i].glyph, 10, x + 2, y0, bw - 4, bh, hot ? 1.0f : 0.85f);
             AddHit(x + 2, y0, x + bw - 2, y0 + bh, buttons[i].action);
         }
     }
@@ -837,7 +863,6 @@ private:
 
 
         // ---- the sidebar: a pane of glass floating inside the window.
-        Frosted(m_content, 10, 10, kSide, H - 20, 22);
         Text(m_content, L"YDesk", 30, 26, kSide - 40, 28, 20, 1, true);
         Text(m_content, ToolText(L"Settings", L"设置"), 30, 54, kSide - 40, 20, 12, 0.6f);
         static wchar_t const* const kGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
@@ -847,7 +872,7 @@ private:
             int index = static_cast<int>(m_hits.size());
             if (current) Plate(m_content, 18, y, kSide - 16, 36, 14, 0x30FFFFFF);
             else if (index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 16, 36, 14, index == m_focus ? 0x26FFFFFF : 0x14FFFFFF);
-            Text(m_content, kGlyph[i], 30, y + 9, 20, 20, 15, current ? 0.97f : 0.85f, false, L"Segoe Fluent Icons");
+            Icon(m_content, kGlyph[i], 15, 24, y, 28, 36, current ? 0.97f : 0.85f);
             Text(m_content, PageName(i), 58, y + 8, kSide - 64, 22, 13.5f, current ? 0.97f : 0.88f, current);
             AddHit(18, y, kSide + 2, y + 36, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
         }
@@ -863,7 +888,7 @@ private:
             int index = static_cast<int>(m_hits.size());
             bool hot = index == m_hover || index == m_focus;
             Plate(m_content, cx, 14, 30, 30, 15, hot ? 0x36FFFFFF : kTile);
-            Text(m_content, L"\xE76B", cx + 9, 22, 14, 14, 10.5f, 0.95f, false, L"Segoe Fluent Icons");
+            Icon(m_content, L"\xE76B", 11, cx, 14, 30, 30, 0.95f);
             AddHit(cx, 14, cx + 30, 44, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
             tx += 42;
         }
@@ -875,11 +900,11 @@ private:
             float textW = cw - 32 - 60 - 12;
             float ih = intro.empty() ? 0 : std::min(Measure(intro, textW, 12.5f).height, 120.0f);
             float hh = std::max(84.0f, 16 + 26 + (ih > 0 ? 3 + ih : 0) + 16);
-            Frosted(m_content, cx, hy, cw, hh, 18);
+            Frosted(m_content, cx, hy, cw, hh, 20);
             Plate(m_content, cx, hy, cw, hh, 20, kCard);
             float iy = hy + (hh - 52) / 2;
             Plate(m_content, cx + 16, iy, 52, 52, 11, 0x26FFFFFF);
-            Text(m_content, kGlyph[navPage], cx + 16 + 14, iy + 14, 26, 26, 21, 1, false, L"Segoe Fluent Icons");
+            Icon(m_content, kGlyph[navPage], 22, cx + 16, iy, 52, 52, 1);
             float ty = hy + (hh - 26 - (ih > 0 ? 3 + ih : 0)) / 2;
             Text(m_content, title, cx + 84, ty, textW, 28, 17, 0.97f, true);
             if (ih > 0) Text(m_content, intro, cx + 84, ty + 29, textW, ih + 4, 12.5f, 0.78f);
@@ -895,8 +920,8 @@ private:
         std::vector<std::pair<float, float>> groups;
         auto grouped = [](RowKind k) { return k == RowKind::Setting || k == RowKind::Action || k == RowKind::Module || k == RowKind::Group || k == RowKind::Tool; };
         auto controlWidth = [&](Row const& row) -> float {
-            if (row.kind == RowKind::Module) return row.id == L"awake" ? 24 : 50 + 30;
-            if (row.kind == RowKind::Setting) return IsToggle(row.id) ? 50 : std::clamp(Measure(ValueLabel(row.id), 300, 12.5f).width + 40, 96.0f, 210.0f);
+            if (row.kind == RowKind::Module) return row.id == L"awake" ? 24 : kTrackW + 30;
+            if (row.kind == RowKind::Setting) return IsToggle(row.id) ? kTrackW : std::clamp(Measure(ValueLabel(row.id), 300, 12.5f).width + 40, 96.0f, 210.0f);
             return 112;
         };
         float y = 0;
@@ -933,7 +958,7 @@ private:
         float ox = 6;
         auto inView = [&](float top, float h) { return top + h > m_scroll && top < m_scroll + bodyH; };
         for (auto const& g : groups)
-            if (inView(g.first, g.second)) Plate(m_body, ox, g.first - m_scroll, cw, g.second, 20, kCard);
+            if (inView(g.first, g.second)) { Frosted(m_body, ox, g.first - m_scroll, cw, g.second, 20); Plate(m_body, ox, g.first - m_scroll, cw, g.second, 20, kCard); }
         int lastGroup = -1;
         for (auto const& s : slots) {
             auto const& row = m_rows[s.row];
@@ -964,22 +989,22 @@ private:
             };
             auto switchFor = [&](std::wstring const& id, float x) {
                 int index = static_cast<int>(m_hits.size());
-                if (visible) Switch(m_body, id, x, mid - 13, m_model.Value(id) != L"0", index == m_focus, index == m_hover);
-                controlHit(x, 46, [this, id](int d) { m_animSwitch = id; m_animFrom = m_model.Value(id) != L"0"; Change(id, d); }, true, id);
+                if (visible) Switch(m_body, id, x, mid - kTrackH / 2, m_model.Value(id) != L"0", index == m_focus, index == m_hover);
+                controlHit(x, kTrackW, [this, id](int d) { m_animSwitch = id; m_animFromOffset = m_model.Value(id) != L"0" ? kTravel : 0; Change(id, d); }, true, id);
             };
             if (row.kind == RowKind::Setting && IsToggle(row.id)) {
-                switchFor(row.id, right - 46);
+                switchFor(row.id, right - kTrackW);
             } else if (row.kind == RowKind::Setting) {
                 auto id = row.id;
                 if (visible) Chip(m_body, ValueLabel(id), right - controlW, mid - 14, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE8CB");
                 controlHit(right - controlW, controlW, [this, id](int d) { Change(id, d); }, true);
             } else if (row.kind == RowKind::Module) {
                 auto action = row.action;
-                if (row.id != L"awake") switchFor(row.id + L".enabled", right - 46 - 26);
+                if (row.id != L"awake") switchFor(row.id + L".enabled", right - kTrackW - 26);
                 int index = static_cast<int>(m_hits.size());
                 if (visible) {
                     if (index == m_focus || index == m_hover) Plate(m_body, ox + 3, at + 3, cw - 6, s.h - 6, 11, index == m_focus ? 0x1EFFFFFF : 0x10FFFFFF);
-                    Text(m_body, L"\xE76C", right - 11, mid - 6, 12, 12, 9.5f, 0.55f, false, L"Segoe Fluent Icons");
+                    Icon(m_body, L"\xE76C", 10, right - 16, mid - 10, 16, 20, 0.6f);
                 }
                 AddHit(cx - 6 + ox, panelY, cx - 6 + ox + cw, panelY + s.h, [action](int) { action(); }, s.y);
             } else {
@@ -998,7 +1023,7 @@ private:
         // ---- the changes bar, only while there is something to apply (or a restart to make).
         if (bar) {
             float by = H - 62, bw = cw;
-            Frosted(m_content, cx, by, bw, 48, 24);
+            Frosted(m_content, cx, by, bw, 48, 20);
             Plate(m_content, cx, by, bw, 48, 20, kCard);
             std::wstring status = !m_error.empty() ? m_error : m_restartPending && !m_model.Dirty() ? ToolText(L"Saved. Restart YDesk to apply the rest.", L"已保存。重启 YDesk 以应用其余更改。") :
                 m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some need a restart", L"有未保存的更改 · 部分需要重启") : ToolText(L"Unsaved changes", L"有未保存的更改");
@@ -1102,6 +1127,12 @@ private:
             else if (wp == SIZE_RESTORED && m_shown && m_glass && m_behind) { m_behind->SetSuspended(false); GetWindowRect(hwnd, &m_window); LayoutGlass(); RefreshBehind(); }
             break;
         case WM_MOUSEMOVE: {
+            if (!m_pressedSwitch.empty() && m_lens) {  // dragging a held knob along its track
+                m_dragDX = std::clamp(GET_X_LPARAM(lp) / m_scale - m_dragStartX, -m_lensRest, kTravel - m_lensRest);
+                if (std::fabs(GET_X_LPARAM(lp) / m_scale - m_dragStartX) > 3) m_dragMoved = true;
+                m_lens.Offset({Px(m_lensBaseX + m_dragDX), Px(m_lensTop), 0});
+                return 0;
+            }
             int hot = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad);
             if (hot != m_hover) {
                 m_hover = hot;
@@ -1146,12 +1177,28 @@ private:
         case WM_DISPLAYCHANGE: if (m_shown && !m_placing) { Place(); Render(); } return 0;
         case WM_LBUTTONDOWN:
             m_pressed = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad);
-            if (m_pressed >= 0) { m_focus = m_pressed; m_pressedSwitch = m_hits[m_pressed].sw; SetCapture(hwnd); Render(); } return 0;
+            if (m_pressed >= 0) {
+                m_focus = m_pressed; m_pressedSwitch = m_hits[m_pressed].sw;
+                m_dragStartX = GET_X_LPARAM(lp) / m_scale; m_dragDX = 0; m_dragMoved = false;
+                SetCapture(hwnd); Render();
+            }
+            return 0;
         case WM_LBUTTONUP: {
             int hit = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad), pressed = m_pressed;
+            // (read the held knob before releasing capture: WM_CAPTURECHANGED clears it)
+            std::wstring held = m_pressedSwitch; m_pressedSwitch.clear(); m_lens = nullptr;
             m_pressed = -1; if (GetCapture() == hwnd) ReleaseCapture();
-            bool held = !m_pressedSwitch.empty(); m_pressedSwitch.clear();
-            if (hit == pressed) Activate(hit); else if (held) Render();
+            if (!held.empty()) {
+                // A held knob: dragged past the middle (or simply clicked) flips the switch; otherwise it springs back.
+                bool on = m_model.Value(held) != L"0";
+                float at = std::clamp(m_lensRest + m_dragDX, 0.0f, kTravel);
+                bool dragged = m_dragMoved;  // (a hold that moved is a drag even if it came back)
+                bool flip = dragged ? (at > kTravel / 2) != on : true;
+                m_animSwitch = held; m_animFromOffset = at;
+                if (flip) Change(held, 1); else Render();
+                return 0;
+            }
+            if (hit == pressed) Activate(hit);
             return 0;
         }
         case WM_CAPTURECHANGED: m_pressed = -1; if (!m_pressedSwitch.empty()) { m_pressedSwitch.clear(); Render(); } return 0;
