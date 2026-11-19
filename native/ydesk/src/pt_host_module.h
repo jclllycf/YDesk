@@ -73,9 +73,28 @@ public:
         return true;
     }
     void Disable() override { StopHost(); }
+    // Processes of this module that crash in their own exit code when told to stop (PowerToys' Quick Accent:
+    // Application.Exit throws in PowerAccent.UI, and Windows shows an "Exception Processing Message" box).
+    // They hold nothing to save, so they are ended before the module is told to stop.
+    void EndCrashingChildren() {
+        if (!m_pid) return;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        std::map<DWORD, DWORD> parent; std::map<DWORD, std::wstring> name;
+        PROCESSENTRY32W e{sizeof(e)};
+        for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) { parent[e.th32ProcessID] = e.th32ParentProcessID; name[e.th32ProcessID] = e.szExeFile; }
+        CloseHandle(snap);
+        std::set<DWORD> tree{m_pid};
+        for (bool grew = true; grew;) { grew = false; for (auto const& [pid, ppid] : parent) if (tree.count(ppid) && !tree.count(pid)) { tree.insert(pid); grew = true; } }
+        for (DWORD pid : tree) {
+            if (pid == m_pid || _wcsicmp(name[pid].c_str(), L"PowerToys.PowerAccent.exe") != 0) continue;
+            if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid)) { TerminateProcess(h, 0); WaitForSingleObject(h, 2000); CloseHandle(h); }
+        }
+    }
     void StopHost() {
         std::lock_guard<std::mutex> lock(m_start);
         if (!m_process) return;
+        EndCrashingChildren();
         if (Alive()) {
             Send("disable"); WaitFor([this] { return !m_enabled; }, 8000);
             Send("quit");

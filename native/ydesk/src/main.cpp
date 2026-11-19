@@ -59,6 +59,27 @@ void WriteSettingsPageHint() {
         }
     LocalFree(argv);
 }
+// Settings as an app of its own in Apps (user, 2026-11-19: with the status bar off there was no way to it): a
+// "YDesk Settings" shortcut next to YDesk's own in the Start menu (Apps lists the Start menu), running
+// `ydesk.exe --settings`. Kept current at every start; removing YDesk's Start menu folder removes it.
+void EnsureSettingsShortcut() {
+    PWSTR programs = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &programs))) return;
+    std::wstring folder = std::wstring(programs) + L"\\YDesk";
+    CoTaskMemFree(programs);
+    CreateDirectoryW(folder.c_str(), nullptr);
+    std::wstring link = folder + L"\\" + ydesk::ToolText(L"YDesk Settings", L"YDesk 设置") + L".lnk";
+    std::wstring other = folder + L"\\" + ydesk::ToolText(L"YDesk 设置", L"YDesk Settings") + L".lnk";
+    DeleteFileW(other.c_str());  // (the other language's name, after a language change)
+    wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    winrt::com_ptr<IShellLinkW> shell;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shell.put())))) return;
+    shell->SetPath(exe);
+    shell->SetArguments(L"--settings");
+    shell->SetDescription(L"YDesk Settings");
+    shell->SetIconLocation(L"%SystemRoot%\\System32\\shell32.dll", -16826);  // the settings gear
+    if (auto file = shell.try_as<IPersistFile>()) file->Save(link.c_str(), TRUE);
+}
 std::wstring TakeSettingsPageHint() {
     std::wstring path = SettingsPageHintPath(), page;
     if (HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); f != INVALID_HANDLE_VALUE) {
@@ -347,6 +368,7 @@ int RunShell(HINSTANCE instance) {
     winrt::Windows::UI::Composition::Compositor compositor;
     ydesk::Gpu gpu(compositor);
     startupStage(L"graphics ready");
+    EnsureSettingsShortcut();
     ydesk::WallpaperSource wallpaper(gpu);
     wallpaper.Start();
     {
@@ -359,7 +381,9 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::StatusBar> statusBar;
         std::unique_ptr<ydesk::MenuBarLeft> menuBar;
         if (ydesk::StatusBarEnabled()) statusBar = std::make_unique<ydesk::StatusBar>(gpu, wallpaper, instance);
-        else menuBar = std::make_unique<ydesk::MenuBarLeft>(gpu, wallpaper, instance);
+        // With the status bar off, nothing stays at the top (user, 2026-11-19: its little left menu goes with it);
+        // Settings is in Apps (the YDesk Settings shortcut).
+        (void)wallpaper;
         if (statusBar) {
             statusBar->onTrayIcons = [&](std::vector<ydesk::TrayIcon> const& icons) { dock.UpdateTrayIcons(icons); };
             statusBar->onTrayActivate = [&](ydesk::TrayIcon const& icon) { return dock.RestoreNativeTray(icon); };

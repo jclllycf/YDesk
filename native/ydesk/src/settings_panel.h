@@ -409,7 +409,7 @@ private:
             Note(ToolText(L"App windows", L"应用窗口"), ToolText(L"Dock keeps window restore size and cycles through an app's windows. Minimize to tray is available on running apps' right-click menus.", L"Dock 保留窗口恢复尺寸，并按顺序切换应用窗口。运行中应用的右键菜单提供“缩小到托盘”。"), 106);
             break;
         case 3:
-            Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the full top bar. When off, the small left menu remains available.", L"显示完整顶部状态栏；关闭后仍保留左侧简易菜单。");
+            Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the bar at the top of the screen. When off, nothing is shown there; open Settings from Apps.", L"在屏幕顶部显示状态栏。关闭后顶部不显示任何内容；可从 Apps 打开设置。");
             Setting(L"statusbar.reserve", L"Reserve space for status bar", L"为状态栏预留空间", L"Keep maximized windows below the top bar.", L"让最大化窗口保持在顶部状态栏下方。");
             Setting(L"statusbar.tray", L"Show tray apps", L"显示托盘应用", L"Keep native application tray functions available in YDesk.", L"在 YDesk 中保留应用原有的托盘功能。");
             Action(ToolText(L"Arrange tray icons", L"整理托盘图标"), ToolText(L"Open the tray grid. Right-click icons to pin or unpin, and drag to reorder.", L"打开托盘网格，右键固定或取消固定图标，拖动调整顺序。"), [this] { if (onArrangeTray) onArrangeTray(); });
