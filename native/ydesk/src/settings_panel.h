@@ -501,7 +501,7 @@ private:
         }
         if (module >= 410) {
             ModuleBack();
-            Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"After you drag a window it keeps gliding a little and settles snapped to the screen edges and to other windows. Hold Alt when you release to skip snapping. Works from outside the apps (no injection); elevated windows are left alone. Snapping during the drag itself is not part of this.", L"拖动窗口松手后，窗口会继续滑行一小段并吸附到屏幕边缘和其他窗口。松手时按住 Alt 可跳过吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。拖动过程中的实时吸附不在此功能内。"), 150);
+            Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"Drag a window as usual; if you let go close to a screen edge it settles onto that edge. Nothing runs during the drag, so it never stutters, and the window does not glide on after release. Hold Alt when you release to skip snapping. Works from outside the apps (no injection); elevated windows are left alone.", L"照常拖动窗口；松手时如果靠近屏幕边缘，窗口会贴到该边缘。拖动过程中不做任何处理，所以不会卡顿；松手后窗口也不会继续滑行。松手时按住 Alt 可跳过吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。"), 150);
             Setting(L"windowarrange.enabled", L"Window arrangement", L"窗口排列", L"Glide and snap after dragging a window.", L"拖动窗口后滑行并吸附。");
             Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"Settle against the screen's work area and other windows (40 px).", L"贴靠屏幕工作区和其他窗口边缘（40 像素）。");
             Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");

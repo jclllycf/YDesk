@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 40; };
+    struct Options { bool snap = true; bool slide = false; int distance = 14; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -81,7 +81,7 @@ private:
         POINT cursor{}; GetCursorPos(&cursor); m_grab = {cursor.x - r.left, cursor.y - r.top}; m_startCursor = cursor;
         m_edges = m_options.snap ? CollectEdges(hwnd) : Edges{};
         m_samples.push_back({GetTickCount64(), r.left, r.top});
-        if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        // (Nothing is hooked or adjusted during the drag: the system moves the window smoothly by itself.)
     }
     void Track(HWND hwnd) {
         if (m_adjusting) return;  // our own correction raises this event again
@@ -112,19 +112,7 @@ private:
             if (GetMonitorInfoW(m, &mi)) { e->xs.push_back(mi.rcWork.left); e->xs.push_back(mi.rcWork.right); e->ys.push_back(mi.rcWork.top); e->ys.push_back(mi.rcWork.bottom); }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&e));
-        struct Ctx { HWND self; Edges* e; } ctx{window, &e};
-        EnumWindows([](HWND other, LPARAM p) -> BOOL {
-            auto* c = reinterpret_cast<Ctx*>(p);
-            if (other == c->self || !IsWindowVisible(other) || IsIconic(other)) return TRUE;
-            LONG_PTR ex = GetWindowLongPtrW(other, GWL_EXSTYLE);
-            if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
-            BOOL cloaked = FALSE; DwmGetWindowAttribute(other, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)); if (cloaked) return TRUE;
-            wchar_t cls[64]{}; GetClassNameW(other, cls, 64);
-            if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") || !_wcsicmp(cls, L"Shell_TrayWnd") || !_wcsicmp(cls, L"YDeskDock") || !_wcsicmp(cls, L"YDeskStatusBar")) return TRUE;
-            RECT r = Visible(other); if (r.right - r.left < 50 || r.bottom - r.top < 30) return TRUE;
-            c->e->xs.push_back(r.left); c->e->xs.push_back(r.right); c->e->ys.push_back(r.top); c->e->ys.push_back(r.bottom);
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
+        (void)window;  // only the edges of the screen's work area; other windows are not snapped to
         return e;
     }
     // `want` (a window rectangle) moved so that its visible edges sit on the nearest cached edges within `distance`.
@@ -160,18 +148,12 @@ private:
                     }
             }
         }
-        double speed = std::hypot(vx, vy);
-        if (speed < 100) vx = vy = 0;
-        speed = std::hypot(vx, vy);
-        double max = 7000; if (speed > max) { vx *= max / speed; vy *= max / speed; }
-        const double travel = 0.55;  // seconds of release speed that the window still travels (the glide)
-        POINT glide{static_cast<LONG>(vx * travel), static_cast<LONG>(vy * travel)};
-        RECT target = now; OffsetRect(&target, glide.x, glide.y);
-        target = Clamp(window, target);
+        (void)vx; (void)vy;  // no glide: the window stays where it was let go
+        RECT target = now;
         if (!noSnap && m_options.snap && !m_edges.xs.empty()) target = Magnet(window, target);
         if (target.left == now.left && target.top == now.top) return;
         double distance = std::hypot(static_cast<double>(target.left - now.left), static_cast<double>(target.top - now.top));
-        int duration = static_cast<int>(std::clamp(260.0 + distance * 0.7, 260.0, 950.0));
+        int duration = static_cast<int>(std::clamp(90.0 + distance * 3.0, 90.0, 180.0));  // a short settle onto the edge
         if (m_anim.joinable()) m_anim.join();
         m_anim = std::thread([this, window, now, target, duration] { Animate(window, now, target, duration); });
     }

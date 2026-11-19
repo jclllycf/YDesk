@@ -146,12 +146,14 @@ public:
     }
     void Tick() {  // the owner's timers
         ReadClock();
+        ReadApp(GetForegroundWindow());  // (a short-lived window - a capture overlay, Text Extractor - may have come and gone since the last focus event)
         AskInput(Job::Input);  // on the worker, and not while someone is typing
     }
     void PowerChanged() { ReadBattery(); }
     void ForegroundChanged(HWND front) {
         AskInput(Job::InputNow);
         ReadApp(front);
+        m_recheckAt = GetTickCount64() + 450;  // and once more when the focus has settled
     }
 
     // The wheel: +/- steps of 2 %.
@@ -308,8 +310,12 @@ private:
     }
 
     // The app in front, by its file description (as Task Manager names it).
+    ULONGLONG m_recheckAt = 0, m_lastFrontUntil = 0;
+    HWND m_lastFront = nullptr;
     void ReadApp(HWND front) {
         if (!front || IsOwn(front)) return;
+        if (front == m_lastFront && GetTickCount64() < m_lastFrontUntil) return;  // unchanged, read a moment ago
+        m_lastFront = front; m_lastFrontUntil = GetTickCount64() + 700;
         wchar_t cls[64]{};
         GetClassNameW(front, cls, 64);
         std::wstring name;
