@@ -88,6 +88,7 @@ private:
         std::function<void(int)> activate;
         float contentY = -1;
         bool adjustable = false;
+        std::wstring sw;  // a switch: the setting it flips (its knob turns into a lens while held)
     };
     static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62;
     static constexpr float kPad = 40;
@@ -112,6 +113,8 @@ private:
     float m_bodyTop = 120, m_bodyBottom = 600;
     float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
     int m_page = 0, m_focus = -1, m_pressed = -1, m_hover = -1;
+    bool m_maximized = false, m_animFrom = false;
+    std::wstring m_animSwitch, m_pressedSwitch;  // the switch whose knob springs across now / is held
     std::wstring m_capturing;  // setting id whose shortcut is being captured
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
     bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
@@ -184,6 +187,13 @@ private:
         m_width = w / m_scale - 2 * kPad; m_height = h / m_scale - 2 * kPad;
         LONG x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
         LONG y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+        if (m_maximized) {
+            // Maximized: the panel fills the work area (the transparent margin for the shadow lies outside it).
+            LONG margin = static_cast<LONG>(Px(kPad));
+            x = mi.rcWork.left - margin; y = mi.rcWork.top - margin;
+            w = mi.rcWork.right - mi.rcWork.left + 2 * margin; h = mi.rcWork.bottom - mi.rcWork.top + 2 * margin;
+            m_width = (w - 2 * margin) / m_scale; m_height = (h - 2 * margin) / m_scale;
+        }
         m_window = {x, y, x + w, y + h};
         SetWindowPos(m_hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
         m_root.Size({static_cast<float>(w), static_cast<float>(h)});
@@ -669,18 +679,18 @@ private:
         m_model.Set(id, value); m_error.clear(); Render();
     }
     // ---- drawing --------------------------------------------------------------------------------------------------
-    // The vocabulary of Start and Win+X: clear liquid glass for the panel; raised glass pieces (a top-lit gradient
-    // under the bright folder rim) for anything you press; hairlines between rows; words frosted and haloed, never
-    // boxed in dark cards. Sections are grouped lists, one raised piece of glass per group.
-    static constexpr float kSide = 214, kContentX = 244, kContentR = 28;
+    // As macOS System Settings (user, 2026-11-19, with a reference video): dark, calm panes; each section a rounded
+    // plate whose rows are split by hairlines; the coloured tile of every pane. The glass is YDesk's jelly glass: the
+    // window's own edge, the sidebar floating as a pane of glass, and the controls, whose knob turns into a clear lens
+    // while it is held and springs across when let go. The window buttons are Windows' (top right), as every app's.
+    static constexpr float kSide = 220, kContentX = 252, kContentR = 26;
     float ContentW() const { return m_width - kContentX - kContentR; }
-    // Frost inside a group, as inside Start's search field: what is behind blurs under the words (one brush, shared).
     wuc::CompositionBrush m_groupFrost{nullptr};
     wuc::CompositionBrush GroupFrost() {
         if (m_groupFrost) return m_groupFrost;
         auto const& c = m_gpu.Compositor();
         try {
-            auto brush = c.CreateEffectFactory(MakeGlassEffect(Px(16), 1.12f)).CreateBrush();
+            auto brush = c.CreateEffectFactory(MakeGlassEffect(Px(18), 1.15f)).CreateBrush();
             brush.SetSourceParameter(L"source", c.CreateBackdropBrush());
             m_groupFrost = brush;
         } catch (winrt::hresult_error const&) { m_groupFrost = c.CreateColorBrush(Argb(0)); }
@@ -693,7 +703,7 @@ private:
         v.Clip(c.CreateGeometricClip(shape)); v.Offset({Px(x), Px(y), 0}); v.Size({Px(w), Px(h)});
         root.Children().InsertAtTop(v);
     }
-    wuc::SpriteVisual Raised(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned top, unsigned bottom, bool rim = true) {
+    wuc::SpriteVisual Raised(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned top, unsigned bottom, bool rim = true, float rimOpacity = 0.85f) {
         auto const& c = m_gpu.Compositor();
         auto v = c.CreateSpriteVisual();
         v.Brush(TopLit(c, top, bottom));
@@ -703,7 +713,7 @@ private:
         if (rim) {
             FolderRim edge; edge.Make(c, Px(1));
             edge.Place(Px(x), Px(y), Px(w), Px(h), Px(r));
-            edge.visual.Opacity(0.85f);
+            edge.visual.Opacity(rimOpacity);
             root.Children().InsertAtTop(edge.visual);
         }
         return v;
@@ -729,27 +739,93 @@ private:
         default: return L"";
         }
     }
-    // A press target: its rect in panel DIPs (body targets carry their content y for scrolling into view).
-    void AddHit(float l, float t, float r, float b, std::function<void(int)> action, float contentY = -1, bool adjustable = false) {
-        m_hits.push_back({{l, t, r, b}, std::move(action), contentY, adjustable});
+    void AddHit(float l, float t, float r, float b, std::function<void(int)> action, float contentY = -1, bool adjustable = false, std::wstring sw = L"") {
+        m_hits.push_back({{l, t, r, b}, std::move(action), contentY, adjustable, std::move(sw)});
     }
-    void Switch(wuc::ContainerVisual const& root, float x, float y, bool on, bool focused) {
-        if (focused) Plate(root, x - 4, y - 4, 54, 36, 18, 0x33FFFFFF);
-        if (on) Raised(root, x, y, 46, 28, 14, 0xFF5AAEFF, 0xFF2D78EC, false);
-        else Raised(root, x, y, 46, 28, 14, static_cast<int>(m_hits.size()) == m_hover ? 0x46FFFFFF : 0x30FFFFFF, 0x14FFFFFF, true);
-        Plate(root, x + 3, y + 2, 40, 10, 5, on ? 0x38FFFFFF : 0x1CFFFFFF);  // the gloss on the track
-        Plate(root, on ? x + 20 : x + 2, y + 4, 24, 24, 12, 0x30000000);       // the knob's shadow
-        Raised(root, on ? x + 20 : x + 2, y + 2, 24, 24, 12, 0xFFFFFFFF, 0xFFE4EAF2, false);
+    // Windows' accent colour (as macOS uses the system accent), opaque.
+    static unsigned Accent() {
+        // The accent the user picked in Windows (HKCU DWM AccentColor, stored as ABGR); else macOS orange.
+        DWORD abgr = 0, size = sizeof(abgr);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"SoftwareMicrosoftWindowsDWM", L"AccentColor", RRF_RT_REG_DWORD, nullptr, &abgr, &size) == ERROR_SUCCESS)
+            return 0xFF000000 | ((abgr & 0xFF) << 16) | (abgr & 0xFF00) | ((abgr >> 16) & 0xFF);
+        return 0xFFFF9F0A;
     }
+    static unsigned Lighter(unsigned argb, float t) {
+        auto ch = [&](int shift) { unsigned v = (argb >> shift) & 0xFF; return static_cast<unsigned>(v + (255 - v) * t) << shift; };
+        return (argb & 0xFF000000) | ch(16) | ch(8) | ch(0);
+    }
+    static unsigned Darker(unsigned argb, float t) {
+        auto ch = [&](int shift) { unsigned v = (argb >> shift) & 0xFF; return static_cast<unsigned>(v * (1 - t)) << shift; };
+        return (argb & 0xFF000000) | ch(16) | ch(8) | ch(0);
+    }
+    // A switch, 50 x 28: an accent (or dark) track; the white knob is a short capsule. Held, the knob becomes a clear
+    // glass lens a size larger (the track shows through it); let go, it springs to its new side, squashing as it lands.
+    void Switch(wuc::ContainerVisual const& root, std::wstring const& id, float x, float y, bool on, bool focused, bool hot) {
+        if (focused) Plate(root, x - 4, y - 4, 58, 36, 18, 0x44FFFFFF);
+        unsigned accent = Accent();
+        if (on) Raised(root, x, y, 50, 28, 14, Lighter(accent, 0.12f), Darker(accent, 0.08f), false);
+        else Raised(root, x, y, 50, 28, 14, hot ? 0x48FFFFFF : 0x30FFFFFF, 0x12FFFFFF, true, 0.8f);
+        auto const& c = m_gpu.Compositor();
+        float kx = on ? x + 50 - 2 - 32 : x + 2, ky = y + 2;
+        if (m_pressedSwitch == id) {
+            // The lens: clear, a bright rim, a breath of light at the top; larger than the knob.
+            float lw = 44, lh = 34, lx = kx + 16 - lw / 2, ly = y + 14 - lh / 2;
+            Raised(root, lx, ly, lw, lh, lh / 2, 0x40FFFFFF, 0x08FFFFFF, true, 1.0f);
+            Plate(root, lx + 6, ly + 3, lw - 12, 7, 3.5f, 0x3CFFFFFF);
+            return;
+        }
+        Plate(root, kx, ky + 1.5f, 32, 24, 12, 0x38000000);  // the knob's shadow
+        auto knob = Raised(root, kx, ky, 32, 24, 12, 0xFFFFFFFF, 0xFFE6EBF2, false);
+        if (m_animSwitch == id) {
+            // From where it was to where it belongs: a spring (a little overshoot), with a squash as it travels.
+            float fromX = m_animFrom ? x + 50 - 2 - 32 : x + 2;
+            knob.Offset({Px(fromX), Px(ky), 0});
+            auto spring = c.CreateSpringVector3Animation();
+            spring.FinalValue(winrt::box_value(winrt::Windows::Foundation::Numerics::float3{Px(kx), Px(ky), 0}).as<winrt::Windows::Foundation::IReference<winrt::Windows::Foundation::Numerics::float3>>());
+            spring.DampingRatio(0.58f);
+            spring.Period(std::chrono::milliseconds(42));
+            knob.StartAnimation(L"Offset", spring);
+            auto squash = c.CreateVector3KeyFrameAnimation();
+            squash.InsertKeyFrame(0.0f, {1, 1, 1});
+            squash.InsertKeyFrame(0.35f, {1.22f, 0.86f, 1});
+            squash.InsertKeyFrame(1.0f, {1, 1, 1});
+            squash.Duration(std::chrono::milliseconds(300));
+            knob.CenterPoint({Px(16), Px(12), 0});
+            knob.StartAnimation(L"Scale", squash);
+        }
+    }
+    // A pop-up button / push button: a raised piece of glass with its words (and chevrons or an arrow).
     void Chip(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, bool focused, wchar_t const* glyph = nullptr, bool accent = false) {
-        if (focused) Plate(root, x - 3, y - 3, w + 6, 36, 18, 0x40FFFFFF);
-        if (accent) Raised(root, x, y, w, 30, 15, 0xFF5AAEFF, 0xFF2D78EC, false);
-        else Raised(root, x, y, w, 30, 15, static_cast<int>(m_hits.size()) == m_hover ? 0x48FFFFFF : 0x30FFFFFF, 0x12FFFFFF, true);
+        bool hot = static_cast<int>(m_hits.size()) == m_hover;
+        if (focused) Plate(root, x - 3, y - 3, w + 6, 34, 10, 0x44FFFFFF);
+        if (accent) { unsigned a = Accent(); Raised(root, x, y, w, 28, 8, Lighter(a, hot ? 0.22f : 0.12f), Darker(a, 0.06f), true, 0.6f); }
+        else Raised(root, x, y, w, 28, 8, hot ? 0x3AFFFFFF : 0x26FFFFFF, hot ? 0x1EFFFFFF : 0x12FFFFFF, true, 0.7f);
         float textW = Measure(text, 400, 12.5f).width, glyphW = glyph ? 16.0f : 0.0f;
         float tx = x + (w - textW - glyphW) / 2;
-        Text(root, text, tx, y + 6, textW + 4, 20, 12.5f, 1, accent);
-        if (glyph) Text(root, glyph, tx + textW + 4, y + 9, 14, 14, 9.5f, 0.8f, false, L"Segoe Fluent Icons");
+        Text(root, text, tx, y + 5, textW + 4, 20, 12.5f, 1, accent);
+        if (glyph) Text(root, glyph, tx + textW + 5, y + 9, 12, 12, 9, 0.75f, false, L"Segoe Fluent Icons");
     }
+    // Minimize, maximize / restore, close: Windows' buttons, Windows' glyphs, top right as in every app.
+    void CaptionButtons() {
+        float W = m_width;
+        struct Button { wchar_t const* glyph; std::function<void(int)> action; bool close; };
+        Button buttons[3] = {{L"\xE921", [this](int) { ShowWindow(m_hwnd, SW_MINIMIZE); }, false},
+                             {m_maximized ? L"\xE923" : L"\xE922", [this](int) { ToggleMaximized(); }, false},
+                             {L"\xE8BB", [this](int) { RequestClose(); }, true}};
+        float bw = 46, bh = 34, x0 = W - 16 - 3 * bw, y0 = 10;
+        for (int i = 0; i < 3; ++i) {
+            float x = x0 + i * bw;
+            int index = static_cast<int>(m_hits.size());
+            bool hot = index == m_hover || index == m_focus;
+            if (hot) {
+                if (buttons[i].close) Raised(m_content, x + 2, y0, bw - 4, bh, 9, 0xFFE0473A, 0xFFC42B1C, false);
+                else Raised(m_content, x + 2, y0, bw - 4, bh, 9, 0x2CFFFFFF, 0x14FFFFFF, true, 0.6f);
+            }
+            Text(m_content, buttons[i].glyph, x + bw / 2 - 5.5f, y0 + 11, 12, 12, 10, hot ? 1.0f : 0.85f, false, L"Segoe Fluent Icons");
+            AddHit(x + 2, y0, x + bw - 2, y0 + bh, buttons[i].action);
+        }
+    }
+    void ToggleMaximized() { m_maximized = !m_maximized; Place(); Render(); }
 
     void Render() {
         if (!m_hwnd || !m_glass || m_rendering) return;
@@ -759,49 +835,30 @@ private:
         float W = m_width, H = m_height, cx = kContentX, cw = ContentW();
         int navPage = m_page >= 100 ? 4 : std::min(m_page, 4);
 
-        // ---- sidebar (as macOS System Settings): a frosted glass column inset in the panel; the window buttons, the
-        // app, then the pages, each with its coloured glass tile.
-        Frosted(m_content, 10, 10, kSide + 4, H - 20, 22);
-        Raised(m_content, 10, 10, kSide + 4, H - 20, 22, 0x1EFFFFFF, 0x08FFFFFF, true);
-        {
-            // Window buttons: close (red glass) and minimize (amber glass); zoom has nothing to do here, so it is shown
-            // as a clear dot, as macOS shows an unavailable one.
-            struct Light { unsigned top, bottom; wchar_t const* glyph; std::function<void(int)> action; };
-            Light lights[3] = {{0xFFFF7B72, 0xFFE5453B, L"\xE711", [this](int) { RequestClose(); }},
-                               {0xFFFFD36A, 0xFFE8A517, L"\xE921", [this](int) { ShowWindow(m_hwnd, SW_MINIMIZE); }},
-                               {0x36FFFFFF, 0x14FFFFFF, nullptr, {}}};
-            for (int i = 0; i < 3; ++i) {
-                float lx = 30.0f + i * 22, ly = 28;
-                int index = static_cast<int>(m_hits.size());
-                bool hot = lights[i].action && (index == m_hover || index == m_focus);
-                if (index == m_focus && lights[i].action) Plate(m_content, lx - 3, ly - 3, 20, 20, 10, 0x50FFFFFF);
-                Raised(m_content, lx, ly, 14, 14, 7, lights[i].top, lights[i].bottom, false);
-                Plate(m_content, lx + 3, ly + 1.5f, 8, 4, 2, 0x55FFFFFF);  // the gloss
-                if (hot && lights[i].glyph) Text(m_content, lights[i].glyph, lx + 3, ly + 2.5f, 10, 10, 7, 0.75f, false, L"Segoe Fluent Icons");
-                if (lights[i].action) AddHit(lx - 4, ly - 4, lx + 18, ly + 18, lights[i].action);
-            }
-        }
-        Text(m_content, L"YDesk", 30, 58, kSide - 40, 26, 19, 1, true);
-        Text(m_content, ToolText(L"Settings", L"设置"), 30, 84, kSide - 40, 20, 12, 0.62f);
+
+        // ---- the sidebar: a pane of glass floating inside the window.
+        Frosted(m_content, 10, 10, kSide, H - 20, 22);
+        Raised(m_content, 10, 10, kSide, H - 20, 22, 0x26FFFFFF, 0x0CFFFFFF, true, 0.9f);
+        Text(m_content, L"YDesk", 30, 26, kSide - 40, 28, 20, 1, true);
+        Text(m_content, ToolText(L"Settings", L"设置"), 30, 54, kSide - 40, 20, 12, 0.6f);
         struct Tile { unsigned top, bottom; };
         static Tile const kTile[5] = {{0xFFA9AEB8, 0xFF6E737D}, {0xFF8E8BFF, 0xFF5A4FE0}, {0xFF52A8FF, 0xFF1A6FE8}, {0xFF52D3E8, 0xFF1D9DB8}, {0xFFFFB84D, 0xFFF08A12}};
         static wchar_t const* const kGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
         for (int i = 0; i < 5; ++i) {
-            float y = 120.0f + i * 40;
+            float y = 92.0f + i * 40;
             bool current = i == navPage;
             int index = static_cast<int>(m_hits.size());
-            if (current) {
-                Raised(m_content, 18, y, kSide - 18, 34, 11, 0xC04C9BFF, 0xB02F79EC, false);  // the selection: accent glass
-                Plate(m_content, 19, y + 1, kSide - 20, 12, 10, 0x22FFFFFF);
-            } else if (index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 18, 34, 11, index == m_focus ? 0x2AFFFFFF : 0x18FFFFFF);
+            if (current) Raised(m_content, 18, y, kSide - 16, 34, 10, 0x40FFFFFF, 0x1CFFFFFF, true, 0.9f);
+            else if (index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 16, 34, 10, index == m_focus ? 0x28FFFFFF : 0x16FFFFFF);
             Raised(m_content, 26, y + 6, 22, 22, 6.5f, kTile[i].top, kTile[i].bottom, false);
             Plate(m_content, 27, y + 7, 20, 8, 5, 0x30FFFFFF);
             Text(m_content, kGlyph[i], 30, y + 9.5f, 14, 14, 11.5f, 1, false, L"Segoe Fluent Icons");
             Text(m_content, PageName(i), 58, y + 7, kSide - 64, 22, 13.5f, 1, current);
-            AddHit(18, y, kSide, y + 34, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
+            AddHit(18, y, kSide + 2, y + 34, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
         }
 
-        // ---- the toolbar: the pane's name (and on a tool's page, the way back to Tools).
+        // ---- the toolbar: back (on a tool's page) and the pane's name; Windows' buttons at the right.
+        CaptionButtons();
         Rows();
         size_t first = 0;
         std::wstring title = PageName(navPage), intro = m_page >= 100 ? L"" : PageIntro(m_page);
@@ -809,43 +866,44 @@ private:
         float tx = cx;
         if (m_page >= 100) {
             int index = static_cast<int>(m_hits.size());
-            if (index == m_focus) Plate(m_content, cx - 3, 19, 36, 36, 18, 0x40FFFFFF);
-            Raised(m_content, cx, 22, 30, 30, 15, index == m_hover ? 0x40FFFFFF : 0x2CFFFFFF, 0x10FFFFFF, true);
-            Text(m_content, L"\xE76B", cx + 9, 30, 14, 14, 10.5f, 0.95f, false, L"Segoe Fluent Icons");
-            AddHit(cx, 22, cx + 30, 52, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
+            bool hot = index == m_hover || index == m_focus;
+            Raised(m_content, cx, 14, 30, 30, 15, hot ? 0x40FFFFFF : 0x26FFFFFF, 0x10FFFFFF, true, 0.8f);
+            Text(m_content, L"\xE76B", cx + 9, 22, 14, 14, 10.5f, 0.95f, false, L"Segoe Fluent Icons");
+            AddHit(cx, 14, cx + 30, 44, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
             tx += 42;
         }
-        Text(m_content, title, tx, 25, cw - (tx - cx), 26, 16, 1, true);
+        Text(m_content, title, tx, 17, cw - (tx - cx) - 150, 26, 16, 1, true);
 
-        // ---- the hero: the pane's tile, name and what it is for, on its own piece of glass (as macOS opens a pane).
-        float hy = 68;
+        // ---- the pane's header: its tile, name and what it is for (as a macOS pane opens).
+        float hy = 60;
         {
-            float textW = cw - 32 - 64 - 16;
-            float ih = intro.empty() ? 0 : std::min(Measure(intro, textW, 12.5f).height, 132.0f);
-            float hh = std::max(92.0f, 18 + 26 + (ih > 0 ? 4 + ih : 0) + 18);
+            float textW = cw - 32 - 60 - 12;
+            float ih = intro.empty() ? 0 : std::min(Measure(intro, textW, 12.5f).height, 120.0f);
+            float hh = std::max(84.0f, 16 + 26 + (ih > 0 ? 3 + ih : 0) + 16);
             Frosted(m_content, cx, hy, cw, hh, 18);
-            Raised(m_content, cx, hy, cw, hh, 18, 0x2AFFFFFF, 0x0EFFFFFF, true);
-            Raised(m_content, cx + 18, hy + (hh - 56) / 2, 56, 56, 15, kTile[navPage].top, kTile[navPage].bottom, false);
-            Plate(m_content, cx + 20, hy + (hh - 56) / 2 + 2, 52, 22, 12, 0x30FFFFFF);
-            Text(m_content, kGlyph[navPage], cx + 18 + 16, hy + (hh - 56) / 2 + 16, 26, 26, 22, 1, false, L"Segoe Fluent Icons");
-            float ty = hy + (hh - 26 - (ih > 0 ? 4 + ih : 0)) / 2;
-            Text(m_content, title, cx + 92, ty, textW, 28, 18, 1, true);
-            if (ih > 0) Text(m_content, intro, cx + 92, ty + 30, textW, ih + 4, 12.5f, 0.78f);
+            Raised(m_content, cx, hy, cw, hh, 18, 0x2CFFFFFF, 0x0EFFFFFF, true, 0.9f);
+            float iy = hy + (hh - 52) / 2;
+            Raised(m_content, cx + 16, iy, 52, 52, 13, kTile[navPage].top, kTile[navPage].bottom, false);
+            Plate(m_content, cx + 18, iy + 2, 48, 20, 11, 0x30FFFFFF);
+            Text(m_content, kGlyph[navPage], cx + 16 + 14, iy + 14, 26, 26, 21, 1, false, L"Segoe Fluent Icons");
+            float ty = hy + (hh - 26 - (ih > 0 ? 3 + ih : 0)) / 2;
+            Text(m_content, title, cx + 84, ty, textW, 28, 18, 1, true);
+            if (ih > 0) Text(m_content, intro, cx + 84, ty + 29, textW, ih + 4, 12.5f, 0.78f);
             hy += hh;
         }
         bool bar = m_model.Dirty() || m_restartPending || !m_error.empty();
-        m_bodyTop = hy + 16;
-        m_bodyBottom = H - (bar ? 78 : 18);
+        m_bodyTop = hy + 14;
+        m_bodyBottom = H - (bar ? 74 : 14);
 
-        // ---- body: lay out first (a group's glass goes under its rows), then draw what is in view.
+        // ---- body: lay out first (a group's plate goes under its rows), then draw what is in view.
         struct Slot { size_t row; float y, h; int group; };
         std::vector<Slot> slots;
-        std::vector<std::pair<float, float>> groups;  // y, height
+        std::vector<std::pair<float, float>> groups;
         auto grouped = [](RowKind k) { return k == RowKind::Setting || k == RowKind::Action || k == RowKind::Module || k == RowKind::Group || k == RowKind::Tool; };
         auto controlWidth = [&](Row const& row) -> float {
-            if (row.kind == RowKind::Module) return row.id == L"awake" ? 30 : 46 + 34;
-            if (row.kind == RowKind::Setting) return IsToggle(row.id) ? 46 : std::clamp(Measure(ValueLabel(row.id), 300, 12.5f).width + 34, 92.0f, 200.0f);
-            return 120;
+            if (row.kind == RowKind::Module) return row.id == L"awake" ? 24 : 50 + 30;
+            if (row.kind == RowKind::Setting) return IsToggle(row.id) ? 50 : std::clamp(Measure(ValueLabel(row.id), 300, 12.5f).width + 40, 96.0f, 210.0f);
+            return 112;
         };
         float y = 0;
         int group = -1;
@@ -854,20 +912,20 @@ private:
             if (grouped(row.kind)) {
                 if (group < 0) { groups.push_back({y, 0}); group = static_cast<int>(groups.size()) - 1; }
                 float textW = cw - 32 - controlWidth(row) - 16;
-                float th = Measure(row.title, textW, 13.5f, true).height, dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
-                float h = std::max(56.0f, 13 + th + (dh > 0 ? 3 + dh : 0) + 13);
+                float th = Measure(row.title, textW, 13.5f).height, dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
+                float h = std::max(52.0f, 12 + th + (dh > 0 ? 2 + dh : 0) + 12);
                 slots.push_back({i, y, h, group});
                 y += h;
                 groups[group].second = y - groups[group].first;
                 continue;
             }
-            if (group >= 0) { y += 14; group = -1; }
+            if (group >= 0) { y += 12; group = -1; }
             if (row.kind == RowKind::Header) {
-                if (y > 0) y += 8;
-                slots.push_back({i, y, 30, -1});
-                y += 30;
-            } else {  // a note: a footnote on the glass
-                float th = Measure(row.title, cw - 16, 12.5f, true).height, dh = Measure(row.detail, cw - 16, 11.5f).height;
+                if (y > 0) y += 10;
+                slots.push_back({i, y, 28, -1});
+                y += 28;
+            } else {
+                float th = Measure(row.title, cw - 24, 12.5f, true).height, dh = Measure(row.detail, cw - 24, 11.5f).height;
                 float h = 4 + th + (dh > 0 ? 2 + dh : 0) + 12;
                 slots.push_back({i, y, h, -1});
                 y += h;
@@ -878,97 +936,94 @@ private:
         m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - bodyH));
         m_body.Offset({Px(cx - 6), Px(m_bodyTop), 0}); m_body.Size({Px(cw + 12), Px(bodyH)});
         m_body.Clip(m_gpu.Compositor().CreateInsetClip()); m_content.Children().InsertAtTop(m_body);
-        float ox = 6;  // the body is 6 wider on each side so focus rings are not cut
+        float ox = 6;
         auto inView = [&](float top, float h) { return top + h > m_scroll && top < m_scroll + bodyH; };
         for (auto const& g : groups)
-            if (inView(g.first, g.second)) { Frosted(m_body, ox, g.first - m_scroll, cw, g.second, 20); Raised(m_body, ox, g.first - m_scroll, cw, g.second, 20, 0x26FFFFFF, 0x0EFFFFFF, true); }
+            if (inView(g.first, g.second)) { Frosted(m_body, ox, g.first - m_scroll, cw, g.second, 18); Raised(m_body, ox, g.first - m_scroll, cw, g.second, 18, 0x26FFFFFF, 0x0CFFFFFF, true, 0.85f); }
         int lastGroup = -1;
         for (auto const& s : slots) {
             auto const& row = m_rows[s.row];
             bool visible = inView(s.y, s.h);
-            float at = s.y - m_scroll;  // body coordinates
-            float panelY = m_bodyTop + at;  // panel coordinates, for presses
+            float at = s.y - m_scroll, panelY = m_bodyTop + at;
             if (s.group < 0) {
                 if (!visible) continue;
-                if (row.kind == RowKind::Header) Text(m_body, row.title, ox + 14, at + 8, cw - 28, 22, 12, 0.66f, true);
+                if (row.kind == RowKind::Header) Text(m_body, row.title, ox + 12, at + 8, cw - 24, 20, 12, 0.55f, true);
                 else {
-                    float th = Measure(row.title, cw - 16, 12.5f, true).height;
-                    Text(m_body, row.title, ox + 8, at + 4, cw - 16, th + 4, 12.5f, 0.9f, true);
-                    if (!row.detail.empty()) Text(m_body, row.detail, ox + 8, at + 4 + th + 2, cw - 16, s.h - th - 8, 11.5f, 0.66f);
+                    float th = Measure(row.title, cw - 24, 12.5f, true).height;
+                    Text(m_body, row.title, ox + 12, at + 4, cw - 24, th + 4, 12.5f, 0.85f, true);
+                    if (!row.detail.empty()) Text(m_body, row.detail, ox + 12, at + 4 + th + 2, cw - 24, s.h - th - 8, 11.5f, 0.55f);
                 }
                 continue;
             }
             float controlW = controlWidth(row), textW = cw - 32 - controlW - 16;
             if (visible) {
-                if (s.group == lastGroup) Plate(m_body, ox + 16, at, cw - 16, 1, 0.5f, 0x22FFFFFF);
-                float th = Measure(row.title, textW, 13.5f, true).height;
-                float dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
-                float ty = at + (s.h - th - (dh > 0 ? 3 + dh : 0)) / 2;
-                Text(m_body, row.title, ox + 16, ty, textW, th + 4, 13.5f, 1, true);
-                if (dh > 0) Text(m_body, row.detail, ox + 16, ty + th + 3, textW, dh + 4, 11.5f, 0.68f);
+                if (s.group == lastGroup) Plate(m_body, ox + 16, at, cw - 32, 1, 0.5f, 0x26FFFFFF);
+                float th = Measure(row.title, textW, 13.5f).height, dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
+                float ty = at + (s.h - th - (dh > 0 ? 2 + dh : 0)) / 2;
+                Text(m_body, row.title, ox + 16, ty, textW, th + 4, 13.5f, 1);
+                if (dh > 0) Text(m_body, row.detail, ox + 16, ty + th + 2, textW, dh + 4, 11.5f, 0.72f);
             }
             lastGroup = s.group;
             float right = ox + cw - 16, mid = at + s.h / 2;
-            auto chipHit = [&](float x, float w, std::function<void(int)> action, bool adjustable) {
-                AddHit(cx - 6 + x, panelY + s.h / 2 - 15, cx - 6 + x + w, panelY + s.h / 2 + 15, std::move(action), s.y, adjustable);
+            auto controlHit = [&](float x, float w, std::function<void(int)> action, bool adjustable, std::wstring sw = L"") {
+                AddHit(cx - 6 + x, panelY + s.h / 2 - 15, cx - 6 + x + w, panelY + s.h / 2 + 15, std::move(action), s.y, adjustable, std::move(sw));
+            };
+            auto switchFor = [&](std::wstring const& id, float x) {
+                int index = static_cast<int>(m_hits.size());
+                if (visible) Switch(m_body, id, x, mid - 14, m_model.Value(id) != L"0", index == m_focus, index == m_hover);
+                controlHit(x, 50, [this, id](int d) { m_animSwitch = id; m_animFrom = m_model.Value(id) != L"0"; Change(id, d); }, true, id);
             };
             if (row.kind == RowKind::Setting && IsToggle(row.id)) {
-                auto id = row.id;
-                if (visible) Switch(m_body, right - 46, mid - 14, m_model.Value(id) != L"0", static_cast<int>(m_hits.size()) == m_focus);
-                chipHit(right - 46, 46, [this, id](int d) { Change(id, d); }, true);
+                switchFor(row.id, right - 50);
             } else if (row.kind == RowKind::Setting) {
                 auto id = row.id;
-                if (visible) Chip(m_body, ValueLabel(id), right - controlW, mid - 15, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE8CB");
-                chipHit(right - controlW, controlW, [this, id](int d) { Change(id, d); }, true);
+                if (visible) Chip(m_body, ValueLabel(id), right - controlW, mid - 14, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE8CB");
+                controlHit(right - controlW, controlW, [this, id](int d) { Change(id, d); }, true);
             } else if (row.kind == RowKind::Module) {
                 auto action = row.action;
-                bool hasSwitch = row.id != L"awake";
-                if (hasSwitch) {
-                    auto id = row.id + L".enabled";
-                    if (visible) Switch(m_body, right - 46 - 34, mid - 14, m_model.Value(id) != L"0", static_cast<int>(m_hits.size()) == m_focus);
-                    chipHit(right - 46 - 34, 46, [this, id](int d) { Change(id, d); }, true);
-                }
+                if (row.id != L"awake") switchFor(row.id + L".enabled", right - 50 - 26);
                 int index = static_cast<int>(m_hits.size());
                 if (visible) {
-                    if (index == m_focus || index == m_hover) Plate(m_body, ox + 4, at + 4, cw - 8, s.h - 8, 14, index == m_focus ? 0x22FFFFFF : 0x12FFFFFF);
-                    Text(m_body, L"\xE76C", right - 14, mid - 7, 14, 14, 10, 0.7f, false, L"Segoe Fluent Icons");
+                    if (index == m_focus || index == m_hover) Plate(m_body, ox + 3, at + 3, cw - 6, s.h - 6, 11, index == m_focus ? 0x1EFFFFFF : 0x10FFFFFF);
+                    Text(m_body, L"\xE76C", right - 11, mid - 6, 12, 12, 9.5f, 0.55f, false, L"Segoe Fluent Icons");
                 }
                 AddHit(cx - 6 + ox, panelY, cx - 6 + ox + cw, panelY + s.h, [action](int) { action(); }, s.y);
-            } else {  // an action
+            } else {
                 auto action = row.action;
                 std::wstring label = row.id.starts_with(L"button:") ? row.id.substr(7) : row.id == L"browser-wheel" ?
                     (m_wheelState == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用")) : ToolText(L"Open", L"打开");
-                if (visible) Chip(m_body, label, right - controlW, mid - 15, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE76C");
-                chipHit(right - controlW, controlW, [action](int) { action(); }, false);
+                if (visible) Chip(m_body, label, right - controlW, mid - 14, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE76C");
+                controlHit(right - controlW, controlW, [action](int) { action(); }, false);
             }
         }
         if (m_contentHeight > bodyH) {
             float thumb = std::max(28.0f, bodyH * bodyH / m_contentHeight);
-            Plate(m_content, W - 12, m_bodyTop + (bodyH - thumb) * m_scroll / (m_contentHeight - bodyH), 3, thumb, 1.5f, 0x66FFFFFF);
+            Plate(m_content, W - 10, m_bodyTop + (bodyH - thumb) * m_scroll / (m_contentHeight - bodyH), 3, thumb, 1.5f, 0x55FFFFFF);
         }
 
-        // ---- the changes bar: only while there is something to apply (or a restart to make).
+        // ---- the changes bar, only while there is something to apply (or a restart to make).
         if (bar) {
-            float by = H - 66, bw = cw;
+            float by = H - 62, bw = cw;
             Frosted(m_content, cx, by, bw, 48, 24);
-            Raised(m_content, cx, by, bw, 48, 24, 0x34FFFFFF, 0x14FFFFFF, true);
+            Raised(m_content, cx, by, bw, 48, 24, 0x34FFFFFF, 0x14FFFFFF, true, 0.9f);
             std::wstring status = !m_error.empty() ? m_error : m_restartPending && !m_model.Dirty() ? ToolText(L"Saved. Restart YDesk to apply the rest.", L"已保存。重启 YDesk 以应用其余更改。") :
                 m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some need a restart", L"有未保存的更改 · 部分需要重启") : ToolText(L"Unsaved changes", L"有未保存的更改");
-            Text(m_content, status, cx + 20, by + 14, bw - 300, 22, 12.5f, 0.95f);
-            float x = cx + bw - 10;
+            Text(m_content, status, cx + 18, by + 14, bw - 300, 22, 12.5f, 0.92f);
+            float x = cx + bw - 12;
             if (m_model.Dirty()) {
-                float aw = 92; x -= aw;
-                Chip(m_content, ToolText(L"Apply", L"应用"), x, by + 9, aw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
-                AddHit(x, by + 9, x + aw, by + 39, [this](int) { Apply(); });
-                float dw = 92; x -= dw + 8;
-                Chip(m_content, ToolText(L"Discard", L"撤销"), x, by + 9, dw, static_cast<int>(m_hits.size()) == m_focus);
-                AddHit(x, by + 9, x + dw, by + 39, [this](int) { m_model.Discard(); m_error.clear(); Render(); });
+                float aw = 90; x -= aw;
+                Chip(m_content, ToolText(L"Apply", L"应用"), x, by + 10, aw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
+                AddHit(x, by + 10, x + aw, by + 38, [this](int) { Apply(); });
+                float dw = 90; x -= dw + 8;
+                Chip(m_content, ToolText(L"Discard", L"撤销"), x, by + 10, dw, static_cast<int>(m_hits.size()) == m_focus);
+                AddHit(x, by + 10, x + dw, by + 38, [this](int) { m_model.Discard(); m_error.clear(); Render(); });
             } else if (m_restartPending) {
                 float rw = 128; x -= rw;
-                Chip(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), x, by + 9, rw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
-                AddHit(x, by + 9, x + rw, by + 39, [this](int) { if (ConfirmDraft() && onRestart) onRestart(); });
+                Chip(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), x, by + 10, rw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
+                AddHit(x, by + 10, x + rw, by + 38, [this](int) { if (ConfirmDraft() && onRestart) onRestart(); });
             }
         }
+        m_animSwitch.clear();
         if (m_focus >= static_cast<int>(m_hits.size())) m_focus = -1;
     }
     bool Apply() {
@@ -1097,12 +1152,15 @@ private:
         case WM_DISPLAYCHANGE: if (m_shown && !m_placing) { Place(); Render(); } return 0;
         case WM_LBUTTONDOWN:
             m_pressed = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad);
-            if (m_pressed >= 0) { m_focus = m_pressed; SetCapture(hwnd); Render(); } return 0;
+            if (m_pressed >= 0) { m_focus = m_pressed; m_pressedSwitch = m_hits[m_pressed].sw; SetCapture(hwnd); Render(); } return 0;
         case WM_LBUTTONUP: {
             int hit = HitAt(GET_X_LPARAM(lp) / m_scale - kPad, GET_Y_LPARAM(lp) / m_scale - kPad), pressed = m_pressed;
-            m_pressed = -1; if (GetCapture() == hwnd) ReleaseCapture(); if (hit == pressed) Activate(hit); return 0;
+            m_pressed = -1; if (GetCapture() == hwnd) ReleaseCapture();
+            bool held = !m_pressedSwitch.empty(); m_pressedSwitch.clear();
+            if (hit == pressed) Activate(hit); else if (held) Render();
+            return 0;
         }
-        case WM_CAPTURECHANGED: m_pressed = -1; return 0;
+        case WM_CAPTURECHANGED: m_pressed = -1; if (!m_pressedSwitch.empty()) { m_pressedSwitch.clear(); Render(); } return 0;
         case WM_MOUSEWHEEL: m_scroll -= GET_WHEEL_DELTA_WPARAM(wp) / 120.0f * 80; Render(); return 0;
         case WM_SYSKEYDOWN:
             if (!m_capturing.empty()) { CaptureKey(static_cast<UINT>(wp)); return 0; }
