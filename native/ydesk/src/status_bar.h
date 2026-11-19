@@ -65,6 +65,8 @@ class StatusBar {
 public:
     static constexpr wchar_t kClassName[] = L"YDeskStatusBar";
     std::function<void()> onApps;  // the Apps launcher
+    std::function<void(int, bool)> onVolumeChanged;  // percent, muted: after the first reading, every change
+    bool m_volumeSeen = false;
     std::function<void()> onSettings;
     std::function<void(std::vector<TrayIcon> const&)> onTrayIcons;
     std::function<bool(TrayIcon const&)> onTrayActivate;
@@ -898,6 +900,10 @@ private:
                 m_centre->OnStatus(part);
                 m_calendar->OnStatus(part);
                 m_clipboard->OnStatus(part);
+                if (part == StatusPart::Volume) {  // a change of the system volume (this wheel, the keys, the panel): the glass indicator
+                    int percent = -1; bool muted = false;
+                    if (VolumeNow(percent, muted)) { if (m_volumeSeen && onVolumeChanged) onVolumeChanged(percent, muted); m_volumeSeen = true; }
+                }
                 if (part >= StatusPart::Clock && part <= StatusPart::App) Rebuild();
                 return 0;
             }

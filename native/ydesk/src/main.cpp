@@ -13,7 +13,7 @@
 #include "native_desktop.h"
 #include "recovery.h"
 #include "toolkit.h"
-#include "volume_osd.h"
+#include "glass_osd.h"
 #include "start_panel.h"
 #include "status_bar.h"
 #include "native_panel_skin.h"
@@ -482,13 +482,12 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
-        ydesk::VolumeOsd volumeOsd(instance);
-        dock.onVolumeStep = [&](int steps) {
-            if (!statusBar) return;
-            statusBar->StepVolume(steps);
-            int percent = -1; bool muted = false;
-            if (statusBar->VolumeNow(percent, muted)) volumeOsd.Show(percent, muted);
-        };
+        // Volume and brightness indicator, in the Dock's glass (glass_osd.h): after any change of the system volume
+        // (this wheel, the keyboard keys, a panel slider) and of the built-in screen's brightness.
+        ydesk::GlassOsd levelOsd(gpu, wallpaper, instance);
+        levelOsd.WatchBrightness();
+        if (statusBar) statusBar->onVolumeChanged = [&](int percent, bool muted) { levelOsd.Show(ydesk::GlassOsd::Kind::Volume, percent, muted); };
+        dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
         dock.onWinKey = [&](unsigned key) {
             if (statusBar && key == 'B') statusBar->OpenTray();
             else if (key == 'V' && ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"advanced-paste");
