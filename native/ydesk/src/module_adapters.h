@@ -260,6 +260,7 @@ public:
             WindowArrangement::Options o;
             o.snap = r(L"windowarrange", L"snap", L"1") == L"1";
             o.slide = r(L"windowarrange", L"slide", L"1") == L"1";
+            int resist = _wtoi(r(L"windowarrange", L"resist", L"60").c_str()); o.resist = resist >= 0 && resist <= 200 ? resist : 60;
             int slow = _wtoi(r(L"windowarrange", L"slowdown", L"20").c_str()); o.slowdown = slow >= 5 && slow <= 60 ? slow : 20;
             int d = _wtoi(r(L"windowarrange", L"distance", L"25").c_str()); o.distance = d >= 4 && d <= 80 ? d : 25;
             return o;

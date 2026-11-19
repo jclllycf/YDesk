@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; };
+    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -77,18 +77,48 @@ private:
         m_options = m_read ? m_read() : Options{};
         if (!m_options.snap && !m_options.slide) return;
         RECT r{}; GetWindowRect(hwnd, &r);
-        m_window = hwnd; m_startRect = r;
+        m_window = hwnd; m_startRect = r; m_startVisible = Visible(hwnd);
         POINT cursor{}; GetCursorPos(&cursor); m_grab = {cursor.x - r.left, cursor.y - r.top}; m_startCursor = cursor;
         m_edges = m_options.snap ? CollectEdges(hwnd) : Edges{};
         m_samples.push_back({GetTickCount64(), r.left, r.top});
         // The drag is only watched (the position is noted a few times a second); the window is never corrected
         // during it, so the system moves it smoothly. The release does the rest (glide, edge catch).
-        if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        DWORD pid = 0, tid = GetWindowThreadProcessId(hwnd, &pid);  // only this window's thread: nothing else is watched
+        if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
+    // While dragging: note the position (for the release speed) and, at the outer edges of the screen, a resistance: the
+    // window is held on the edge of the work area (the bottom of the status bar is the top edge) until the pointer has pulled
+    // it `resist` pixels past it, and only then comes away to the outside. Away from the edges nothing is touched.
     void Track(HWND hwnd) {
+        if (m_adjusting) return;
         RECT r{}; GetWindowRect(hwnd, &r);
-        m_samples.push_back({GetTickCount64(), r.left, r.top});
+        POINT cursor{}; GetCursorPos(&cursor);
+        RECT raw{cursor.x - m_grab.x, cursor.y - m_grab.y, cursor.x - m_grab.x + (r.right - r.left), cursor.y - m_grab.y + (r.bottom - r.top)};
+        m_samples.push_back({GetTickCount64(), raw.left, raw.top});  // (the raw position: where the pointer takes it, not where we hold it)
         if (m_samples.size() > 12) m_samples.erase(m_samples.begin(), m_samples.begin() + 6);
+        if (!m_options.snap || m_options.resist <= 0 || (GetAsyncKeyState(VK_MENU) & 0x8000)) return;
+        if (cursor.x == m_startCursor.x && cursor.y == m_startCursor.y) return;  // a keyboard move
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi)) return;
+        RECT vis = Visible(hwnd), win{}; GetWindowRect(hwnd, &win);
+        int offL = vis.left - win.left, offT = vis.top - win.top, vw = vis.right - vis.left, vh = vis.bottom - vis.top;
+        int vl = raw.left + offL, vt = raw.top + offT;
+        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        int limit = static_cast<int>(m_options.resist * dpi);
+        auto outer = [&](int x, int y) { return MonitorFromPoint({x, y}, MONITOR_DEFAULTTONULL) == nullptr; };  // no other screen beyond this edge
+        RECT work = mi.rcWork; int midY = cursor.y, midX = cursor.x;
+        // Only an edge the window was inside of when the drag began (a window already across an edge is left alone).
+        RECT startVis = m_startVisible;
+        if (vl < work.left && work.left - vl <= limit && startVis.left >= work.left && outer(mi.rcMonitor.left - 4, midY)) vl = work.left;
+        else if (vl + vw > work.right && vl + vw - work.right <= limit && startVis.right <= work.right && outer(mi.rcMonitor.right + 4, midY)) vl = work.right - vw;
+        if (vt < work.top && work.top - vt <= limit && startVis.top >= work.top) vt = work.top;  // (above the work area: the status bar)
+        else if (vt + vh > work.bottom && vt + vh - work.bottom <= limit && startVis.bottom <= work.bottom && outer(midX, mi.rcMonitor.bottom + 4)) vt = work.bottom - vh;
+        int wantL = vl - offL, wantT = vt - offT;
+        if (wantL != r.left || wantT != r.top) {
+            m_adjusting = true;
+            SetWindowPos(hwnd, nullptr, wantL, wantT, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            m_adjusting = false;
+        }
     }
     struct Edges { std::vector<int> xs, ys; };
     // Edges a dragged window can stick to: every monitor's work area and the visible edges of the other windows.
@@ -209,7 +239,7 @@ private:
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
     HWINEVENTHOOK m_startHook{}, m_locationHook{};
-    HWND m_window{}; RECT m_startRect{}; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
+    HWND m_window{}; RECT m_startRect{}, m_startVisible{}; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
     std::atomic<bool> m_cancel{false};
 };
 }  // namespace ydesk
