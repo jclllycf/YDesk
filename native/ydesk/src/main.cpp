@@ -21,6 +21,7 @@
 #include "system_controls.h"
 #include "backdrop_beacon.h"
 #include "notification_glass.h"
+#include "settings_app.h"
 #include "settings_panel.h"
 #include "module_adapters.h"
 #include "provider_status.h"
@@ -58,27 +59,6 @@ void WriteSettingsPageHint() {
             }
         }
     LocalFree(argv);
-}
-// Settings as an app of its own in Apps (user, 2026-11-19: with the status bar off there was no way to it): a
-// "YDesk Settings" shortcut next to YDesk's own in the Start menu (Apps lists the Start menu), running
-// `ydesk.exe --settings`. Kept current at every start; removing YDesk's Start menu folder removes it.
-void EnsureSettingsShortcut() {
-    PWSTR programs = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &programs))) return;
-    std::wstring folder = std::wstring(programs) + L"\\YDesk";
-    CoTaskMemFree(programs);
-    CreateDirectoryW(folder.c_str(), nullptr);
-    std::wstring link = folder + L"\\" + ydesk::ToolText(L"YDesk Settings", L"YDesk 设置") + L".lnk";
-    std::wstring other = folder + L"\\" + ydesk::ToolText(L"YDesk 设置", L"YDesk Settings") + L".lnk";
-    DeleteFileW(other.c_str());  // (the other language's name, after a language change)
-    wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    winrt::com_ptr<IShellLinkW> shell;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shell.put())))) return;
-    shell->SetPath(exe);
-    shell->SetArguments(L"--settings");
-    shell->SetDescription(L"YDesk Settings");
-    shell->SetIconLocation(L"%SystemRoot%\\System32\\shell32.dll", -16826);  // the settings gear
-    if (auto file = shell.try_as<IPersistFile>()) file->Save(link.c_str(), TRUE);
 }
 std::wstring TakeSettingsPageHint() {
     std::wstring path = SettingsPageHintPath(), page;
@@ -240,6 +220,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     if (HasArg(L"--settings")) {
         WriteSettingsPageHint();
+        if (ydesk::LaunchSettingsApp(TakeSettingsPageHint())) return 0;  // YDesk Settings is an app of its own: it needs no running YDesk
         if (HWND dock = FindWindowW(ydesk::Dock::kClassName, nullptr)) {
             DWORD pid{}; GetWindowThreadProcessId(dock, &pid);
             AllowSetForegroundWindow(pid);
@@ -368,7 +349,6 @@ int RunShell(HINSTANCE instance) {
     winrt::Windows::UI::Composition::Compositor compositor;
     ydesk::Gpu gpu(compositor);
     startupStage(L"graphics ready");
-    EnsureSettingsShortcut();
     ydesk::WallpaperSource wallpaper(gpu);
     wallpaper.Start();
     {
@@ -468,6 +448,7 @@ int RunShell(HINSTANCE instance) {
         // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
+            if (ydesk::LaunchSettingsApp(TakeSettingsPageHint())) return;  // YDesk Settings (ydesk-settings.exe) is its own app
             try {
                 apps.DismissForAppSwitch();
                 start.DismissForAppSwitch();
@@ -499,6 +480,15 @@ int RunShell(HINSTANCE instance) {
             }
         };
         dock.onSettings = showSettings;
+        dock.onSettingsChanged = [&](std::wstring const& key) {  // (from YDesk Settings: the file is saved; apply it live)
+            if (key == L"dock.maximized") dock.ReloadPreferences();
+            if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));
+        };
+        dock.onEditApps = [&] { apps.ShowForEditing(); };
+        dock.onArrangeTray = [&] {
+            if (statusBar && ydesk::TrayBridgeEnabled()) statusBar->OpenTray();
+            else ydesk::ProductivityError(L"Enable the status bar and tray, then restart YDesk before arranging tray icons.", L"请先启用状态栏和托盘，并重启 YDesk，再整理托盘图标。");
+        };
         if (statusBar) statusBar->onSettings = [&] {
             // The menu callback restores the original application explicitly;
             // queue Settings after that callback so it remembers this target.

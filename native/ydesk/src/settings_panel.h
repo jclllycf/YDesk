@@ -31,7 +31,7 @@ public:
     SettingsPanel(SettingsPanel const&) = delete;
     SettingsPanel& operator=(SettingsPanel const&) = delete;
     std::function<void(std::wstring const&)> onChanged;
-    std::function<void()> onRestart, onEditApps, onArrangeTray;
+    std::function<void()> onRestart, onEditApps, onArrangeTray, onHidden;
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
     void Show(std::wstring page = L"") {
@@ -60,12 +60,20 @@ public:
         SetForegroundWindow(m_hwnd);
         SetFocus(m_hwnd);
     }
+    // Another page, in the open window (a second launch to a page).
+    void ShowPage(std::wstring page) {
+        static wchar_t const* pages[] = {L"general", L"appearance", L"dock", L"statusbar", L"tools"};
+        for (int i = 0; i < 5; ++i) if (page == pages[i]) { m_page = i; m_scroll = 0; m_focus = -1; }
+        if (!page.empty() && iswdigit(page[0])) { m_page = _wtoi(page.c_str()); m_scroll = 0; m_focus = -1; }
+        Render();
+    }
     void Hide() {
         if (!m_shown) return;
         // Drafts survive programmatic hiding (for example opening a tool).
         HandBack(m_hwnd, m_previous);
         m_shown = false;
         ShowWindow(m_hwnd, SW_HIDE);
+        if (onHidden) onHidden();
         // Stop copying immediately. Release sessions on our next UI message,
         // outside any activation/capture callback that initiated Hide().
         if (m_behind) m_behind->SetSuspended(true);
@@ -1118,6 +1126,11 @@ private:
     LRESULT Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_ERASEBKGND: return 1;
+        case WM_COPYDATA: {
+            auto const* data = reinterpret_cast<COPYDATASTRUCT const*>(lp);
+            if (data && data->dwData == 0x59504147 /* 'YPAG' */ && data->lpData && m_shown) ShowPage(static_cast<wchar_t const*>(data->lpData));
+            return TRUE;
+        }
         // An app window with its frame hidden: the whole window is the glass's (and Windows still animates it).
         case WM_NCCALCSIZE: if (wp) return 0; break;
         case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, wp, -1);  // (no frame to repaint)

@@ -68,6 +68,7 @@ class Dock {
 public:
     static constexpr wchar_t kClassName[] = L"YDeskDock";
     static constexpr UINT kSettingsMessage = WM_APP + 91;
+    static constexpr UINT kEditAppsMessage = WM_APP + 94, kArrangeTrayMessage = WM_APP + 95;  // from the Settings app
     static constexpr UINT kPresetMessage = WM_APP + 97;  // wParam: GlassEngine of the shelf (a look preset)
 
     Dock(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance) : m_gpu(gpu) {
@@ -234,7 +235,8 @@ public:
     bool Animating() const { return m_animating; }
     std::function<void()> onApps;
     std::function<void()> onBeforeActivate;
-    std::function<void()> onSettings;
+    std::function<void()> onSettings, onEditApps, onArrangeTray;
+    std::function<void(std::wstring const&)> onSettingsChanged;  // a setting the Settings app saved (WM_COPYDATA, text = its key)
     void UpdateTrayIcons(std::vector<TrayIcon> const& icons) {
         std::vector<tray_windows::NativeIcon> native;
         native.reserve(icons.size());
@@ -2291,6 +2293,14 @@ private:
             case kSettingsMessage:
                 if (onSettings) onSettings();
                 return 0;
+            case kEditAppsMessage: if (onEditApps) onEditApps(); return 0;
+            case kArrangeTrayMessage: if (onArrangeTray) onArrangeTray(); return 0;
+            case WM_COPYDATA: {
+                auto const* data = reinterpret_cast<COPYDATASTRUCT const*>(lp);
+                if (data && data->dwData == 0x59534554 /* 'YSET' */ && data->lpData && onSettingsChanged)
+                    onSettingsChanged(std::wstring(static_cast<wchar_t const*>(data->lpData), data->cbData / sizeof(wchar_t)));
+                return TRUE;
+            }
             case kPresetMessage:
                 ApplyShelfEngine(static_cast<GlassEngine>(wp));
                 return 0;
