@@ -39,6 +39,7 @@ public:
         if (!page.empty()) {
             static wchar_t const* pages[] = {L"general", L"appearance", L"dock", L"statusbar", L"tools"};
             for (int i = 0; i < 5; ++i) if (page == pages[i]) m_page = i;
+            if (iswdigit(page[0])) { m_page = _wtoi(page.c_str()); m_scroll = 0; }  // a tool's page by number (100+)
         }
         EnsureWindow();
         m_previous = GetForegroundWindow() != m_hwnd ? GetForegroundWindow() : m_previous;
@@ -108,6 +109,7 @@ private:
     std::vector<Hit> m_hits;
     std::vector<Row> m_rows;
     RECT m_window{};
+    float m_bodyTop = 120, m_bodyBottom = 600;
     float m_scale = 1, m_width = 800, m_height = 640, m_nav = 178, m_scroll = 0, m_contentHeight = 0, m_halo = 0.22f;
     int m_page = 0, m_toolGroup = 1, m_focus = -1, m_pressed = -1;
     std::wstring m_capturing;  // setting id whose shortcut is being captured
@@ -120,7 +122,7 @@ private:
     std::wstring m_error, m_providerNotice;
 
     float Px(float n) const { return n * m_scale; }
-    float BodyH() const { return m_height - kTitle - kFooter; }
+    float BodyH() const { return m_bodyBottom - m_bodyTop; }
     void EnsureWindow() {
         if (m_hwnd) return;
         WNDCLASSEXW wc{sizeof(wc)};
@@ -171,8 +173,8 @@ private:
         // Put the HWND on the selected monitor before reading its actual DPI.
         SetWindowPos(m_hwnd, nullptr, mi.rcWork.left, mi.rcWork.top, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
         m_scale = std::max(1.0f, GetDpiForWindow(m_hwnd) / 96.0f);
-        m_width = std::min(940.0f, (mi.rcWork.right - mi.rcWork.left) / m_scale - 32);
-        m_height = std::min(720.0f, (mi.rcWork.bottom - mi.rcWork.top) / m_scale - 32);
+        m_width = std::min(900.0f, (mi.rcWork.right - mi.rcWork.left) / m_scale - 32);
+        m_height = std::min(660.0f, (mi.rcWork.bottom - mi.rcWork.top) / m_scale - 32);
         m_nav = m_width < 650 ? 142 : 204;
         LONG w = static_cast<LONG>(Px(m_width + 2 * kPad)), h = static_cast<LONG>(Px(m_height + 2 * kPad));
         // Margins are inside the work area as well, above the Dock and below the status bar.
@@ -211,6 +213,18 @@ private:
             x + Px(kPad), y + Px(kPad));
         if (wasVisible && m_shown) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
     }
+    static constexpr UINT_PTR kBehindTimer = 7;
+    ULONGLONG m_lastBehind = 0;
+    void LayoutGlass() {
+        m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {m_window.left, m_window.top},
+            static_cast<float>(m_window.right - m_window.left), 1, m_window.left + Px(kPad), m_window.top + Px(kPad));
+        m_glass->Redraw();
+    }
+    void RefreshBehind() {
+        RECT panel = PanelScreen();
+        m_behind->Update(m_hwnd, {panel.left - 8, panel.top - 8, panel.right + 8, panel.bottom + 8});
+        m_glass->Redraw();
+    }
     RECT PanelScreen() const {
         return {m_window.left + static_cast<LONG>(Px(kPad)), m_window.top + static_cast<LONG>(Px(kPad)),
             m_window.right - static_cast<LONG>(Px(kPad)), m_window.bottom - static_cast<LONG>(Px(kPad))};
@@ -221,10 +235,10 @@ private:
         auto look = SolveGlass(Glass::Tinted, m_backdrop);
         // A reading surface: whatever is behind (a busy window, bright wallpaper), the words stay legible. A dark
         // veil of at least this strength, more frost under the words and a firmer halo.
-        constexpr unsigned kReadingVeil = 0x3C;
+        constexpr unsigned kReadingVeil = 0x1E;
         if ((look.veil >> 24) < kReadingVeil) look.veil = (kReadingVeil << 24) | 0x0C1018;
-        look.frost = std::max(look.frost, 4.5f);
-        look.halo = std::max(look.halo, 0.45f);
+        look.frost = std::max(look.frost, 3.5f);
+        look.halo = std::max(look.halo, 0.32f);
         m_veil.Brush(m_gpu.Compositor().CreateColorBrush(Argb(look.veil)));
         m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
         m_glass->SetDepth(look.depth);
@@ -392,10 +406,7 @@ private:
         if (module == L"awake" && on) text += L" · " + ValueLabel(L"awake.mode");
         return text;
     }
-    void ModuleBack() {
-        Action(ToolText(L"‹ Back to Tools", L"‹ 返回工具"), ToolText(L"Each tool has its own page: switch, shortcut and every original option.", L"每个工具都有独立页面：开关、快捷键和全部原版选项。"), [this] { m_page = 4; m_scroll = 0; m_focus = -1; Render(); }, 76);
-        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Back", L"返回"));
-    }
+    void ModuleBack() {}  // (the way back is drawn in the header of a tool page)
     void ResetModule(std::wstring const& prefix) {
         Action(ToolText(L"Restore defaults", L"恢复默认设置"), ToolText(L"Resets this tool's options to the PowerToys defaults. Apply to keep.", L"将此工具的选项恢复为 PowerToys 默认值，点击应用后生效。"), [this, prefix] {
             for (auto const& s : kYDeskSettings) if (std::wstring(s.id).rfind(prefix, 0) == 0) m_model.Set(s.id, s.fallback);
@@ -507,7 +518,6 @@ private:
             ResetModule(L"colorpicker.");
         }
     }    void BuildTools() {
-        Note(ToolText(L"Everything is built into YDesk", L"全部功能已内置于 YDesk"), ToolText(L"PowerToys features and the Windows enhancements are YDesk's own modules. Switch each one here; Options opens its page with every setting. Press Apply to keep changes.", L"PowerToys 功能和 Windows 增强都是 YDesk 自带的模块。在这里逐个开关；“选项”打开该功能的全部设置。修改后点击“应用”保存。"), 84);
         Header(ToolText(L"PowerToys features", L"PowerToys 功能"));
         Module(L"awake", ToolText(L"Awake", L"保持唤醒"), 100);
         for (size_t i = 0; i < std::size(kCatalog); ++i) Module(kCatalog[i].id, ToolText(kCatalog[i].en, kCatalog[i].zh), 102 + static_cast<int>(i));
@@ -653,117 +663,285 @@ private:
         else value = value == L"0" ? L"1" : L"0";
         m_model.Set(id, value); m_error.clear(); Render();
     }
+    // ---- drawing --------------------------------------------------------------------------------------------------
+    // The vocabulary of Start and Win+X: clear liquid glass for the panel; raised glass pieces (a top-lit gradient
+    // under the bright folder rim) for anything you press; hairlines between rows; words frosted and haloed, never
+    // boxed in dark cards. Sections are grouped lists, one raised piece of glass per group.
+    static constexpr float kSide = 214, kContentX = 244, kContentR = 28;
+    float ContentW() const { return m_width - kContentX - kContentR; }
+    // Frost inside a group, as inside Start's search field: what is behind blurs under the words (one brush, shared).
+    wuc::CompositionBrush m_groupFrost{nullptr};
+    wuc::CompositionBrush GroupFrost() {
+        if (m_groupFrost) return m_groupFrost;
+        auto const& c = m_gpu.Compositor();
+        try {
+            auto brush = c.CreateEffectFactory(MakeGlassEffect(Px(16), 1.12f)).CreateBrush();
+            brush.SetSourceParameter(L"source", c.CreateBackdropBrush());
+            m_groupFrost = brush;
+        } catch (winrt::hresult_error const&) { m_groupFrost = c.CreateColorBrush(Argb(0)); }
+        return m_groupFrost;
+    }
+    void Frosted(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r) {
+        auto const& c = m_gpu.Compositor();
+        auto v = c.CreateSpriteVisual(); v.Brush(GroupFrost());
+        auto shape = c.CreateRoundedRectangleGeometry(); shape.Size({Px(w), Px(h)}); shape.CornerRadius({Px(r), Px(r)});
+        v.Clip(c.CreateGeometricClip(shape)); v.Offset({Px(x), Px(y), 0}); v.Size({Px(w), Px(h)});
+        root.Children().InsertAtTop(v);
+    }
+    wuc::SpriteVisual Raised(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned top, unsigned bottom, bool rim = true) {
+        auto const& c = m_gpu.Compositor();
+        auto v = c.CreateSpriteVisual();
+        v.Brush(TopLit(c, top, bottom));
+        auto shape = c.CreateRoundedRectangleGeometry(); shape.Size({Px(w), Px(h)}); shape.CornerRadius({Px(r), Px(r)});
+        v.Clip(c.CreateGeometricClip(shape)); v.Offset({Px(x), Px(y), 0}); v.Size({Px(w), Px(h)});
+        root.Children().InsertAtTop(v);
+        if (rim) {
+            FolderRim edge; edge.Make(c, Px(1));
+            edge.Place(Px(x), Px(y), Px(w), Px(h), Px(r));
+            edge.visual.Opacity(0.85f);
+            root.Children().InsertAtTop(edge.visual);
+        }
+        return v;
+    }
+    D2D1_SIZE_F Measure(std::wstring const& text, float maxW, float font, bool strong = false) const {
+        if (text.empty()) return {0, 0};
+        winrt::com_ptr<IDWriteTextFormat> format;
+        if (FAILED(m_gpu.DWrite()->CreateTextFormat(L"Segoe UI Variable Display", nullptr, strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font, L"", format.put()))) return {0, font * 1.4f};
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        winrt::com_ptr<IDWriteTextLayout> layout;
+        if (FAILED(m_gpu.DWrite()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(), maxW, 4096, layout.put()))) return {0, font * 1.4f};
+        DWRITE_TEXT_METRICS m{}; layout->GetMetrics(&m);
+        return {std::ceil(m.widthIncludingTrailingWhitespace), std::ceil(m.height)};
+    }
+    static wchar_t const* PageIntro(int page) {
+        switch (page) {
+        case 0: return ToolText(L"How YDesk starts and which parts of Windows it takes over.", L"YDesk 的启动方式，以及它接管的 Windows 部件。");
+        case 1: return ToolText(L"The jelly glass every YDesk surface is made of.", L"所有 YDesk 界面共用的果冻玻璃材质。");
+        case 2: return ToolText(L"The Dock, its gestures and the Apps collection.", L"Dock、它的手势，以及 Apps 收纳。");
+        case 3: return ToolText(L"The bar at the top of the screen.", L"屏幕顶部的状态栏。");
+        case 4: return ToolText(L"PowerToys features and Windows enhancements, all built into YDesk. Switch them here; open one for all of its options.", L"PowerToys 功能与 Windows 增强，全部内置于 YDesk。在这里开关，点开查看全部选项。");
+        default: return L"";
+        }
+    }
+    // A press target: its rect in panel DIPs (body targets carry their content y for scrolling into view).
+    void AddHit(float l, float t, float r, float b, std::function<void(int)> action, float contentY = -1, bool adjustable = false) {
+        m_hits.push_back({{l, t, r, b}, std::move(action), contentY, adjustable});
+    }
+    void Switch(wuc::ContainerVisual const& root, float x, float y, bool on, bool focused) {
+        if (focused) Plate(root, x - 4, y - 4, 54, 36, 18, 0x33FFFFFF);
+        if (on) Raised(root, x, y, 46, 28, 14, 0xFF5AAEFF, 0xFF2D78EC, false);
+        else Raised(root, x, y, 46, 28, 14, 0x30FFFFFF, 0x14FFFFFF, true);
+        auto knob = Raised(root, on ? x + 20 : x + 2, y + 2, 24, 24, 12, 0xFFFFFFFF, 0xFFE9EEF5, false);
+        (void)knob;
+    }
+    void Chip(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, bool focused, wchar_t const* glyph = nullptr, bool accent = false) {
+        if (focused) Plate(root, x - 3, y - 3, w + 6, 36, 18, 0x40FFFFFF);
+        if (accent) Raised(root, x, y, w, 30, 15, 0xFF5AAEFF, 0xFF2D78EC, false);
+        else Raised(root, x, y, w, 30, 15, 0x30FFFFFF, 0x12FFFFFF, true);
+        float textW = Measure(text, 400, 12.5f).width, glyphW = glyph ? 16.0f : 0.0f;
+        float tx = x + (w - textW - glyphW) / 2;
+        Text(root, text, tx, y + 6, textW + 4, 20, 12.5f, 1, accent);
+        if (glyph) Text(root, glyph, tx + textW + 4, y + 9, 14, 14, 9.5f, 0.8f, false, L"Segoe Fluent Icons");
+    }
+
     void Render() {
         if (!m_hwnd || !m_glass || m_rendering) return;
         m_rendering = true;
         struct Reset { bool& value; ~Reset() { value = false; } } reset{m_rendering};
         m_frost->Reset(); m_content.Children().RemoveAll(); m_body.Children().RemoveAll(); m_hits.clear();
-        // Sidebar: a darker glass well, the page icons, the current page marked with the accent.
-        Plate(m_content, 12, 64, m_nav - 14, m_height - 80, 22, 0x1AFFFFFF);
-        Plate(m_content, 12, 64, m_nav - 14, 1, 0.5f, 0x18FFFFFF);
-        Text(m_content, L"YDesk", 26, 18, m_nav - 40, 32, 22, 1, true);
-        Text(m_content, m_page >= 100 ? PageName(4) : PageName(m_page), m_nav + 22, 18, m_width - m_nav - 90, 36, 22, 1, true);
-        Button(m_content, L"×", m_width - 52, 16, 34, [this](int) { RequestClose(); }, 16);
-        static wchar_t const* const kPageGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
+        float W = m_width, H = m_height, cx = kContentX, cw = ContentW();
+        int navPage = m_page >= 100 ? 4 : std::min(m_page, 4);
+
+        // ---- sidebar: a frosted column of glass (the badge, then the pages), raised a little off the panel.
+        Frosted(m_content, 10, 12, kSide + 4, H - 24, 22);
+        Raised(m_content, 10, 12, kSide + 4, H - 24, 22, 0x1CFFFFFF, 0x08FFFFFF, true);
+        Raised(m_content, 24, 26, 38, 38, 12, 0x46FFFFFF, 0x16FFFFFF, true);
+        Text(m_content, L"\xE713", 34, 35, 20, 20, 17, 1, false, L"Segoe Fluent Icons");
+        Text(m_content, L"YDesk", 78, 27, kSide - 80, 24, 16, 1, true);
+        Text(m_content, ToolText(L"Settings", L"设置"), 78, 48, kSide - 80, 20, 11.5f, 0.66f);
+        static wchar_t const* const kGlyph[5] = {L"\xE713", L"\xE790", L"\xE71D", L"\xE7F4", L"\xE90F"};
         for (int i = 0; i < 5; ++i) {
-            float itemY = 80.0f + i * 46;
-            bool current = i == (m_page >= 100 ? 4 : m_page);
+            float y = 94.0f + i * 44;
+            bool current = i == navPage;
             int index = static_cast<int>(m_hits.size());
-            if (current) {
-                Plate(m_content, 22, itemY, m_nav - 34, 38, 13, 0x3AFFFFFF);
-                Plate(m_content, 22, itemY + 11, 3.5f, 16, 1.75f, 0xFF6CC7FF);
-            } else if (index == m_focus) Plate(m_content, 22, itemY, m_nav - 34, 38, 13, 0x22FFFFFF);
-            Text(m_content, kPageGlyph[i], 36, itemY + 8, 24, 24, 15, current ? 1.0f : 0.85f, false, L"Segoe Fluent Icons");
-            Text(m_content, PageName(i), 66, itemY + 9, m_nav - 90, 24, 13, current ? 1.0f : 0.88f, current);
-            m_hits.push_back({{22, itemY, 22 + m_nav - 34, itemY + 38}, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); }, -1, false});
+            if (current) Raised(m_content, 20, y, kSide - 22, 38, 14, 0x40FFFFFF, 0x16FFFFFF, true);
+            else if (index == m_focus) Plate(m_content, 20, y, kSide - 22, 38, 14, 0x1EFFFFFF);
+            Text(m_content, kGlyph[i], 34, y + 10, 20, 20, 14.5f, current ? 1.0f : 0.78f, false, L"Segoe Fluent Icons");
+            Text(m_content, PageName(i), 64, y + 9, kSide - 70, 22, 13.5f, current ? 1.0f : 0.8f, current);
+            AddHit(20, y, kSide - 2, y + 38, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
         }
-        Text(m_content, ToolText(L"Tab to navigate\nEnter to change\nEsc to close", L"Tab 切换项目\nEnter 调整\nEsc 关闭"), 26, m_height - 94, m_nav - 38, 65, 11, 0.7f);
-        Rows(); m_contentHeight = 0; for (auto const& row : m_rows) m_contentHeight += row.height;
-        m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - BodyH()));
-        m_body.Offset({Px(m_nav + 14), Px(kTitle), 0}); m_body.Size({Px(m_width - m_nav - 34), Px(BodyH())});
-        m_body.Clip(m_gpu.Compositor().CreateInsetClip()); m_content.Children().InsertAtTop(m_body);
-        float y = 0, width = m_width - m_nav - 34;
-        // Body actions retain a deterministic tab order even outside the viewport.
-        // Visuals are built only for visible rows, keeping the tools page small.
-        for (auto const& row : m_rows) {
-            bool visible = y + row.height > m_scroll && y < m_scroll + BodyH();
-            float at = y - m_scroll;
-            float controlW = std::min(118.0f, width * 0.3f);
-            if (row.kind == RowKind::Header) {  // a section label, no card
-                if (visible) Text(m_body, row.title, 8, at + 14, width - 16, 24, 12.5f, 0.78f, true);
-                y += row.height;
+
+        // ---- close.
+        {
+            float bx = W - 26 - 30;
+            int index = static_cast<int>(m_hits.size());
+            if (index == m_focus) Plate(m_content, bx - 3, 23, 36, 36, 18, 0x40FFFFFF);
+            Raised(m_content, bx, 26, 30, 30, 15, 0x30FFFFFF, 0x12FFFFFF, true);
+            Text(m_content, L"\xE711", bx + 9, 34, 14, 14, 10, 0.9f, false, L"Segoe Fluent Icons");
+            AddHit(bx, 26, bx + 30, 56, [this](int) { RequestClose(); });
+        }
+
+        // ---- header: on a tool's page its first note is the hero (title and what it does) under a way back.
+        Rows();
+        size_t first = 0;
+        std::wstring title = PageName(navPage), intro = m_page >= 100 ? L"" : PageIntro(m_page);
+        if (m_page >= 100 && !m_rows.empty() && m_rows[0].kind == RowKind::Note) { title = m_rows[0].title; intro = m_rows[0].detail; first = 1; }
+        float hy = 26;
+        if (m_page >= 100) {
+            std::wstring back = PageName(4);
+            float bw = Measure(back, 300, 12.5f).width + 40;
+            int index = static_cast<int>(m_hits.size());
+            if (index == m_focus) Plate(m_content, cx - 3, hy - 3, bw + 6, 34, 17, 0x40FFFFFF);
+            Raised(m_content, cx, hy, bw, 28, 14, 0x2CFFFFFF, 0x10FFFFFF, true);
+            Text(m_content, L"\xE76B", cx + 11, hy + 8, 14, 14, 10, 0.85f, false, L"Segoe Fluent Icons");
+            Text(m_content, back, cx + 27, hy + 5, bw - 30, 20, 12.5f, 0.95f);
+            AddHit(cx, hy, cx + bw, hy + 28, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
+            hy += 40;
+        }
+        Text(m_content, title, cx, hy, cw - 46, 36, 25, 1, true);
+        hy += 40;
+        if (!intro.empty()) {
+            float ih = std::min(Measure(intro, cw, 12.5f).height, 96.0f);
+            Text(m_content, intro, cx, hy, cw, ih + 4, 12.5f, 0.74f);
+            hy += ih + 4;
+        }
+        bool bar = m_model.Dirty() || m_restartPending || !m_error.empty();
+        m_bodyTop = hy + 16;
+        m_bodyBottom = H - (bar ? 78 : 18);
+
+        // ---- body: lay out first (a group's glass goes under its rows), then draw what is in view.
+        struct Slot { size_t row; float y, h; int group; };
+        std::vector<Slot> slots;
+        std::vector<std::pair<float, float>> groups;  // y, height
+        auto grouped = [](RowKind k) { return k == RowKind::Setting || k == RowKind::Action || k == RowKind::Module || k == RowKind::Group || k == RowKind::Tool; };
+        auto controlWidth = [&](Row const& row) -> float {
+            if (row.kind == RowKind::Module) return row.id == L"awake" ? 30 : 46 + 34;
+            if (row.kind == RowKind::Setting) return IsToggle(row.id) ? 46 : std::clamp(Measure(ValueLabel(row.id), 300, 12.5f).width + 34, 92.0f, 200.0f);
+            return 120;
+        };
+        float y = 0;
+        int group = -1;
+        for (size_t i = first; i < m_rows.size(); ++i) {
+            auto const& row = m_rows[i];
+            if (grouped(row.kind)) {
+                if (group < 0) { groups.push_back({y, 0}); group = static_cast<int>(groups.size()) - 1; }
+                float textW = cw - 32 - controlWidth(row) - 16;
+                float th = Measure(row.title, textW, 13.5f, true).height, dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
+                float h = std::max(56.0f, 13 + th + (dh > 0 ? 3 + dh : 0) + 13);
+                slots.push_back({i, y, h, group});
+                y += h;
+                groups[group].second = y - groups[group].first;
                 continue;
             }
-            if (visible) {
-                // A card: a hairline rim around a darker glass interior, so rows read as separate objects.
-                Plate(m_body, 0, at, width, row.height - 8, 16, row.kind == RowKind::Group ? 0x4CFFFFFF : 0x3AFFFFFF);
-                Plate(m_body, 1, at + 1, width - 2, row.height - 10, 15, row.kind == RowKind::Group ? 0x30FFFFFF : 0x24FFFFFF);
-                float titleWidth = row.kind == RowKind::Note || row.kind == RowKind::Tool ? width - 24 : row.kind == RowKind::Module ? width - 230 : width - controlW - 34;
-                Text(m_body, row.title, 14, at + 10, titleWidth, 26, 13.5f, 1, true);
-                if (!row.detail.empty()) Text(m_body, row.detail, 14, at + 36, width - 28, row.height - 43, 11.5f, 0.9f);
+            if (group >= 0) { y += 14; group = -1; }
+            if (row.kind == RowKind::Header) {
+                if (y > 0) y += 8;
+                slots.push_back({i, y, 30, -1});
+                y += 30;
+            } else {  // a note: a footnote on the glass
+                float th = Measure(row.title, cw - 16, 12.5f, true).height, dh = Measure(row.detail, cw - 16, 11.5f).height;
+                float h = 4 + th + (dh > 0 ? 2 + dh : 0) + 12;
+                slots.push_back({i, y, h, -1});
+                y += h;
             }
-            auto actionButton = [&](std::wstring text, float x, float localY, float w, std::function<void(int)> action, bool adjustable = false) {
-                int index = static_cast<int>(m_hits.size());
-                if (visible) {
-                    Plate(m_body, x, at + localY, w, 28, 10, index == m_focus ? 0x6AFFFFFF : 0x2DFFFFFF);
-                    Text(m_body, text, x + 8, at + localY + 5, w - 14, 24, 12);
+        }
+        m_contentHeight = y + 8;
+        float bodyH = m_bodyBottom - m_bodyTop;
+        m_scroll = std::clamp(m_scroll, 0.0f, std::max(0.0f, m_contentHeight - bodyH));
+        m_body.Offset({Px(cx - 6), Px(m_bodyTop), 0}); m_body.Size({Px(cw + 12), Px(bodyH)});
+        m_body.Clip(m_gpu.Compositor().CreateInsetClip()); m_content.Children().InsertAtTop(m_body);
+        float ox = 6;  // the body is 6 wider on each side so focus rings are not cut
+        auto inView = [&](float top, float h) { return top + h > m_scroll && top < m_scroll + bodyH; };
+        for (auto const& g : groups)
+            if (inView(g.first, g.second)) { Frosted(m_body, ox, g.first - m_scroll, cw, g.second, 20); Raised(m_body, ox, g.first - m_scroll, cw, g.second, 20, 0x26FFFFFF, 0x0EFFFFFF, true); }
+        int lastGroup = -1;
+        for (auto const& s : slots) {
+            auto const& row = m_rows[s.row];
+            bool visible = inView(s.y, s.h);
+            float at = s.y - m_scroll;  // body coordinates
+            float panelY = m_bodyTop + at;  // panel coordinates, for presses
+            if (s.group < 0) {
+                if (!visible) continue;
+                if (row.kind == RowKind::Header) Text(m_body, row.title, ox + 14, at + 8, cw - 28, 22, 12, 0.66f, true);
+                else {
+                    float th = Measure(row.title, cw - 16, 12.5f, true).height;
+                    Text(m_body, row.title, ox + 8, at + 4, cw - 16, th + 4, 12.5f, 0.9f, true);
+                    if (!row.detail.empty()) Text(m_body, row.detail, ox + 8, at + 4 + th + 2, cw - 16, s.h - th - 8, 11.5f, 0.66f);
                 }
-                m_hits.push_back({{m_nav + 14 + x, kTitle + at + localY, m_nav + 14 + x + w, kTitle + at + localY + 28}, std::move(action), y, adjustable});
+                continue;
+            }
+            float controlW = controlWidth(row), textW = cw - 32 - controlW - 16;
+            if (visible) {
+                if (s.group == lastGroup) Plate(m_body, ox + 16, at, cw - 16, 1, 0.5f, 0x22FFFFFF);
+                float th = Measure(row.title, textW, 13.5f, true).height;
+                float dh = row.detail.empty() ? 0 : Measure(row.detail, textW, 11.5f).height;
+                float ty = at + (s.h - th - (dh > 0 ? 3 + dh : 0)) / 2;
+                Text(m_body, row.title, ox + 16, ty, textW, th + 4, 13.5f, 1, true);
+                if (dh > 0) Text(m_body, row.detail, ox + 16, ty + th + 3, textW, dh + 4, 11.5f, 0.68f);
+            }
+            lastGroup = s.group;
+            float right = ox + cw - 16, mid = at + s.h / 2;
+            auto chipHit = [&](float x, float w, std::function<void(int)> action, bool adjustable) {
+                AddHit(cx - 6 + x, panelY + s.h / 2 - 15, cx - 6 + x + w, panelY + s.h / 2 + 15, std::move(action), s.y, adjustable);
             };
-            // The on/off switch of a setting (or of a tool card), at the right edge of the card.
-            auto toggle = [&](std::wstring const& id) {
-                bool on = m_model.Value(id) != L"0";
-                int index = static_cast<int>(m_hits.size());
-                float sx = width - 68, sy = (row.height - 8) / 2 - 13;
-                if (visible) {
-                    if (index == m_focus) Plate(m_body, sx - 4, at + sy - 4, 60, 34, 17, 0x30FFFFFF);
-                    Plate(m_body, sx, at + sy, 52, 26, 13, on ? 0xFF3C9DEA : 0x40FFFFFF);
-                    if (!on) Plate(m_body, sx + 1, at + sy + 1, 50, 24, 12, 0x30101820);
-                    Plate(m_body, on ? sx + 29 : sx + 4, at + sy + 4, 18, 18, 9, 0xFFFFFFFF);
-                    auto const* def = FindYDeskSetting(id);
-                    if (def && def->restart) Text(m_body, ToolText(L"Restart", L"重启"), width - 76, at + row.height - 24, 64, 16, 9.5f, 0.7f);
-                }
-                m_hits.push_back({{m_nav + 14 + sx - 4, kTitle + at + sy - 4, m_nav + 14 + sx + 56, kTitle + at + sy + 30}, [this, id](int d) { Change(id, d); }, y, true});
-            };
-            if (row.kind == RowKind::Module) {
-                auto action = row.action;
-                bool hasSwitch = row.id != L"awake";  // Awake is switched by its mode, on its own page
-                actionButton(ToolText(L"Options", L"选项") + std::wstring(L"  ›"), width - (hasSwitch ? 68 + 100 : 112), (row.height - 8) / 2 - 14, 92, [action](int) { action(); });
-                if (hasSwitch) toggle(row.id + L".enabled");
-            } else if (row.kind == RowKind::Setting && IsToggle(row.id)) {
-                toggle(row.id);
+            if (row.kind == RowKind::Setting && IsToggle(row.id)) {
+                auto id = row.id;
+                if (visible) Switch(m_body, right - 46, mid - 14, m_model.Value(id) != L"0", static_cast<int>(m_hits.size()) == m_focus);
+                chipHit(right - 46, 46, [this, id](int d) { Change(id, d); }, true);
             } else if (row.kind == RowKind::Setting) {
                 auto id = row.id;
-                actionButton(ValueLabel(id), width - controlW - 12, 8, controlW, [this, id](int d) { Change(id, d); }, true);
-                if (visible && FindYDeskSetting(id)->restart) Text(m_body, ToolText(L"Restart", L"重启"), width - 60, at + row.height - 22, 52, 16, 9.5f, 0.7f);
-            } else if (row.kind == RowKind::Action || row.kind == RowKind::Group) {
+                if (visible) Chip(m_body, ValueLabel(id), right - controlW, mid - 15, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE8CB");
+                chipHit(right - controlW, controlW, [this, id](int d) { Change(id, d); }, true);
+            } else if (row.kind == RowKind::Module) {
                 auto action = row.action;
-                actionButton(row.id.starts_with(L"button:") ? row.id.substr(7) : row.kind == RowKind::Group ? (m_toolGroup == _wtoi(row.id.c_str()) ? L"−" : L"+") : row.id == L"browser-wheel" ?
-                    (m_wheelState == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用")) : ToolText(L"Open", L"打开"),
-                    width - controlW - 12, 8, controlW, [action](int) { action(); });
-            } else if (row.kind == RowKind::Tool) {
-                auto tool = row.tool;
-                // Keep native shortcut/file-selection semantics intact: the helper
-                // opens that provider's established entry point.
-                actionButton(ToolText(L"Settings", L"设置"), width - 90, 42, 78, [tool](int) { LaunchProductivityTool(tool->id, true); });
-                if (tool->event) actionButton(ToolText(L"Open", L"打开"), width - 176, 42, 78, [this, tool](int) { Hide(); LaunchProductivityTool(tool->id); });
+                bool hasSwitch = row.id != L"awake";
+                if (hasSwitch) {
+                    auto id = row.id + L".enabled";
+                    if (visible) Switch(m_body, right - 46 - 34, mid - 14, m_model.Value(id) != L"0", static_cast<int>(m_hits.size()) == m_focus);
+                    chipHit(right - 46 - 34, 46, [this, id](int d) { Change(id, d); }, true);
+                }
+                int index = static_cast<int>(m_hits.size());
+                if (visible) {
+                    if (index == m_focus) Plate(m_body, ox + 4, at + 4, cw - 8, s.h - 8, 14, 0x1EFFFFFF);
+                    Text(m_body, L"\xE76C", right - 14, mid - 7, 14, 14, 10, 0.7f, false, L"Segoe Fluent Icons");
+                }
+                AddHit(cx - 6 + ox, panelY, cx - 6 + ox + cw, panelY + s.h, [action](int) { action(); }, s.y);
+            } else {  // an action
+                auto action = row.action;
+                std::wstring label = row.id.starts_with(L"button:") ? row.id.substr(7) : row.id == L"browser-wheel" ?
+                    (m_wheelState == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用")) : ToolText(L"Open", L"打开");
+                if (visible) Chip(m_body, label, right - controlW, mid - 15, controlW, static_cast<int>(m_hits.size()) == m_focus, L"\xE76C");
+                chipHit(right - controlW, controlW, [action](int) { action(); }, false);
             }
-            y += row.height;
         }
-        if (m_contentHeight > BodyH()) {
-            float thumb = std::max(22.0f, BodyH() * BodyH() / m_contentHeight);
-            Plate(m_content, m_width - 12, kTitle + (BodyH() - thumb) * m_scroll / (m_contentHeight - BodyH()), 3, thumb, 1.5f, 0x80FFFFFF);
+        if (m_contentHeight > bodyH) {
+            float thumb = std::max(28.0f, bodyH * bodyH / m_contentHeight);
+            Plate(m_content, W - 12, m_bodyTop + (bodyH - thumb) * m_scroll / (m_contentHeight - bodyH), 3, thumb, 1.5f, 0x66FFFFFF);
         }
-        float footerY = m_height - kFooter + 12;
-        std::wstring status = !m_error.empty() ? m_error : m_restartPending ? ToolText(L"Saved. Restart YDesk to apply remaining changes.", L"已保存。重启 YDesk 后应用其余更改。") :
-            m_model.Dirty() ? (m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some require restart", L"更改未保存 · 部分项目需要重启") : ToolText(L"Unsaved changes", L"更改未保存")) : ToolText(L"All changes saved", L"所有更改已保存");
-        Text(m_content, status, m_nav + 20, footerY, m_width - m_nav - 40, 22, 11.5f);
-        Button(m_content, ToolText(L"Discard", L"撤销"), m_nav + 20, footerY + 28, 86,
-            [this](int) { m_model.Discard(); m_error.clear(); Render(); }, footerY + 28, -1, false, m_model.Dirty());
-        Button(m_content, ToolText(L"Apply", L"应用"), m_nav + 114, footerY + 28, 86,
-            [this](int) { Apply(); }, footerY + 28, -1, true, m_model.Dirty(), m_model.Dirty());
-        if (m_restartPending) Button(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), m_width - 142, footerY + 28, 124,
-            [this](int) { if (ConfirmDraft() && onRestart) onRestart(); }, footerY + 28);
+
+        // ---- the changes bar: only while there is something to apply (or a restart to make).
+        if (bar) {
+            float by = H - 66, bw = cw;
+            Frosted(m_content, cx, by, bw, 48, 24);
+            Raised(m_content, cx, by, bw, 48, 24, 0x34FFFFFF, 0x14FFFFFF, true);
+            std::wstring status = !m_error.empty() ? m_error : m_restartPending && !m_model.Dirty() ? ToolText(L"Saved. Restart YDesk to apply the rest.", L"已保存。重启 YDesk 以应用其余更改。") :
+                m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some need a restart", L"有未保存的更改 · 部分需要重启") : ToolText(L"Unsaved changes", L"有未保存的更改");
+            Text(m_content, status, cx + 20, by + 14, bw - 300, 22, 12.5f, 0.95f);
+            float x = cx + bw - 10;
+            if (m_model.Dirty()) {
+                float aw = 92; x -= aw;
+                Chip(m_content, ToolText(L"Apply", L"应用"), x, by + 9, aw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
+                AddHit(x, by + 9, x + aw, by + 39, [this](int) { Apply(); });
+                float dw = 92; x -= dw + 8;
+                Chip(m_content, ToolText(L"Discard", L"撤销"), x, by + 9, dw, static_cast<int>(m_hits.size()) == m_focus);
+                AddHit(x, by + 9, x + dw, by + 39, [this](int) { m_model.Discard(); m_error.clear(); Render(); });
+            } else if (m_restartPending) {
+                float rw = 128; x -= rw;
+                Chip(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), x, by + 9, rw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
+                AddHit(x, by + 9, x + rw, by + 39, [this](int) { if (ConfirmDraft() && onRestart) onRestart(); });
+            }
+        }
         if (m_focus >= static_cast<int>(m_hits.size())) m_focus = -1;
     }
     bool Apply() {
@@ -797,7 +975,7 @@ private:
     int HitAt(float x, float y) const {
         for (int i = 0; i < static_cast<int>(m_hits.size()); ++i) {
             auto const& hit = m_hits[i];
-            if (hit.contentY >= 0 && (y < kTitle || y > kTitle + BodyH())) continue;
+            if (hit.contentY >= 0 && (y < m_bodyTop || y > m_bodyBottom)) continue;
             if (x >= hit.rect.left && x <= hit.rect.right && y >= hit.rect.top && y <= hit.rect.bottom) return i;
         }
         return -1;
@@ -823,8 +1001,8 @@ private:
         m_focus = m_focus < 0 ? (direction < 0 ? count - 1 : 0) : (m_focus + direction + count) % count;
         auto const& hit = m_hits[m_focus];
         if (hit.contentY >= 0) {
-            if (hit.rect.top < kTitle) m_scroll = hit.contentY;
-            else if (hit.rect.bottom > kTitle + BodyH()) m_scroll += hit.rect.bottom - kTitle - BodyH() + 8;
+            if (hit.rect.top < m_bodyTop) m_scroll = hit.contentY;
+            else if (hit.rect.bottom > m_bodyBottom) m_scroll += hit.rect.bottom - m_bodyBottom + 8;
         }
         Render();
     }
@@ -846,21 +1024,29 @@ private:
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(hwnd, &p);
             float x = p.x / m_scale - kPad, y = p.y / m_scale - kPad;
             if (x < 0 || y < 0 || x >= m_width || y >= m_height) return HTTRANSPARENT;
-            if (y < 58 && x < m_width - 66) return HTCAPTION;
+            // Anything pressable is the panel's; the header and the empty glass around it move the window.
+            if (HitAt(x, y) >= 0) return HTCLIENT;
+            if (y < m_bodyTop - 8 || (x < kSide && y > 94 + 5 * 44)) return HTCAPTION;
             return HTCLIENT;
         }
-        case WM_EXITSIZEMOVE: {
-            GetWindowRect(hwnd, &m_window);
-            if (m_shown) {
-                ShowWindow(hwnd, SW_HIDE);
-                UpdateBackdrop();
-                Render();
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        case WM_MOVE:
+            // While it is dragged the glass goes with it, showing what is under it at each place (the captures of
+            // the windows below are refreshed a few times a second; the lens follows every move).
+            if (m_shown && m_glass && !m_placing) {
+                GetWindowRect(hwnd, &m_window);
+                LayoutGlass();
+                ULONGLONG now = GetTickCount64();
+                if (now - m_lastBehind > 120) { m_lastBehind = now; RefreshBehind(); }
+                else SetTimer(hwnd, kBehindTimer, 130, nullptr);
             }
-            if (m_glass) m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {m_window.left, m_window.top},
-                static_cast<float>(m_window.right - m_window.left), 1, m_window.left + Px(kPad), m_window.top + Px(kPad));
+            break;
+        case WM_TIMER:
+            if (wp == kBehindTimer) { KillTimer(hwnd, kBehindTimer); if (m_shown) { m_lastBehind = GetTickCount64(); RefreshBehind(); } return 0; }
+            break;
+        case WM_EXITSIZEMOVE:
+            GetWindowRect(hwnd, &m_window);
+            if (m_shown && m_glass) { LayoutGlass(); RefreshBehind(); }
             return 0;
-        }
         case WM_DPICHANGED:
             if (m_shown && !m_rendering && !m_placing) { Place(); Render(); } return 0;
         case WM_DISPLAYCHANGE: if (m_shown && !m_placing) { Place(); Render(); } return 0;
