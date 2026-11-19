@@ -21,6 +21,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"glass.strength", L"glass", L"strength", L"100", true},
     {L"glass.adaptive", L"glass", L"adaptive", L"1", true},
     {L"glass.rainbow", L"glass", L"rainbow", L"100", true},
+    {L"desktop.syncnew", L"desktop", L"syncnew", L"1", false},
     {L"dock.maximized", L"dock", L"maximized", L"shrink", false},
     {L"dock.middleclose", L"dock", L"middleclose", L"1", false},
     {L"dock.middlekill", L"dock", L"middlekill", L"1", false},

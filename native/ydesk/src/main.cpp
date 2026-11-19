@@ -485,6 +485,7 @@ int RunShell(HINSTANCE instance) {
             if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));
         };
         dock.onEditApps = [&] { apps.ShowForEditing(); };
+        dock.onSyncApps = [&] { apps.SyncNow(); start.Rescan(true); };  // Apps and Desktop catch up with the installed apps
         dock.onArrangeTray = [&] {
             if (statusBar && ydesk::TrayBridgeEnabled()) statusBar->OpenTray();
             else ydesk::ProductivityError(L"Enable the status bar and tray, then restart YDesk before arranging tray icons.", L"请先启用状态栏和托盘，并重启 YDesk，再整理托盘图标。");

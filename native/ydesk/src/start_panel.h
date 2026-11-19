@@ -10,6 +10,7 @@
 #pragma once
 
 #include "adaptive_material.h"
+#include "app_sync.h"
 #include "apps_catalog.h"
 #include "behind_windows.h"
 #include "effects.h"
@@ -124,6 +125,7 @@ public:
         }
         m_wake.notify_all();
         if (m_worker.joinable()) m_worker.join();
+        if (m_rescan.joinable()) m_rescan.join();
         DestroyWindow(m_hwnd);
     }
 
@@ -151,8 +153,29 @@ public:
         TakeFocus();
     }
 
+    // Start also learns of apps installed since it started (a scan on a worker thread, at most once a minute).
+    void Rescan(bool force = false) {
+        if (!m_catalogReady || (!force && GetTickCount64() - m_lastScan < 60000) || m_rescanning.exchange(true)) return;
+        if (m_rescan.joinable()) m_rescan.join();
+        HWND hwnd = m_hwnd;
+        m_rescan = std::thread([this, hwnd] {
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            try {
+                auto* scan = new Catalog(LoadInstalledApps(), LoadDesktopItems());
+                AppSync::Get().Merge(scan->second, scan->first);
+                SortByName(scan->first);
+                SortByName(scan->second);
+                m_lastScan = GetTickCount64();
+                if (!PostMessageW(hwnd, kRescanMessage, 0, reinterpret_cast<LPARAM>(scan))) delete scan;
+            } catch (...) {}
+            winrt::uninit_apartment();
+            m_rescanning = false;
+        });
+    }
     void Show() {
         if (m_shown) return;
+        Rescan();
         // Reveal the Dock before Place reads its top edge, even over a game.
         if (onVisibility) onVisibility(true);
         m_query.clear();
@@ -234,7 +257,7 @@ public:
 
 private:
     static constexpr UINT kCatalogMessage = WM_APP + 20, kIconMessage = WM_APP + 21, kSmallIconMessage = WM_APP + 22,
-                          kRedrawMessage = WM_APP + 23, kCloseMessage = WM_APP + 24, kAvatarMessage = WM_APP + 25;
+                          kRedrawMessage = WM_APP + 23, kCloseMessage = WM_APP + 24, kAvatarMessage = WM_APP + 25, kRescanMessage = WM_APP + 26;
     static constexpr UINT_PTR kCaretTimer = 1, kHideTimer = 2, kFocusTimer = 3;
     // Layout in dips: Down Aero's Start, 640 x 600.
     static constexpr float kW = 640, kH = 600, kMargin = 30, kRadius = 30, kPad = 26, kSearchY = 22, kSearchH = 40, kCellW = 98, kCellH = 92,
@@ -841,6 +864,8 @@ private:
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             auto* catalog = new Catalog(LoadInstalledApps(), LoadDesktopItems());
+            AppSync::Get().Merge(catalog->second, catalog->first);
+            m_lastScan = GetTickCount64();
             SortByName(catalog->first);
             SortByName(catalog->second);
             if (!PostMessageW(hwnd, kCatalogMessage, 0, reinterpret_cast<LPARAM>(catalog))) delete catalog;
@@ -1227,6 +1252,20 @@ private:
                 OnCatalog(catalog.get());
                 return 0;
             }
+            case kRescanMessage: {  // a later scan: the apps (and synced Desktop entries) that were not there before
+                std::unique_ptr<Catalog> scan(reinterpret_cast<Catalog*>(lp));
+                bool added = false;
+                auto absorb = [&](std::vector<CatalogItem>& items, std::vector<Cell*>& cells) {
+                    for (auto& item : items) {
+                        bool known = std::any_of(cells.begin(), cells.end(), [&](Cell* c) { return Lower(c->item.launch) == Lower(item.launch); });
+                        if (!known) { cells.push_back(MakeCell(std::move(item))); added = true; }
+                    }
+                };
+                absorb(scan->first, m_apps);
+                absorb(scan->second, m_desktop);
+                if (added && m_shown) Rebuild();
+                return 0;
+            }
             case kAvatarMessage: {
                 auto bitmap = reinterpret_cast<HBITMAP>(lp);
                 auto surface = m_gpu.SurfaceFromBitmap(bitmap, static_cast<int>(Px(32)));
@@ -1432,7 +1471,9 @@ private:
     Spring m_scroll{}, m_folderOpen{};
     ElasticMotion m_motion{StartTuning()};  // opening and closing (elastic_motion.h)
     std::chrono::steady_clock::time_point m_last{};
-    std::thread m_worker;
+    std::thread m_worker, m_rescan;
+    std::atomic<bool> m_rescanning{false};
+    std::atomic<ULONGLONG> m_lastScan{0};
     std::mutex m_mutex;
     std::condition_variable m_wake;
     std::deque<IconJob> m_jobs;

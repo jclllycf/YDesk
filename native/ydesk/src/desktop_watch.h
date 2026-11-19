@@ -11,26 +11,26 @@ namespace ydesk {
 // Event driven: sleeps indefinitely when the directories are unchanged.
 class DesktopWatch {
 public:
-    DesktopWatch(std::vector<std::wstring> const& paths, std::function<void()> changed) {
+    DesktopWatch(std::vector<std::wstring> const& paths, std::function<void()> changed, bool subtree = false, bool initial = true) {
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!m_stop) return;
         m_handles.push_back(m_stop);
         for (auto const& path : paths) {
             if (path.empty() || m_handles.size() >= MAXIMUM_WAIT_OBJECTS) continue;
-            HANDLE h = FindFirstChangeNotificationW(path.c_str(), FALSE,
+            HANDLE h = FindFirstChangeNotificationW(path.c_str(), subtree ? TRUE : FALSE,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
             if (h != INVALID_HANDLE_VALUE) m_handles.push_back(h);
             else Log(L"Apps: desktop watch unavailable (%lu)", GetLastError());
         }
-        m_thread = std::thread([this, changed = std::move(changed)] {
+        m_thread = std::thread([this, changed = std::move(changed), initial] {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             auto refresh = [&] {
                 try { changed(); }
                 catch (...) { Log(L"Apps: desktop refresh failed; retaining previous catalog"); }
             };
-            refresh(); // Watches are armed before the initial reconciliation.
+            if (initial) refresh(); // Watches are armed before the initial reconciliation.
             while (true) {
                 DWORD result = WaitForMultipleObjects(static_cast<DWORD>(m_handles.size()), m_handles.data(), FALSE, INFINITE);
                 if (result == WAIT_OBJECT_0 || result == WAIT_FAILED) break;

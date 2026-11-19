@@ -6,6 +6,7 @@
 // included), closes with Esc, a click on empty space or after launching.
 #pragma once
 
+#include "app_sync.h"
 #include "apps_catalog.h"
 #include "desktop_watch.h"
 #include "launcher_layout.h"
@@ -19,6 +20,7 @@
 #include <imm.h>
 #include <windowsx.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -92,6 +94,7 @@ public:
     }
 
     ~Launchpad() {
+        m_appsWatch.reset();
         m_desktopWatch.reset();
         m_frameTarget.reset();
         m_wallpaper->NeedSurface(this, false);
@@ -102,9 +105,12 @@ public:
         m_wake.notify_all();
         if (m_worker.joinable()) m_worker.join();
         if (m_iconWorker.joinable()) m_iconWorker.join();
+        if (m_rescan.joinable()) m_rescan.join();
         MSG pending{};
         while (PeekMessageW(&pending, m_hwnd, kDesktopMessage, kDesktopMessage, PM_REMOVE))
             delete reinterpret_cast<std::vector<CatalogItem>*>(pending.lParam);
+        while (PeekMessageW(&pending, m_hwnd, kAppsMessage, kAppsMessage, PM_REMOVE))
+            delete reinterpret_cast<Catalog*>(pending.lParam);
         DestroyWindow(m_hwnd);
     }
 
@@ -122,8 +128,11 @@ public:
         }
     }
 
+    // Apps and Desktop catch up with what was installed (the Settings app's "Sync now" asks for this too).
+    void SyncNow() { Rescan(); }
     void Show() {
         if (m_shown) return;
+        if (m_catalogReady && GetTickCount64() - m_lastScan > 60000) Rescan();  // (Store apps change no file)
         TraceVisibility(L"apps: show");
         KillTimer(m_hwnd, kHideTimer);
         m_focusing = true;
@@ -213,7 +222,7 @@ public:
 private:
     struct MaterialTarget { HWND hwnd; bool queued = false; };
     static constexpr UINT kCatalogMessage = WM_APP + 10, kIconMessage = WM_APP + 11, kSmallIconMessage = WM_APP + 12,
-                          kMaterialMessage = WM_APP + 13, kDesktopMessage = WM_APP + 14;
+                          kMaterialMessage = WM_APP + 13, kDesktopMessage = WM_APP + 14, kAppsMessage = WM_APP + 15;
     static constexpr UINT_PTR kCaretTimer = 1, kFocusTimer = 2, kHideTimer = 3, kMaterialTimer = 4, kDesktopTimer = 5;
     static constexpr int kMaterialFrameMs = 33;  // the lenses follow the wallpaper at most ~30 times a second
     // Layout in dips.
@@ -1027,9 +1036,12 @@ private:
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             auto* catalog = new Catalog(LoadInstalledApps(), LoadDesktopItems());
+            AppSync::Get().Merge(catalog->second, catalog->first);
+            RememberApps(catalog->first);
             SortByName(catalog->first);
             SortByName(catalog->second);
             if (!PostMessageW(hwnd, kCatalogMessage, 0, reinterpret_cast<LPARAM>(catalog))) delete catalog;
+            m_lastScan = GetTickCount64();
             ProcessIconJobs(hwnd);
             winrt::uninit_apartment();
         });
@@ -1078,11 +1090,15 @@ private:
         }
         m_catalogReady = true;
         m_desktopWatch = std::make_unique<DesktopWatch>(
-            DesktopFolders(), [hwnd = m_hwnd] {
+            DesktopFolders(), [this, hwnd = m_hwnd] {
                 auto* items = new std::vector<CatalogItem>(LoadDesktopItems());
+                AppSync::Get().Merge(*items, KnownApps());
                 SortByName(*items);
                 if (!PostMessageW(hwnd, kDesktopMessage, 0, reinterpret_cast<LPARAM>(items))) delete items;
             });
+        // Apps follow the installed software: the Start menu's folders (an installer adds its shortcut there) are watched;
+        // Store apps leave no file there, so opening Apps also rescans when the last scan is old.
+        m_appsWatch = std::make_unique<DesktopWatch>(StartMenuFolders(), [this] { Rescan(); }, true, false);
         Log(L"Apps: %u apps, %u desktop items", static_cast<unsigned>(m_cells[0].size()), static_cast<unsigned>(m_cells[1].size()));
         ApplyFilter();
         // Warm the current page, not hundreds of hidden apps on both tabs.
@@ -1121,6 +1137,73 @@ private:
     }
 
     // ---- input ----------------------------------------------------------------
+    static std::vector<std::wstring> StartMenuFolders() {
+        std::vector<std::wstring> folders;
+        for (auto id : {FOLDERID_CommonPrograms, FOLDERID_Programs}) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path))) folders.push_back(path);
+            CoTaskMemFree(path);
+        }
+        return folders;
+    }
+    // The scan of installed apps as of the last catalog (the desktop watch merges the synced apps from it).
+    void RememberApps(std::vector<CatalogItem> const& apps) { std::lock_guard lock(m_appsMutex); m_apps = apps; }
+    std::vector<CatalogItem> KnownApps() { std::lock_guard lock(m_appsMutex); return m_apps; }
+    // A fresh scan on a worker thread (never on the UI thread): Apps, and the Desktop with the apps that came after.
+    void Rescan() {
+        if (m_rescanning.exchange(true)) return;
+        if (m_rescan.joinable()) m_rescan.join();
+        HWND hwnd = m_hwnd;
+        m_rescan = std::thread([this, hwnd] {
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            try {
+                auto* scan = new Catalog(LoadInstalledApps(), LoadDesktopItems());
+                int fresh = AppSync::Get().Merge(scan->second, scan->first);
+                if (fresh) Log(L"Apps: %d new app(s) found; they are on the Desktop", fresh);
+                RememberApps(scan->first);
+                SortByName(scan->first);
+                SortByName(scan->second);
+                m_lastScan = GetTickCount64();
+                if (!PostMessageW(hwnd, kAppsMessage, 0, reinterpret_cast<LPARAM>(scan))) delete scan;
+            } catch (...) { Log(L"Apps: rescan failed; keeping the previous catalog"); }
+            winrt::uninit_apartment();
+            m_rescanning = false;
+        });
+    }
+    void ReconcileApps() {
+        if (!m_pendingApps) return;
+        if (m_editing || m_contextMenu || m_openFolder >= 0 || m_renameFolder >= 0) { SetTimer(m_hwnd, kDesktopTimer, 400, nullptr); return; }
+        auto items = std::move(m_pendingApps);
+        auto& cells = m_cells[0];
+        std::map<std::wstring, size_t> existing;
+        for (size_t i = 0; i < cells.size(); ++i) existing[Lower(cells[i].item.launch)] = i;
+        std::vector<bool> seen(cells.size());
+        bool changed = false;
+        for (auto& item : *items) {
+            auto found = existing.find(Lower(item.launch));
+            if (found == existing.end()) { cells.push_back(MakeCell(std::move(item))); changed = true; continue; }
+            size_t i = found->second;
+            seen[i] = true;
+            auto& cell = cells[i];
+            if (!cell.present || cell.item.name != item.name || cell.item.group != item.group) { cell.item = std::move(item); cell.present = true; cell.labelMade = false; changed = true; }
+        }
+        for (size_t i = 0; i < seen.size(); ++i) if (!seen[i] && cells[i].present) {  // uninstalled
+            cells[i].present = false; cells[i].visual.IsVisible(false);
+            cells[i].icon.Brush(nullptr); cells[i].icon.Shadow(nullptr); cells[i].label.Brush(nullptr);
+            cells[i].iconRequested = false; cells[i].labelMade = false; changed = true;
+        }
+        if (changed) Log(L"Apps: catalog now %u apps", static_cast<unsigned>(cells.size()));
+        if (changed && m_tab == 0) {
+            int page = CurrentPage();
+            ApplyFilter();
+            m_page.target = static_cast<float>(std::clamp(page, 0, m_pageCount - 1));
+            m_page.Snap();
+            Layout();
+            if (m_shown) Wake();
+        }
+    }
+
     void ReconcileDesktop() {
         if (!m_pendingDesktop) return;
         // Do not move a target underneath a drag, menu, or open collection.
@@ -1479,6 +1562,14 @@ private:
                 m_pendingDesktop.reset(reinterpret_cast<std::vector<CatalogItem>*>(lp));
                 ReconcileDesktop();
                 return 0;
+            case kAppsMessage: {
+                std::unique_ptr<Catalog> scan(reinterpret_cast<Catalog*>(lp));
+                m_pendingApps = std::make_unique<std::vector<CatalogItem>>(std::move(scan->first));
+                m_pendingDesktop = std::make_unique<std::vector<CatalogItem>>(std::move(scan->second));
+                ReconcileApps();
+                ReconcileDesktop();
+                return 0;
+            }
             case kIconMessage: OnIcon(reinterpret_cast<Cell*>(wp), reinterpret_cast<HBITMAP>(lp), false); return 0;
             case kSmallIconMessage: OnIcon(reinterpret_cast<Cell*>(wp), reinterpret_cast<HBITMAP>(lp), true); return 0;
             case WM_ACTIVATE:
@@ -1737,8 +1828,13 @@ private:
     wuc::ShapeVisual m_searchRimVisual{nullptr};
     // Stable addresses: icon workers may still hold a cell while new shortcuts arrive.
     std::deque<Cell> m_cells[2];
-    std::unique_ptr<DesktopWatch> m_desktopWatch;
-    std::unique_ptr<std::vector<CatalogItem>> m_pendingDesktop;
+    std::unique_ptr<DesktopWatch> m_desktopWatch, m_appsWatch;
+    std::unique_ptr<std::vector<CatalogItem>> m_pendingDesktop, m_pendingApps;
+    std::thread m_rescan;
+    std::atomic<bool> m_rescanning{false};
+    std::atomic<ULONGLONG> m_lastScan{0};
+    std::mutex m_appsMutex;
+    std::vector<CatalogItem> m_apps;  // the last scan of installed apps
     std::vector<wuc::CompositionSurfaceBrush> m_titleBrushes[2];
     std::vector<winrt::Windows::Foundation::Numerics::float2> m_titleSizes[2];
     std::vector<wuc::SpriteVisual> m_headerVisuals, m_dots;

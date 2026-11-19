@@ -9,7 +9,7 @@ namespace ydesk {
 
 inline constexpr wchar_t kSettingsWindowClass[] = L"YDeskSettings";
 inline constexpr wchar_t kDockWindowClass[] = L"YDeskDock";
-inline constexpr UINT kDockEditAppsMessage = WM_APP + 94, kDockArrangeTrayMessage = WM_APP + 95;  // Dock::kEditAppsMessage, kArrangeTrayMessage
+inline constexpr UINT kDockEditAppsMessage = WM_APP + 94, kDockArrangeTrayMessage = WM_APP + 95, kDockSyncAppsMessage = WM_APP + 96;  // Dock::kEditAppsMessage, kArrangeTrayMessage
 inline constexpr ULONG_PTR kSettingsPageCopyData = 0x59504147;   // 'YPAG': the page to show (text)
 inline constexpr ULONG_PTR kSettingsKeyCopyData = 0x59534554;    // 'YSET': a setting key that was saved (to the Dock)
 

@@ -1,6 +1,7 @@
 // One lazily-created settings window, using Start's live window backdrop and
 // tinted PanelStyle material. No resident polling or separate web runtime.
 #pragma once
+#include "settings_app.h"
 #include "module_catalog.h"
 #include "package_module.h"
 #include "adaptive_material.h"
@@ -407,6 +408,9 @@ private:
             Setting(L"skin.quicksettings", L"Quick Settings skin", L"快捷设置材质", L"Keep the current setting unless you want to change the native panel skin.", L"保留当前设置；仅在需要更换原生快捷面板材质时调整。");
             break;
         case 2:
+            Setting(L"desktop.syncnew", L"Newly installed apps come to the Desktop", L"新安装的应用自动加入桌面", L"Apps is the scan of everything installed; the Desktop is what was on your desktop plus apps that arrive later. A new app is added to the Desktop view (your desktop folder is never touched).", L"Apps 是已安装应用的扫描汇总；桌面是原本在桌面的快捷方式加上之后新增的应用。新应用会加入桌面视图（不会改动你的桌面文件夹）。");
+            Action(ToolText(L"Sync Apps and Desktop now", L"立即同步 Apps 与桌面"), ToolText(L"Rescan the installed apps and bring any new ones to the Desktop.", L"重新扫描已安装的应用，并把新应用加入桌面。"), [] { if (HWND dock = FindWindowW(kDockWindowClass, nullptr)) PostMessageW(dock, kDockSyncAppsMessage, 0, 0); });
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Sync", L"同步"));
             Setting(L"dock.maximized", L"When an app is maximized", L"应用最大化时", L"Keep the Dock size or use the compact Dock.", L"保持 Dock 大小，或使用紧凑尺寸。");
             Setting(L"dock.middleclose", L"Middle click closes the app", L"中键单击关闭应用", L"Middle-click an app icon to close its windows.", L"鼠标中键单击应用图标，关闭其窗口。");
             Setting(L"dock.middlekill", L"Ctrl + middle click ends the task", L"Ctrl + 中键强制结束任务", L"Ctrl + middle-click ends the app's process without asking. Explorer, Windows and YDesk are protected.", L"Ctrl + 中键单击将直接结束应用进程，不再询问。资源管理器、Windows 和 YDesk 受保护。");
