@@ -45,6 +45,11 @@ static void Out(char const* fmt, ...) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // No crash pop-ups from this host or from the processes its module starts (they inherit the error mode).
+    // Quick Accent's own exit path (Application.Exit in PowerAccent.UI) throws when it is told to stop, which
+    // Windows otherwise reports with an "Exception Processing Message 0xc0000005" box on every YDesk restart.
+    // The fault is still recorded in the Application event log.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // the Runner is an MTA process; some modules (Find My Mouse) create a DispatcherQueue and need COM initialised
     if (argc != 3 && argc != 4) { Out("error usage"); return 2; }
     bool keep = argc == 4 && std::wstring(argv[3]) == L"keep";  // leave what enable()/config applied in place when the host exits (shell registrations)
