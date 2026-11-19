@@ -59,6 +59,20 @@ inline ULONGLONG AppInstalledAt(CatalogItem const& item) {
     return newest;
 }
 
+// Not for the Desktop: Windows' own tools and utilities (they are in Apps), and YDesk itself.
+inline bool SkipForDesktop(CatalogItem const& app) {
+    std::wstring key = Lower(app.launch);
+    // Windows' own programs: by their folder (the System32 / SysWOW64 / Windows known-folder ids, or a path under the Windows folder).
+    for (auto const* system : {L"shell:appsfolder\\{1ac14e77", L"shell:appsfolder\\{d65231b0", L"shell:appsfolder\\{f38bf404", L"shell:appsfolder\\{6d809377"})
+        if (key.rfind(system, 0) == 0) return true;
+    wchar_t windows[MAX_PATH]{}; GetWindowsDirectoryW(windows, MAX_PATH);
+    if (key.find(Lower(windows)) != std::wstring::npos) return true;
+    std::wstring name = Lower(app.name);
+    for (auto const* word : {L"powershell", L"live captions", L"voice access", L"steps recorder", L"ydesk", L"undo blank desktop", L"restore windows taskbar", L"show windows taskbar", L"hyper-v"})
+        if (name.find(word) != std::wstring::npos) return true;
+    return app.group == kSystem ||key.find(L"\\ydesk\\") != std::wstring::npos ||key.find(L"ydesk.exe") != std::wstring::npos || key.find(L"ydesk-") != std::wstring::npos;
+}
+
 class AppSync {
 public:
     static AppSync& Get() { static AppSync sync; return sync; }
@@ -76,7 +90,7 @@ public:
             ULONGLONG cutoff = NowFileTime() - 30ULL * 24 * 3600 * 10000000ULL;
             for (auto const& app : apps) {
                 m_known.insert(Lower(app.launch));
-                if (AppInstalledAt(app) >= cutoff) { m_synced.insert(Lower(app.launch)); ++fresh; }
+                if (!SkipForDesktop(app) && AppInstalledAt(app) >= cutoff) { m_synced.insert(Lower(app.launch)); ++fresh; Log(L"Apps: on the Desktop (recent): %ls", app.name.c_str()); }
             }
             m_loaded = true;
             Save();
@@ -84,7 +98,10 @@ public:
             bool changed = false;
             for (auto const& app : apps) {
                 std::wstring key = Lower(app.launch);
-                if (m_known.insert(key).second) { m_synced.insert(key); ++fresh; changed = true; }
+                if (m_known.insert(key).second) {
+                    changed = true;
+                    if (!SkipForDesktop(app)) { m_synced.insert(key); ++fresh; Log(L"Apps: new app on the Desktop: %ls", app.name.c_str()); }
+                }
             }
             if (changed) Save();
         } else {  // sync off: new apps are still remembered, so turning it on does not flood the Desktop
