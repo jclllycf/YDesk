@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = false; int distance = 14; };
+    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -81,27 +81,14 @@ private:
         POINT cursor{}; GetCursorPos(&cursor); m_grab = {cursor.x - r.left, cursor.y - r.top}; m_startCursor = cursor;
         m_edges = m_options.snap ? CollectEdges(hwnd) : Edges{};
         m_samples.push_back({GetTickCount64(), r.left, r.top});
-        // (Nothing is hooked or adjusted during the drag: the system moves the window smoothly by itself.)
+        // The drag is only watched (the position is noted a few times a second); the window is never corrected
+        // during it, so the system moves it smoothly. The release does the rest (glide, edge catch).
+        if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     void Track(HWND hwnd) {
-        if (m_adjusting) return;  // our own correction raises this event again
         RECT r{}; GetWindowRect(hwnd, &r);
-        POINT cursor{}; GetCursorPos(&cursor);
-        // Where the system's move loop puts the window: the grab point follows the cursor. The release speed is measured on
-        // that raw position, so the magnet below does not distort it.
-        RECT raw{cursor.x - m_grab.x, cursor.y - m_grab.y, cursor.x - m_grab.x + (r.right - r.left), cursor.y - m_grab.y + (r.bottom - r.top)};
-        m_samples.push_back({GetTickCount64(), raw.left, raw.top});
-        if (m_samples.size() > 40) m_samples.erase(m_samples.begin(), m_samples.begin() + 20);
-        // Magnet: while a visible edge is within `distance` of a screen/window edge, the window is held exactly on it
-        // (until the cursor has pulled it further than `distance` away, so it also peels off cleanly).
-        if (!m_options.snap || (GetAsyncKeyState(VK_MENU) & 0x8000) || m_edges.xs.empty()) return;
-        if (cursor.x == m_startCursor.x && cursor.y == m_startCursor.y) return;  // a keyboard move: the pointer did not move, so there is nothing to follow
-        RECT want = Magnet(hwnd, raw);
-        if (want.left != r.left || want.top != r.top) {
-            m_adjusting = true;
-            SetWindowPos(hwnd, nullptr, want.left, want.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            m_adjusting = false;
-        }
+        m_samples.push_back({GetTickCount64(), r.left, r.top});
+        if (m_samples.size() > 12) m_samples.erase(m_samples.begin(), m_samples.begin() + 6);
     }
     struct Edges { std::vector<int> xs, ys; };
     // Edges a dragged window can stick to: every monitor's work area and the visible edges of the other windows.
@@ -129,6 +116,10 @@ private:
         return RECT{vl - offL, vt - offT, vl - offL + (win.right - win.left), vt - offT + (win.bottom - win.top)};
     }
     void RemoveLocationHook() { if (m_locationHook) { UnhookWinEvent(m_locationHook); m_locationHook = nullptr; } }
+    // Released: a short throw, as the Windhawk mod "Slick Window Arrangement" does it (reference: its settings and
+    // physics, written here from that description): the release velocity is read from the last samples, the window
+    // keeps moving with that velocity, losing `slowdown` % of it every 15.6 ms (so it stops after about 0.1 s of
+    // travel), and an edge of the work area within `distance` catches it: it is held on the edge and stops on that axis.
     void End(HWND hwnd) {
         RemoveLocationHook();
         if (hwnd != m_window) return;
@@ -137,25 +128,55 @@ private:
         if (now.right - now.left != m_startRect.right - m_startRect.left || now.bottom - now.top != m_startRect.bottom - m_startRect.top) return;  // a resize, not a move
         if (IsZoomed(window)) return;
         bool noSnap = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-        // Release velocity (pixels per second) from the last ~90 ms of the drag.
-        double vx = 0, vy = 0; ULONGLONG t1 = GetTickCount64();
-        if (m_options.slide && m_samples.size() >= 2) {
-            auto last = m_samples.back();
-            if (t1 - last.t < 120) {
-                for (auto it = m_samples.rbegin(); it != m_samples.rend(); ++it)
-                    if (last.t - it->t >= 70 || std::next(it) == m_samples.rend()) {
-                        double dt = (last.t - it->t) / 1000.0; if (dt > 0.01) { vx = (last.x - it->x) / dt; vy = (last.y - it->y) / dt; } break;
-                    }
-            }
+        double vx = 0, vy = 0;
+        ULONGLONG t1 = GetTickCount64();
+        if (m_options.slide && m_samples.size() >= 2 && t1 - m_samples.back().t < 100) {
+            auto const& last = m_samples.back();
+            auto const& prev = m_samples.size() >= 3 ? m_samples[m_samples.size() - 3] : m_samples[m_samples.size() - 2];
+            double dt = static_cast<double>(last.t - prev.t);
+            if (dt >= 1) { vx = 1000.0 * (last.x - prev.x) / dt; vy = 1000.0 * (last.y - prev.y) / dt; }
         }
-        (void)vx; (void)vy;  // no glide: the window stays where it was let go
-        RECT target = now;
-        if (!noSnap && m_options.snap && !m_edges.xs.empty()) target = Magnet(window, target);
-        if (target.left == now.left && target.top == now.top) return;
-        double distance = std::hypot(static_cast<double>(target.left - now.left), static_cast<double>(target.top - now.top));
-        int duration = static_cast<int>(std::clamp(90.0 + distance * 3.0, 90.0, 180.0));  // a short settle onto the edge
+        bool snap = !noSnap && m_options.snap && !m_edges.xs.empty();
         if (m_anim.joinable()) m_anim.join();
-        m_anim = std::thread([this, window, now, target, duration] { Animate(window, now, target, duration); });
+        double slowdown = std::clamp(m_options.slowdown, 1, 99);
+        m_anim = std::thread([this, window, now, vx, vy, snap, slowdown] { Glide(window, now, vx, vy, snap, slowdown); });
+    }
+    void Glide(HWND window, RECT from, double vx, double vy, bool snap, double slowdown) {
+        timeBeginPeriod(1);
+        double x = from.left, y = from.top, friction = (100.0 - slowdown) / 100.0;
+        int width = from.right - from.left;
+        (void)width;
+        ULONGLONG last = GetTickCount64(), began = last;
+        RECT placed = from;
+        bool settleOnly = std::hypot(vx, vy) < 60;  // no throw: only a short settle onto a near edge
+        for (int frame = 0; frame < 60; ++frame) {
+            if (m_cancel || !IsWindow(window)) break;
+            ULONGLONG nowTick = GetTickCount64();
+            double dt = std::clamp((nowTick - last) / 1000.0, 0.004, 0.05); last = nowTick;
+            if (!settleOnly) {
+                x += vx * dt; y += vy * dt;
+                double decay = std::pow(friction, dt / 0.0156);  // per 15.6 ms frame, whatever the real frame time
+                vx *= decay; vy *= decay;
+            }
+            RECT want{static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y)), 0, 0};
+            want.right = want.left + (from.right - from.left); want.bottom = want.top + (from.bottom - from.top);
+            want = Clamp(window, want);
+            if (snap) {
+                RECT caught = Magnet(window, want);
+                if (caught.left != want.left) { want.left = caught.left; want.right = caught.right; x = caught.left; vx = 0; }
+                if (caught.top != want.top) { want.top = caught.top; want.bottom = caught.bottom; y = caught.top; vy = 0; }
+            }
+            RECT cur{}; GetWindowRect(window, &cur);
+            if (cur.left != placed.left || cur.top != placed.top) { if (frame > 0) break; }  // something else moved it
+            if (want.left != cur.left || want.top != cur.top) {
+                if (!SetWindowPos(window, nullptr, want.left, want.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) break;  // elevated or gone
+                placed = want;
+            } else placed = cur;
+            if (settleOnly ? (placed.left == want.left && placed.top == want.top) : (std::hypot(vx, vy) < 25)) break;
+            if (nowTick - began > 900) break;
+            DwmFlush();
+        }
+        timeEndPeriod(1);
     }
     // The title bar must stay reachable: keep the window inside its monitor's work area (at least a strip of it).
     static RECT Clamp(HWND window, RECT want) {
