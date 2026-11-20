@@ -18,6 +18,9 @@ struct CatalogModule {
     wchar_t const* openEvent = L"";     // original named event that opens the tool (used by the settings page "Open" button)
 };
 inline constexpr CatalogModule kCatalog[] = {
+    {L"fancyzones", L"PowerToys.FancyZonesModuleInterface.dll", L"FancyZones (layouts)", L"FancyZones 布局", L"Windows & layout", L"窗口和布局",
+     L"The PowerToys window layouts: hold Shift while dragging a window to drop it into a zone of the active layout; the shortcut opens the layout editor. Runs the original module.", L"PowerToys 窗口布局：拖动窗口时按住 Shift，把窗口放入当前布局的分区；快捷键打开布局编辑器。运行原版模块。",
+     {{L"0", L"Open the layout editor", L"打开布局编辑器"}, {}, {}, {}}},
     {L"alwaysontop", L"PowerToys.AlwaysOnTopModuleInterface.dll", L"Always On Top", L"置顶窗口", L"Windows & layout", L"窗口和布局",
      L"Pin any window above others with a shortcut. Runs the original module.", L"用快捷键将任意窗口置于最前。运行原版模块。",
      {{L"0", L"Pin / unpin window", L"置顶 / 取消置顶"}, {L"1", L"Increase opacity", L"增加不透明度"}, {L"2", L"Decrease opacity", L"降低不透明度"}, {}}},

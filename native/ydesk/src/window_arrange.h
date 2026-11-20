@@ -78,6 +78,15 @@ private:
         if (!m_options.snap && !m_options.slide) return;
         RECT r{}; GetWindowRect(hwnd, &r);
         m_window = hwnd; m_startRect = r; m_startVisible = Visible(hwnd);
+        {  // (read once: during the drag nothing is asked of DWM or the monitors, so each event costs almost nothing)
+            RECT win{}; GetWindowRect(hwnd, &win);
+            m_offL = m_startVisible.left - win.left; m_offT = m_startVisible.top - win.top;
+            m_vw = m_startVisible.right - m_startVisible.left; m_vh = m_startVisible.bottom - m_startVisible.top;
+            m_dpi = GetDpiForWindow(hwnd) / 96.0;
+            m_screens.clear();
+            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
+                MONITORINFO mi{sizeof(mi)}; if (GetMonitorInfoW(m, &mi)) reinterpret_cast<std::vector<MONITORINFO>*>(p)->push_back(mi); return TRUE; }, reinterpret_cast<LPARAM>(&m_screens));
+        }
         POINT cursor{}; GetCursorPos(&cursor); m_grab = {cursor.x - r.left, cursor.y - r.top}; m_startCursor = cursor;
         m_edges = m_options.snap ? CollectEdges(hwnd) : Edges{};
         m_samples.push_back({GetTickCount64(), r.left, r.top});
@@ -98,21 +107,21 @@ private:
         if (m_samples.size() > 12) m_samples.erase(m_samples.begin(), m_samples.begin() + 6);
         if (!m_options.snap || m_options.resist <= 0 || (GetAsyncKeyState(VK_MENU) & 0x8000)) return;
         if (cursor.x == m_startCursor.x && cursor.y == m_startCursor.y) return;  // a keyboard move
-        MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi)) return;
-        RECT vis = Visible(hwnd), win{}; GetWindowRect(hwnd, &win);
-        int offL = vis.left - win.left, offT = vis.top - win.top, vw = vis.right - vis.left, vh = vis.bottom - vis.top;
+        int offL = m_offL, offT = m_offT, vw = m_vw, vh = m_vh;
         int vl = raw.left + offL, vt = raw.top + offT;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
-        int limit = static_cast<int>(m_options.resist * dpi);
-        auto outer = [&](int x, int y) { return MonitorFromPoint({x, y}, MONITOR_DEFAULTTONULL) == nullptr; };  // no other screen beyond this edge
-        RECT work = mi.rcWork; int midY = cursor.y, midX = cursor.x;
-        // Only an edge the window was inside of when the drag began (a window already across an edge is left alone).
+        int limit = static_cast<int>(m_options.resist * m_dpi);
+        // The screen the pointer is on (from the list read at the start) and whether another screen lies beyond an edge.
+        MONITORINFO const* mi = nullptr;
+        for (auto const& m : m_screens) if (cursor.x >= m.rcMonitor.left && cursor.x < m.rcMonitor.right && cursor.y >= m.rcMonitor.top && cursor.y < m.rcMonitor.bottom) mi = &m;
+        if (!mi) return;
+        auto outer = [&](int x, int y) { for (auto const& m : m_screens) if (x >= m.rcMonitor.left && x < m.rcMonitor.right && y >= m.rcMonitor.top && y < m.rcMonitor.bottom) return false; return true; };
+        RECT work = mi->rcWork; int midY = cursor.y, midX = cursor.x;
+        if (vl > work.left + limit && vl + vw < work.right - limit && vt > work.top + limit && vt + vh < work.bottom - limit) return;  // far from every edge: nothing to do
         RECT startVis = m_startVisible;
-        if (vl < work.left && work.left - vl <= limit && startVis.left >= work.left && outer(mi.rcMonitor.left - 4, midY)) vl = work.left;
-        else if (vl + vw > work.right && vl + vw - work.right <= limit && startVis.right <= work.right && outer(mi.rcMonitor.right + 4, midY)) vl = work.right - vw;
-        if (vt < work.top && work.top - vt <= limit && startVis.top >= work.top) vt = work.top;  // (above the work area: the status bar)
-        else if (vt + vh > work.bottom && vt + vh - work.bottom <= limit && startVis.bottom <= work.bottom && outer(midX, mi.rcMonitor.bottom + 4)) vt = work.bottom - vh;
+        if (vl < work.left && work.left - vl <= limit && startVis.left >= work.left && outer(mi->rcMonitor.left - 4, midY)) vl = work.left;
+        else if (vl + vw > work.right && vl + vw - work.right <= limit && startVis.right <= work.right && outer(mi->rcMonitor.right + 4, midY)) vl = work.right - vw;
+        if (vt < work.top && work.top - vt <= limit && startVis.top >= work.top) vt = work.top;
+        else if (vt + vh > work.bottom && vt + vh - work.bottom <= limit && startVis.bottom <= work.bottom && outer(midX, mi->rcMonitor.bottom + 4)) vt = work.bottom - vh;
         int wantL = vl - offL, wantT = vt - offT;
         if (wantL != r.left || wantT != r.top) {
             m_adjusting = true;
@@ -239,7 +248,7 @@ private:
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
     HWINEVENTHOOK m_startHook{}, m_locationHook{};
-    HWND m_window{}; RECT m_startRect{}, m_startVisible{}; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
+    HWND m_window{}; RECT m_startRect{}, m_startVisible{}; int m_offL = 0, m_offT = 0, m_vw = 0, m_vh = 0; double m_dpi = 1; std::vector<MONITORINFO> m_screens; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
     std::atomic<bool> m_cancel{false};
 };
 }  // namespace ydesk
