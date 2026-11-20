@@ -118,6 +118,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"windowarrange.snap", L"windowarrange", L"snap", L"1", false},
     {L"windowarrange.slide", L"windowarrange", L"slide", L"1", false},
     {L"windowarrange.grab", L"windowarrange", L"grab", L"1", false},
+    {L"windowarrange.slowdown", L"windowarrange", L"slowdown", L"20", false},
     {L"peek.enabled", L"peek", L"enabled", L"0", false},
     {L"peek.hotkey", L"peek", L"hotkey", L"Ctrl+Space", false},
     {L"peek.space", L"peek", L"space", L"1", false},
@@ -148,6 +149,7 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     if (id == L"colorpicker.format") return ValidColorFormat(value);
     if (id == L"colorpicker.history") return ValidColorHistory(value);
     if (id == L"colorpicker.hotkey" || id == L"peek.hotkey" || id == L"cmdpal.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
+    if (id == L"windowarrange.slowdown") return value == L"40" || value == L"28" || value == L"20" || value == L"14" || value == L"9";
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
     if (id == L"glass.strength" || id == L"glass.rainbow") {

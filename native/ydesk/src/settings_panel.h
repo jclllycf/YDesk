@@ -555,6 +555,7 @@ private:
             Setting(L"windowarrange.enabled", L"Window arrangement", L"窗口排列", L"Glide and snap after dragging a window.", L"拖动窗口后滑行并吸附。");
             Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window when you let go; pushing a window out through a screen edge takes a little force. Hold Alt during the drag to move freely.", L"松手时，25 像素内的屏幕边缘会吸住窗口；把窗口拖出屏幕边缘需要用一点力。拖动中按住 Alt 可不受阻力自由移动。");
             Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");
+            Setting(L"windowarrange.slowdown", L"Glide after release", L"松手滑行距离", L"How far a window keeps sliding when you let go while moving it. Click to change.", L"边拖动边松手时，窗口继续滑行的距离。点击切换。");
             Setting(L"windowarrange.grab", L"Also for Grab And Move", L"同样用于抓取并移动", L"Windows moved with PowerToys Grab And Move (hold Alt before the drag) get the same edge resistance and edge catch. Needs Grab And Move switched on in Tools.", L"用 PowerToys 抓取并移动（拖动前按住 Alt）移动的窗口，同样有边缘阻力和边缘吸附。需要在工具里打开抓取并移动。");
             bool snapOn = SnapShown();
             Action(ToolText(L"Windows layouts bar when dragging to the top", L"拖到屏幕顶部时的 Windows 布局条"), snapOn ?
@@ -696,6 +697,7 @@ private:
         if (id == L"colorpicker.history") return value;
         if (id == L"awake.until") return value.empty() ? ToolText(L"Not set", L"未设置") : std::wstring(value).replace(10, 1, L" ");
         if (id == L"awake.minutes") return value + ToolText(L" min", L" 分钟");
+        if (id == L"windowarrange.slowdown") return value == L"40" ? ToolText(L"Very short", L"很短") : value == L"28" ? ToolText(L"Short", L"短") : value == L"14" ? ToolText(L"Long", L"长") : value == L"9" ? ToolText(L"Very long", L"很长") : ToolText(L"Medium", L"中");
         if (id == L"dock.maximized") return value == L"keep" ? ToolText(L"Keep size", L"保持大小") : ToolText(L"Compact", L"紧凑");
         if (id == L"glass.strength" || id == L"glass.rainbow") return value + L" %";
         return value == L"0" ? ToolText(L"Off", L"关") : ToolText(L"On", L"开");
@@ -722,6 +724,10 @@ private:
             auto const& list = ColorFormats();
             size_t at = std::find(list.begin(), list.end(), value) - list.begin();
             value = list[(at + (direction < 0 ? list.size() - 1 : 1)) % list.size()];
+        } else if (id == L"windowarrange.slowdown") {  // how far a released window glides: more slowdown per frame = shorter
+            static std::vector<std::wstring> const steps{L"40", L"28", L"20", L"14", L"9"};
+            size_t at = std::find(steps.begin(), steps.end(), value) - steps.begin(); if (at >= steps.size()) at = 2;
+            value = steps[(at + (direction < 0 ? steps.size() - 1 : 1)) % steps.size()];
         } else if (id == L"colorpicker.history") {
             int n = _wtoi(value.c_str()); n = std::clamp(n + (direction < 0 ? -5 : 5), 1, 100); value = std::to_wstring(n);
         } else if (id == L"awake.until") {
