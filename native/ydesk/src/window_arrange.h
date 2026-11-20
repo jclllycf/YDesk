@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; };
+    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 0; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -92,8 +92,9 @@ private:
         m_samples.push_back({GetTickCount64(), r.left, r.top});
         // The drag is only watched (the position is noted a few times a second); the window is never corrected
         // during it, so the system moves it smoothly. The release does the rest (glide, edge catch).
-        DWORD pid = 0, tid = GetWindowThreadProcessId(hwnd, &pid);  // only this window's thread: nothing else is watched
-        if (!m_locationHook) m_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &WindowArrangement::OnEvent, pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        // No hook on the window at all (an event per move step costs the dragged program time): the pointer is read on a
+        // 16 ms timer of this thread, which is all the release speed needs.
+        if (!m_timer) m_timer = SetTimer(nullptr, 0, 16, &WindowArrangement::OnTimer);
     }
     // While dragging: note the position (for the release speed) and, at the outer edges of the screen, a resistance: the
     // window is held on the edge of the work area (the bottom of the status bar is the top edge) until the pointer has pulled
@@ -154,7 +155,8 @@ private:
         vl += best(vl, vw, m_edges.xs); vt += best(vt, vh, m_edges.ys);
         return RECT{vl - offL, vt - offT, vl - offL + (win.right - win.left), vt - offT + (win.bottom - win.top)};
     }
-    void RemoveLocationHook() { if (m_locationHook) { UnhookWinEvent(m_locationHook); m_locationHook = nullptr; } }
+    static void CALLBACK OnTimer(HWND, UINT, UINT_PTR, DWORD) { auto& self = Instance(); if (self.m_window) self.Track(self.m_window); }
+    void RemoveLocationHook() { if (m_timer) { KillTimer(nullptr, m_timer); m_timer = 0; } }
     // Released: a short throw, as the Windhawk mod "Slick Window Arrangement" does it (reference: its settings and
     // physics, written here from that description): the release velocity is read from the last samples, the window
     // keeps moving with that velocity, losing `slowdown` % of it every 15.6 ms (so it stops after about 0.1 s of
@@ -247,7 +249,7 @@ private:
     }
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
-    HWINEVENTHOOK m_startHook{}, m_locationHook{};
+    HWINEVENTHOOK m_startHook{}; UINT_PTR m_timer{};
     HWND m_window{}; RECT m_startRect{}, m_startVisible{}; int m_offL = 0, m_offT = 0, m_vw = 0, m_vh = 0; double m_dpi = 1; std::vector<MONITORINFO> m_screens; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
     std::atomic<bool> m_cancel{false};
 };

@@ -37,6 +37,14 @@ void RestartYDesk() {
     if (ydesk::StartToolProcess(exe, L"--after " + std::to_wstring(pid))) PostMessageW(dock, WM_CLOSE, 0, 0);
 }
 
+// Restart YDesk and Explorer together: the new YDesk waits for the old one, Explorer is relaunched by Windows.
+void RestartYDeskAndExplorer() {
+    RestartYDesk();
+    Sleep(1200);
+    wchar_t sys[MAX_PATH]{}; GetSystemDirectoryW(sys, MAX_PATH);
+    ydesk::StartToolProcess(std::wstring(sys) + L"\taskkill.exe", L"/f /im explorer.exe");
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -66,6 +74,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             ydesk::SettingsPanel panel(gpu, wallpaper, instance);
             panel.onChanged = [](std::wstring const& key) { TellYDesk(key); };
             panel.onRestart = [] { RestartYDesk(); };
+            panel.onRestartAll = [] { RestartYDeskAndExplorer(); };
             panel.onEditApps = [] { if (HWND dock = RunningDock()) PostMessageW(dock, ydesk::kDockEditAppsMessage, 0, 0); };
             panel.onArrangeTray = [] { if (HWND dock = RunningDock()) PostMessageW(dock, ydesk::kDockArrangeTrayMessage, 0, 0); };
             panel.onHidden = [] { PostQuitMessage(0); };  // closing the window ends the app

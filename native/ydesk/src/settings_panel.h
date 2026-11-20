@@ -33,7 +33,7 @@ public:
     SettingsPanel(SettingsPanel const&) = delete;
     SettingsPanel& operator=(SettingsPanel const&) = delete;
     std::function<void(std::wstring const&)> onChanged;
-    std::function<void()> onRestart, onEditApps, onArrangeTray, onHidden;
+    std::function<void()> onRestart, onRestartAll, onEditApps, onArrangeTray, onHidden;
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
     void Show(std::wstring page = L"") {
@@ -129,6 +129,7 @@ private:
     wuc::ContainerVisual m_lens{nullptr};  // the held knob (a lens), moved directly while dragged
     std::wstring m_animSwitch, m_pressedSwitch;  // the switch whose knob springs across now / is held
     std::wstring m_capturing;  // setting id whose shortcut is being captured
+    int m_snapWant = -1; bool m_explorerPending = false;
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
     bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
     std::wstring m_providerSummary;
@@ -450,6 +451,8 @@ private:
         return text;
     }
     // Windows' own "show snap layouts when I drag a window to the top" (HKCU ...\Explorer\Advanced\EnableSnapBar): on unless set to 0.
+    bool SnapShown() const { return m_snapWant >= 0 ? m_snapWant != 0 : SnapBarOn(); }
+    bool Pending() const { return m_model.Dirty() || m_snapWant >= 0; }
     static bool SnapBarOn() {
         DWORD value = 1, size = sizeof(value);
         RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"EnableSnapBar", RRF_RT_REG_DWORD, nullptr, &value, &size);
@@ -536,12 +539,14 @@ private:
             ModuleBack();
             Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"Drag a window as usual. Let go while moving and it keeps gliding a short way and slows to a stop (about a tenth of a second of travel); a screen edge within 25 px catches it and holds it there. Nothing is changed during the drag, so it never stutters. Hold Alt when you release to skip the edge catch. Works from outside the apps (no injection); elevated windows are left alone. Reference: the Windhawk mod Slick Window Arrangement (rewritten natively).", L"照常拖动窗口。边移动边松手，窗口会再滑行一小段并慢慢停下（约十分之一秒的行程）；25 像素内的屏幕边缘会把它吸住并停在那里。拖动过程中不做任何改动，所以不会卡顿。松手时按住 Alt 可跳过边缘吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。参考 Windhawk 的 Slick Window Arrangement（已用原生方式重写）。"), 150);
             Setting(L"windowarrange.enabled", L"Window arrangement", L"窗口排列", L"Glide and snap after dragging a window.", L"拖动窗口后滑行并吸附。");
-            Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window; pulling it through takes a little force.", L"25 像素内的屏幕边缘会吸住窗口；把窗口拖出边缘需要用一点力。");
+            Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window when you let go.", L"松手时，25 像素内的屏幕边缘会吸住窗口。");
             Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");
-            Action(ToolText(L"Windows layouts bar when dragging to the top", L"拖到屏幕顶部时的 Windows 布局条"), SnapBarOn() ?
-                ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off to stop it appearing by accident (Windows reads this when Explorer restarts or you sign in again).", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后不会再误触出现（Windows 在资源管理器重启或重新登录后才会读取这项设置）。") :
-                ToolText(L"Off: nothing appears when you drag a window to the top. If the bar still shows, Windows has not read the change yet: restart Explorer or sign in again.", L"已关闭：把窗口拖到顶部不会再出现布局条。如果布局条仍然出现，说明 Windows 还没读到这项更改：请重启资源管理器或重新登录。"), [this] { SetSnapBar(!SnapBarOn()); Render(); }, 92);
-            m_rows.back().id = L"button:" + std::wstring(SnapBarOn() ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"开启"));
+            bool snapOn = SnapShown();
+            Action(ToolText(L"Windows layouts bar when dragging to the top", L"拖到屏幕顶部时的 Windows 布局条"), snapOn ?
+                ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off, press Apply, then restart YDesk and Explorer together.", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后点击“应用”，再一起重启 YDesk 和资源管理器即可生效。") :
+                ToolText(L"Off: nothing appears when you drag a window to the top (takes effect after Apply and restarting YDesk and Explorer).", L"已关闭：把窗口拖到顶部不会再出现布局条（应用并一起重启 YDesk 和资源管理器后生效）。"),
+                [this] { bool want = !SnapShown(); m_snapWant = want == SnapBarOn() ? -1 : (want ? 1 : 0); Render(); }, 92);
+            m_rows.back().id = L"button:" + std::wstring(snapOn ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"开启"));
             ResetModule(L"windowarrange.");
             return;
         }
@@ -966,7 +971,7 @@ private:
             if (ih > 0) Text(m_content, intro, cx + 84, ty + 29, textW, ih + 4, 12.5f, 0.78f);
             hy += hh;
         }
-        bool bar = m_model.Dirty() || m_restartPending || !m_error.empty();
+        bool bar = Pending() || m_restartPending || !m_error.empty();
         m_bodyTop = hy + 14;
         m_bodyBottom = H - (bar ? 74 : 14);
 
@@ -1081,21 +1086,22 @@ private:
             float by = H - 62, bw = cw;
             Frosted(m_content, cx, by, bw, 48, 20);
             Plate(m_content, cx, by, bw, 48, 20, kCard);
-            std::wstring status = !m_error.empty() ? m_error : m_restartPending && !m_model.Dirty() ? ToolText(L"Saved. Restart YDesk to apply the rest.", L"已保存。重启 YDesk 以应用其余更改。") :
+            std::wstring status = !m_error.empty() ? m_error : m_restartPending && !Pending() ? (m_explorerPending ? ToolText(L"Saved. Restart YDesk and Explorer together to apply.", L"已保存。一起重启 YDesk 和资源管理器后生效。") : ToolText(L"Saved. Restart YDesk to apply the rest.", L"已保存。重启 YDesk 以应用其余更改。")) :
+                m_snapWant >= 0 && !m_model.Dirty() ? ToolText(L"Unsaved changes · needs YDesk and Explorer restart", L"有未保存的更改 · 需要重启 YDesk 和资源管理器") :
                 m_model.RestartNeeded() ? ToolText(L"Unsaved changes · some need a restart", L"有未保存的更改 · 部分需要重启") : ToolText(L"Unsaved changes", L"有未保存的更改");
             Text(m_content, status, cx + 18, by + 14, bw - 300, 22, 12.5f, 0.92f);
             float x = cx + bw - 12;
-            if (m_model.Dirty()) {
+            if (Pending()) {
                 float aw = 90; x -= aw;
                 Chip(m_content, ToolText(L"Apply", L"应用"), x, by + 10, aw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
                 AddHit(x, by + 10, x + aw, by + 38, [this](int) { Apply(); });
                 float dw = 90; x -= dw + 8;
                 Chip(m_content, ToolText(L"Discard", L"撤销"), x, by + 10, dw, static_cast<int>(m_hits.size()) == m_focus);
-                AddHit(x, by + 10, x + dw, by + 38, [this](int) { m_model.Discard(); m_error.clear(); Render(); });
+                AddHit(x, by + 10, x + dw, by + 38, [this](int) { m_model.Discard(); m_snapWant = -1; m_error.clear(); Render(); });
             } else if (m_restartPending) {
-                float rw = 128; x -= rw;
-                Chip(m_content, ToolText(L"Restart YDesk", L"重启 YDesk"), x, by + 10, rw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
-                AddHit(x, by + 10, x + rw, by + 38, [this](int) { if (ConfirmDraft() && onRestart) onRestart(); });
+                float rw = m_explorerPending ? 200 : 128; x -= rw;
+                Chip(m_content, m_explorerPending ? ToolText(L"Restart YDesk + Explorer", L"重启 YDesk 和资源管理器") : ToolText(L"Restart YDesk", L"重启 YDesk"), x, by + 10, rw, static_cast<int>(m_hits.size()) == m_focus, nullptr, true);
+                AddHit(x, by + 10, x + rw, by + 38, [this](int) { if (!ConfirmDraft()) return; if (m_explorerPending && onRestartAll) onRestartAll(); else if (onRestart) onRestart(); });
             }
         }
         m_animSwitch.clear();
@@ -1104,7 +1110,8 @@ private:
     bool Apply() {
         bool restart = m_model.RestartNeeded();
         std::vector<std::wstring> changed; DWORD error{};
-        if (!m_model.Save(changed, error)) {
+        if (m_snapWant >= 0) { SetSnapBar(m_snapWant != 0); m_snapWant = -1; m_explorerPending = true; restart = true; }
+        if (m_model.Dirty() && !m_model.Save(changed, error)) {
             m_error = error == ERROR_SHARING_VIOLATION ? ToolText(L"Settings changed elsewhere. Close and reopen before retrying.", L"设置已在别处更改，请关闭后重新打开再试。") :
                 ToolText(L"Could not save settings. Your current preferences are unchanged.", L"无法保存设置，当前偏好保持不变。");
             Render(); return false;
@@ -1121,12 +1128,12 @@ private:
         m_error.clear(); Render(); return true;
     }
     bool ConfirmDraft() {
-        if (!m_model.Dirty()) return true;
+        if (!Pending()) return true;
         int choice = MessageBoxW(m_hwnd, ToolText(L"Apply your changes before closing?", L"关闭前应用更改吗？"),
             L"YDesk", MB_YESNOCANCEL | MB_ICONQUESTION);
         if (choice == IDCANCEL) return false;
         if (choice == IDYES) return Apply();
-        m_model.Discard(); return true;
+        m_model.Discard(); m_snapWant = -1; return true;
     }
     void RequestClose() { if (ConfirmDraft()) Hide(); }
     int HitAt(float x, float y) const {
