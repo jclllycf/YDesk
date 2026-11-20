@@ -3,6 +3,7 @@
 #pragma once
 #include "settings_app.h"
 #include "module_catalog.h"
+#include "tool_usage.h"
 #include "package_module.h"
 #include "adaptive_material.h"
 #include "behind_windows.h"
@@ -325,14 +326,23 @@ private:
         root.Children().InsertAtTop(v);
         return v;
     }
+    // The faces: Latin in Segoe UI Variable (Display for titles, Text for body); Chinese in Microsoft YaHei UI, Light for body
+    // and Semibold-weight for titles, so both read open and even.
+    static bool HasCjk(std::wstring const& text) { for (wchar_t c : text) if (c >= 0x2E80) return true; return false; }
+    static wchar_t const* FaceFor(std::wstring const& text, bool strong, wchar_t const* requested) {
+        if (!wcscmp(requested, L"Segoe Fluent Icons")) return requested;
+        if (HasCjk(text)) return strong ? L"Microsoft YaHei UI" : L"Microsoft YaHei UI Light";
+        return strong ? L"Segoe UI Variable Display" : L"Segoe UI Variable Text";
+    }
     void Text(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, float h,
               float font = 13, float alpha = 1, bool strong = false, wchar_t const* family = L"Segoe UI Variable Text") {
+        family = FaceFor(text, strong, family);
         if (text.empty() || w <= 0 || h <= 0) return;
         int width = static_cast<int>(std::ceil(Px(w))), height = static_cast<int>(std::ceil(Px(h)));
         auto surface = m_gpu.NewSurface(width, height);
         winrt::com_ptr<IDWriteTextFormat> format;
         if (FAILED(m_gpu.DWrite()->CreateTextFormat(family, nullptr,
-            strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            strong && !HasCjk(text) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, Px(font), L"", format.put()))) return;
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         winrt::com_ptr<IDWriteTextLayout> layout;
@@ -374,7 +384,9 @@ private:
     }
     // A tool as one card: its state, a switch (the module's own on/off) and Options, which opens its page.
     void Module(wchar_t const* id, std::wstring title, int page) {
-        m_rows.push_back({RowKind::Module, id, std::move(title), ModuleStatus(id), nullptr, [this, page] { m_page = page; m_scroll = 0; m_focus = -1; Render(); }, 72});
+        std::wstring detail = ModuleStatus(id);
+        if (auto const* usage = FindToolUsage(id); usage && usage->chord[0]) detail += L"  ·  " + std::wstring(usage->chord);
+        m_rows.push_back({RowKind::Module, id, std::move(title), std::move(detail), nullptr, [this, page] { m_page = page; m_scroll = 0; m_focus = -1; Render(); }, 72});
     }
     void Header(std::wstring title) { m_rows.push_back({RowKind::Header, L"", std::move(title), L"", nullptr, {}, 44}); }
     static void LaunchToolkit() {
@@ -448,6 +460,15 @@ private:
         RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"EnableSnapBar", REG_DWORD, &value, sizeof(value));
         SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"WindowsSettings"), SMTO_ABORTIFHUNG, 1000, nullptr);
     }
+    // The tool a page belongs to (its id), for the usage text.
+    static wchar_t const* ToolOfPage(int page) {
+        if (page == 100) return L"awake";
+        if (page == 101) return L"colorpicker";
+        if (page >= 102 && page < 102 + static_cast<int>(std::size(kCatalog))) return kCatalog[page - 102].id;
+        if (page >= 200 && page < 200 + static_cast<int>(std::size(kPackages))) return kPackages[page - 200].id;
+        switch (page) { case 400: return L"peek"; case 500: return L"classicmenu"; case 510: return L"windowarrange"; case 520: return L"folderpicker"; case 530: return L"resredirect"; case 540: return L"filesizes"; }
+        return L"";
+    }
     static int FancyZonesIndex() { for (size_t i = 0; i < std::size(kCatalog); ++i) if (!wcscmp(kCatalog[i].id, L"fancyzones")) return static_cast<int>(i); return 0; }
     void ModuleBack() {}  // (the way back is drawn in the header of a tool page)
     void ResetModule(std::wstring const& prefix) {
@@ -518,10 +539,9 @@ private:
             Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window; pulling it through takes a little force.", L"25 像素内的屏幕边缘会吸住窗口；把窗口拖出边缘需要用一点力。");
             Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");
             Action(ToolText(L"Windows layouts bar when dragging to the top", L"拖到屏幕顶部时的 Windows 布局条"), SnapBarOn() ?
-                ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off to stop it appearing by accident.", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后不会再误触出现。") :
-                ToolText(L"Off: nothing appears when you drag a window to the top.", L"已关闭：把窗口拖到顶部不会再出现布局条。"), [this] { SetSnapBar(!SnapBarOn()); Render(); }, 92);
+                ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off to stop it appearing by accident (Windows reads this when Explorer restarts or you sign in again).", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后不会再误触出现（Windows 在资源管理器重启或重新登录后才会读取这项设置）。") :
+                ToolText(L"Off: nothing appears when you drag a window to the top. If the bar still shows, Windows has not read the change yet: restart Explorer or sign in again.", L"已关闭：把窗口拖到顶部不会再出现布局条。如果布局条仍然出现，说明 Windows 还没读到这项更改：请重启资源管理器或重新登录。"), [this] { SetSnapBar(!SnapBarOn()); Render(); }, 92);
             m_rows.back().id = L"button:" + std::wstring(SnapBarOn() ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"开启"));
-            Module(L"fancyzones", ToolText(L"Layouts (PowerToys FancyZones)", L"布局（PowerToys FancyZones）"), 102 + FancyZonesIndex());
             ResetModule(L"windowarrange.");
             return;
         }
@@ -755,7 +775,7 @@ private:
     D2D1_SIZE_F Measure(std::wstring const& text, float maxW, float font, bool strong = false) const {
         if (text.empty()) return {0, 0};
         winrt::com_ptr<IDWriteTextFormat> format;
-        if (FAILED(m_gpu.DWrite()->CreateTextFormat(L"Segoe UI Variable Display", nullptr, strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+        if (FAILED(m_gpu.DWrite()->CreateTextFormat(FaceFor(text, strong, L"Segoe UI Variable Text"), nullptr, strong && !HasCjk(text) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font, L"", format.put()))) return {0, font * 1.4f};
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         winrt::com_ptr<IDWriteTextLayout> layout;
@@ -909,6 +929,13 @@ private:
         // ---- the toolbar: back (on a tool's page) and the pane's name; Windows' buttons at the right.
         CaptionButtons();
         Rows();
+        if (m_page >= 100) {  // how to use it, under the tool's own description
+            if (auto const* usage = FindToolUsage(ToolOfPage(m_page))) {
+                std::wstring title = ToolText(L"How to use", L"使用方法");
+                if (usage->chord[0]) title += L"  ·  " + std::wstring(usage->chord);
+                if (m_rows.size() >= 1 && m_rows[0].kind == RowKind::Note) m_rows.insert(m_rows.begin() + 1, Row{RowKind::Note, L"", std::move(title), ToolText(usage->en, usage->zh), nullptr, {}, 90});
+            }
+        }
         size_t first = 0;
         std::wstring title = PageName(navPage), intro = m_page >= 100 ? L"" : PageIntro(m_page);
         if (m_page >= 100 && !m_rows.empty() && m_rows[0].kind == RowKind::Note) { title = m_rows[0].title; intro = m_rows[0].detail; first = 1; }
@@ -998,8 +1025,8 @@ private:
                 if (row.kind == RowKind::Header) Text(m_body, row.title, ox + 12, at + 8, cw - 24, 20, 12, 0.55f, true);
                 else {
                     float th = Measure(row.title, cw - 24, 12.5f, true).height;
-                    Text(m_body, row.title, ox + 12, at + 4, cw - 24, th + 4, 12.5f, 0.85f, true);
-                    if (!row.detail.empty()) Text(m_body, row.detail, ox + 12, at + 4 + th + 2, cw - 24, s.h - th - 8, 11.5f, 0.55f);
+                    Text(m_body, row.title, ox + 12, at + 4, cw - 24, th + 4, 13, 0.97f, true);
+                    if (!row.detail.empty()) Text(m_body, row.detail, ox + 12, at + 4 + th + 2, cw - 24, s.h - th - 8, 12, 0.78f);
                 }
                 continue;
             }
