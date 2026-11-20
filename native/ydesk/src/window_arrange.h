@@ -105,9 +105,10 @@ private:
         if (!m_timer) m_timer = SetTimer(nullptr, 0, 16, &WindowArrangement::OnTimer);
         Hold(hwnd, cursor);
     }
-    // While dragging: only the position is noted (for the release speed). Nothing is ever set on the window.
-    // Every 16 ms also: Alt held during a title-bar drag frees the pointer (no resistance while it is held); a side that was
-    // pushed through is armed again as soon as the window is back inside the work area on that side.
+    // While dragging: the position is noted (for the release speed), and the pointer holds are kept up. Nothing is ever set on
+    // the window. Every 16 ms also: Alt held during a title-bar drag frees the pointer (no resistance while it is held); a
+    // side that was pushed through is armed again as soon as the window is back inside the work area on that side; the
+    // middle-of-the-screen walls are armed on the far side once the window has been pushed past the middle.
     void Track(HWND hwnd) {
         POINT cursor{}; GetCursorPos(&cursor);
         (void)hwnd;
@@ -123,12 +124,30 @@ private:
         rearm(m_clip.top, m_armed.top, m_virt.top, cursor.y > m_armed.top + 1);
         rearm(m_clip.right, m_armed.right, m_virt.right, cursor.x < m_armed.right - 2);
         rearm(m_clip.bottom, m_armed.bottom, m_virt.bottom, cursor.y < m_armed.bottom - 2);
-        if (changed) { m_push[0] = m_push[1] = m_push[2] = m_push[3] = 0; ClipCursor(&m_clip); }
+        int margin = std::max(3, static_cast<int>(3 * m_dpi));
+        for (int i = 0; i < 2; ++i) {
+            auto& w = m_wall[i]; if (!w.valid || w.on) continue;
+            int u = i == 0 ? cursor.x : cursor.y;
+            if (w.side < 0 && u > w.at + margin) { w.side = 1; w.on = true; w.push = 0; changed = true; }          // pushed through to the far side: the wall now stands behind it
+            else if (w.side > 0 && u < w.at - margin) { w.side = -1; w.on = true; w.push = 0; changed = true; }
+            else if (w.side < 0 && u < w.at - margin) { w.on = true; w.push = 0; changed = true; }               // gave up pushing: the wall is back
+            else if (w.side > 0 && u > w.at + margin) { w.on = true; w.push = 0; changed = true; }
+        }
+        if (changed) { m_push[0] = m_push[1] = m_push[2] = m_push[3] = 0; Confine(); }
+    }
+    // The area the pointer may move in: the outer-edge limits and, where a middle wall stands, the middle of the screen.
+    void Confine() {
+        RECT c = m_clip;
+        if (m_wall[0].valid && m_wall[0].on) { if (m_wall[0].side < 0) c.right = std::min<LONG>(c.right, m_wall[0].at + 1); else c.left = std::max<LONG>(c.left, m_wall[0].at); }
+        if (m_wall[1].valid && m_wall[1].on) { if (m_wall[1].side < 0) c.bottom = std::min<LONG>(c.bottom, m_wall[1].at + 1); else c.top = std::max<LONG>(c.top, m_wall[1].at); }
+        if (c.left < c.right && c.top < c.bottom) ClipCursor(&c);
     }
     // Edge resistance without touching the window: the pointer is confined to the area in which the dragged window stays
     // inside the work area, so the system itself keeps the window on the edge (no shake). The raw mouse movement still
     // arrives while the pointer is held; once it has pushed `resist` px against a side, that side is let go and the window
-    // follows the pointer out, from exactly where it stood. Coming back inside arms that side again.
+    // follows the pointer out, from exactly where it stood. Coming back inside arms that side again. The middle of the
+    // screen is a wall of the same kind (across and up/down separately): the window comes to rest with its middle on the
+    // middle of the screen and takes the same push to move on, from either side.
     void Hold(HWND hwnd, POINT c0) {
         (void)hwnd;
         if (m_options.resist <= 0 || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) return;
@@ -143,22 +162,34 @@ private:
         if (outer(mon.right + 4, c0.y)) m_armed.right = w.right - (v.right - c0.x) + 1;
         if (outer(c0.x, mon.top - 4)) m_armed.top = w.top + (c0.y - v.top);
         if (outer(c0.x, mon.bottom + 4)) m_armed.bottom = w.bottom - (v.bottom - c0.y) + 1;
-        if (m_armed.left >= m_armed.right || m_armed.top >= m_armed.bottom) return;
+        bool edges = m_armed.left < m_armed.right && m_armed.top < m_armed.bottom;
         // a side only holds while the window is inside on that side (one already outside is armed when it comes back)
         m_clip = m_virt;
-        if (c0.x >= m_armed.left) m_clip.left = m_armed.left;
-        if (c0.y >= m_armed.top) m_clip.top = m_armed.top;
-        if (c0.x < m_armed.right) m_clip.right = m_armed.right;
-        if (c0.y < m_armed.bottom) m_clip.bottom = m_armed.bottom;
+        if (edges) {
+            if (c0.x >= m_armed.left) m_clip.left = m_armed.left;
+            if (c0.y >= m_armed.top) m_clip.top = m_armed.top;
+            if (c0.x < m_armed.right) m_clip.right = m_armed.right;
+            if (c0.y < m_armed.bottom) m_clip.bottom = m_armed.bottom;
+        }
+        // the middle: where the pointer is when the window's middle is on the middle of this screen's work area
+        m_wall[0] = m_wall[1] = Wall{};
+        if (m_options.center) {
+            int cx = (w.left + w.right) / 2, cy = (w.top + w.bottom) / 2;
+            int atX = cx - ((v.left + v.right) / 2 - c0.x), atY = cy - ((v.top + v.bottom) / 2 - c0.y);
+            if (v.right - v.left < w.right - w.left - 8) m_wall[0] = Wall{true, true, c0.x <= atX ? -1 : 1, atX, 0};
+            if (v.bottom - v.top < w.bottom - w.top - 8) m_wall[1] = Wall{true, true, c0.y <= atY ? -1 : 1, atY, 0};
+        }
         m_limit = static_cast<int>(m_options.resist * m_dpi); m_push[0] = m_push[1] = m_push[2] = m_push[3] = 0;
+        if (!edges && !m_wall[0].valid && !m_wall[1].valid) return;
         RAWINPUTDEVICE rid{0x01, 0x02, RIDEV_INPUTSINK, m_msgWnd};
         if (!m_msgWnd || !RegisterRawInputDevices(&rid, 1, sizeof(rid))) return;
         m_clipOn = true; m_freed = !m_grabMode && (GetAsyncKeyState(VK_MENU) & 0x8000);
-        if (!m_freed) ClipCursor(&m_clip);
+        if (!m_freed) Confine();
     }
     void ReleaseHold() {
         if (!m_clipOn) return;
         m_clipOn = false; m_freed = false; ClipCursor(nullptr);
+        m_wall[0] = m_wall[1] = Wall{};
         RAWINPUTDEVICE rid{0x01, 0x02, RIDEV_REMOVE, nullptr}; RegisterRawInputDevices(&rid, 1, sizeof(rid));
     }
     void OnRaw(LPARAM lparam) {
@@ -178,7 +209,14 @@ private:
         side(1, p.y <= m_clip.top, dy, m_clip.top, m_virt.top, -1);
         side(2, p.x >= m_clip.right - 1, dx, m_clip.right, m_virt.right, 1);
         side(3, p.y >= m_clip.bottom - 1, dy, m_clip.bottom, m_virt.bottom, 1);
-        if (changed) ClipCursor(&m_clip);
+        for (int i = 0; i < 2; ++i) {  // the middle walls
+            auto& w = m_wall[i]; if (!w.valid || !w.on) continue;
+            int u = i == 0 ? p.x : p.y, d = i == 0 ? dx : dy;
+            bool held = w.side < 0 ? u >= w.at : u <= w.at, toward = w.side < 0 ? d > 0 : d < 0;
+            if (held && toward) { w.push += std::abs(d); if (w.push >= m_limit) { w.on = false; w.push = 0; changed = true; } }  // let go: Track puts the wall behind the window
+            else if (!toward && d != 0) w.push = 0;
+        }
+        if (changed) Confine();
     }
     static LRESULT CALLBACK RawProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (m == WM_INPUT) { Instance().OnRaw(l); return 0; }
@@ -323,7 +361,8 @@ private:
     }
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
-    HWINEVENTHOOK m_startHook{}; UINT_PTR m_timer{}; HWND m_msgWnd{}; RECT m_clip{}, m_virt{}, m_armed{}; bool m_freed = false, m_grabMode = false, m_grabOption = false, m_grabArmed = true; UINT_PTR m_pollTimer{}; ULONGLONG m_pollRead = 0; int m_push[4]{}, m_limit = 0; bool m_clipOn = false;
+    HWINEVENTHOOK m_startHook{}; UINT_PTR m_timer{}; HWND m_msgWnd{}; struct Wall { bool valid = false, on = false; int side = 0, at = 0, push = 0; };  // a wall at the middle of the screen, on one axis
+    Wall m_wall[2]; RECT m_clip{}, m_virt{}, m_armed{}; bool m_freed = false, m_grabMode = false, m_grabOption = false, m_grabArmed = true; UINT_PTR m_pollTimer{}; ULONGLONG m_pollRead = 0; int m_push[4]{}, m_limit = 0; bool m_clipOn = false;
     HWND m_window{}; RECT m_startRect{}, m_startVisible{}; int m_offL = 0, m_offT = 0, m_vw = 0, m_vh = 0; double m_dpi = 1; std::vector<MONITORINFO> m_screens; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges;
     std::atomic<bool> m_cancel{false};
 };

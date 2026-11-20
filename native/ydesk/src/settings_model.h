@@ -42,6 +42,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"fileexplorer.enabled", L"fileexplorer", L"enabled", L"0", false},
     {L"fancyzones.enabled", L"fancyzones", L"enabled", L"0", false},
     {L"fancyzones.hotkey.0", L"fancyzones", L"hotkey.0", L"", false},
+    {L"fancyzones.restoresize", L"fancyzones", L"restoresize", L"1", false},
     {L"fancyzones.hotkey.ex", L"fancyzones", L"hotkey.ex", L"", false},
     {L"alwaysontop.enabled", L"alwaysontop", L"enabled", L"0", false},
     {L"alwaysontop.hotkey.0", L"alwaysontop", L"hotkey.0", L"", false},

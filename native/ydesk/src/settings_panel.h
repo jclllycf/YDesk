@@ -3,6 +3,7 @@
 #pragma once
 #include "settings_app.h"
 #include "module_catalog.h"
+#include "json_patch.h"
 #include "tool_usage.h"
 #include "package_module.h"
 #include "adaptive_material.h"
@@ -149,7 +150,7 @@ private:
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassExW(&wc);
         HWND created = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW, wc.lpszClassName,
-            ToolText(L"YDesk Settings", L"YDesk 设置"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, nullptr, nullptr, m_instance, this);
+            ToolText(L"YDesk Settings", L"YDesk 设置"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME /* (no frame is drawn; it makes the Dock treat this as a normal window) */, 0, 0, 1, 1, nullptr, nullptr, m_instance, this);
         if (!created) winrt::throw_last_error();
         // Publish the HWND only after every graphics object and listener exists.
         // On a device/COM allocation failure, locals release before this guard
@@ -493,6 +494,23 @@ private:
         return text;
     }
     // Windows' own "show snap layouts when I drag a window to the top" (HKCU ...\Explorer\Advanced\EnableSnapBar): on unless set to 0.
+    // PowerToys FancyZones keeps this option in its own settings.json (and reads it again when the file changes).
+    static void PatchFancyZonesRestore(bool on) {
+        wchar_t base[MAX_PATH]{}; if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH)) return;
+        std::wstring path = std::wstring(base) + L"\\Microsoft\\PowerToys\\FancyZones\\settings.json";
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER size{}; GetFileSizeEx(file, &size);
+        if (size.QuadPart <= 0 || size.QuadPart > 4 * 1024 * 1024) { CloseHandle(file); return; }
+        std::string json(static_cast<size_t>(size.QuadPart), '\0'); DWORD got = 0;
+        ReadFile(file, json.data(), static_cast<DWORD>(json.size()), &got, nullptr); CloseHandle(file); json.resize(got);
+        if (!JsonPatchProperty(json, "fancyzones_restoreSize", on ? "{\"value\":true}" : "{\"value\":false}")) return;
+        std::wstring temp = path + L".ydesk.tmp";
+        HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return;
+        DWORD put = 0; WriteFile(out, json.data(), static_cast<DWORD>(json.size()), &put, nullptr); CloseHandle(out);
+        MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
     // Whether the running Explorer started before the layouts-bar setting was last written (so it has not read it yet).
     static bool ExplorerStale() {
         HKEY key{}; FILETIME written{};
@@ -543,6 +561,8 @@ private:
         for (auto const& s : c.slots) if (s.slot) {
             m_rows.push_back({RowKind::Setting, std::wstring(c.id) + L".hotkey." + s.slot, ToolText(s.en, s.zh), ToolText(L"Press Enter, then the new keys. Left restores the module default. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键，左键恢复模块默认值。快捷键只由 YDesk 持有，冲突会提示。")});
         }
+        if (!wcscmp(c.id, L"fancyzones"))
+            Setting(L"fancyzones.restoresize", L"Restore the original size", L"脱离分区时恢复原大小", L"A window dragged out of its zone goes back to the width and height it had before it was snapped. Apply to keep.", L"把窗口从分区里拖出来时，恢复到贴靠之前的宽度和高度。点击应用后生效。");
         if (*c.openEvent) {
             std::wstring eventName = c.openEvent;
             Action(ToolText(L"Open ", L"打开") + std::wstring(ToolText(c.en, c.zh)), ToolText(L"Opens the tool now (the original module's own trigger). Needs the tool to be enabled.", L"立即打开该工具（原版模块自己的触发方式），需先启用。"), [eventName] {
@@ -1188,6 +1208,7 @@ private:
                 ApplyMaterial();
                 m_glass->Redraw();
             }
+            if (id == L"fancyzones.restoresize") PatchFancyZonesRestore(m_model.Value(id) != L"0");
             if (onChanged) onChanged(id);
         }
         m_error.clear(); Render(); return true;
