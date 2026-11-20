@@ -109,6 +109,7 @@ public:
     // The data behind the current page changed: drawn again in place.
     void Refresh() {
         if (!m_shown || m_dragging >= 0) return;
+        if (m_frost) m_frost->Reset();
         m_pages[m_current].Children().RemoveAll();
         float h = Build(m_pageIndex, m_pages[m_current]);
         if (std::fabs(h - m_toH) > 0.5f) {
@@ -124,7 +125,7 @@ public:
 
 protected:
     StatusPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, wchar_t const* className, float widthDips)
-        : m_gpu(gpu), m_widthDips(widthDips), m_open(StartTuning()) {
+        : m_gpu(gpu), m_widthDips(widthDips), m_open(StartTuning()), m_wallpaperRef(wallpaper) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &StatusPanel::StaticProc;
         wc.hInstance = instance;
@@ -180,6 +181,15 @@ protected:
     virtual void PageShown(int) {}  // a page came up (Show or GoTo): fetch what it needs
     virtual float MaxHeightDips() const { return 600; }
 
+    // Clear glass, as the dock: no frost over the whole panel, only under the words (text_frost.h). For panels
+    // laid out as a Windows surface whose look is "transparent, the lettering frosted" (Win+Space).
+    void MakeClear() {
+        m_root.Children().Remove(m_glass->Visual());
+        m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaperRef, m_behind.get(), PanelStyle(kRadius), m_scale);
+        m_root.Children().InsertAtBottom(m_glass->Visual());
+        m_frost = std::make_unique<TextFrost>(m_gpu, m_scale);
+    }
+
     // ---- building blocks (dips in, px out) ----
     float Px(float d) const { return d * m_scale; }
     float W() const { return Px(m_widthDips); }
@@ -211,6 +221,7 @@ protected:
         }
         v.Offset({std::round(Px(x)), std::round(Px(y)), 0});
         root.Children().InsertAtTop(v);
+        if (m_frost && wcscmp(family, L"Segoe Fluent Icons") != 0) m_frost->Under(v);  // (again after Centre moves it)
         return v;
     }
     wuc::SpriteVisual Glyph(wuc::ContainerVisual const& root, wchar_t const* glyph, float size, float x, float y, float alpha = 0.96f, D2D1_COLOR_F ink = {1, 1, 1, 1}) {
@@ -220,6 +231,7 @@ protected:
     void Centre(wuc::SpriteVisual const& v, float x, float y, float w, float h) {
         auto s = v.Size();
         v.Offset({std::round(Px(x) + (Px(w) - s.x) / 2), std::round(Px(y) + (Px(h) - s.y) / 2), 0});
+        if (m_frost) m_frost->Under(v);
     }
     wuc::SpriteVisual Picture(wuc::ContainerVisual const& root, std::vector<uint32_t> const& pixels, int size, float x, float y, float side, float radius) {
         auto const& c = m_gpu.Compositor();
@@ -286,6 +298,7 @@ protected:
         m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
         m_glass->SetDepth(look.depth);
         m_halo = look.halo;
+        if (m_frost) { m_frost->SetAmount(Px(look.frost)); m_frost->Reset(); }
         int ww = m_window.right - m_window.left, wh = m_window.bottom - m_window.top;
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_window.left, m_window.top, ww, wh, SWP_NOACTIVATE);
         m_root.Size({static_cast<float>(ww), static_cast<float>(wh)});
@@ -514,6 +527,8 @@ protected:
     int m_current = 0, m_pageIndex = 0;
     std::unique_ptr<BehindWindows> m_behind;
     std::unique_ptr<LiquidGlass> m_glass;
+    std::unique_ptr<TextFrost> m_frost;  // only for clear panels (MakeClear)
+    WallpaperSource& m_wallpaperRef;
     ElasticMotion m_open, m_page;
     float m_fromH = 0, m_toH = 0;
     POINT m_anchor{};

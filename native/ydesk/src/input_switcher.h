@@ -21,6 +21,7 @@ public:
     InputSwitcher(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance)
         : StatusPanel(gpu, wallpaper, instance, L"YDeskInputSwitcher", 316) {
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+        MakeClear();  // transparent glass, only the lettering frosted
     }
 
     // Win+Space: opens (its top-right corner at `anchor`) with the next input method in hand; again: moves along.
