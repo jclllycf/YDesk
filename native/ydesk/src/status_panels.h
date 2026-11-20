@@ -125,7 +125,7 @@ public:
 
 protected:
     StatusPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, wchar_t const* className, float widthDips)
-        : m_gpu(gpu), m_widthDips(widthDips), m_open(StartTuning()), m_wallpaperRef(wallpaper) {
+        : m_gpu(gpu), m_widthDips(widthDips), m_wallpaperRef(wallpaper), m_open(StartTuning()) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &StatusPanel::StaticProc;
         wc.hInstance = instance;

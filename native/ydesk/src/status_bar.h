@@ -224,10 +224,20 @@ public:
         m_fullscreen = fullscreen;
         m_behind->SetSuspended(fullscreen);
         ShowWindow(m_hwnd, fullscreen ? SW_HIDE : SW_SHOWNOACTIVATE);
-        if (!fullscreen) {
-            m_behind->Update(m_hwnd, m_window);
-            Redraw();
-        }
+        if (!fullscreen) Settle(0);  // the game gave the screen back (its mode, the desktop's frames) a moment later than this notice
+    }
+    // After a full-screen app or a display change: placed, sampled and drawn again at once and twice more as the desktop
+    // comes back (a remnant of the bar's old picture stayed on screen otherwise).
+    void Settle(int step) {
+        KillTimer(m_hwnd, kSettleTimer);
+        if (m_fullscreen) return;
+        m_settleStep = step;
+        Place();
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        m_behind->Update(m_hwnd, m_window);
+        Redraw();
+        static constexpr UINT delays[] = {200, 700, 1800};
+        if (step < 3) SetTimer(m_hwnd, kSettleTimer, delays[step], nullptr);
     }
 
 private:
@@ -244,7 +254,7 @@ private:
     static constexpr UINT kToolsMessage = WM_APP + 46;
     POINT m_toolsAnchor{};
     HWND m_toolsTarget{};
-    static constexpr UINT_PTR kSecondTimer = 1, kBatteryTimer = 2, kRedrawTimer = 3, kTrayTimer = 4, kSpaceTimer = 5;
+    static constexpr UINT_PTR kSecondTimer = 1, kBatteryTimer = 2, kRedrawTimer = 3, kTrayTimer = 4, kSpaceTimer = 5, kSettleTimer = 6;
     bool m_spaceActive = false;
     // Dips: the strip, its capsules, the gaps.
     static constexpr float kBarH = 28, kIslandH = 24, kIslandTop = 2, kSide = 8, kPadX = 11, kGap = 13, kText = 12.5f, kGlyph = 13.5f;
@@ -982,6 +992,8 @@ private:
                     KillTimer(m_hwnd, kTrayTimer);
                     Rebuild();
                     Redraw();
+                } else if (wp == kSettleTimer) {
+                    Settle(m_settleStep + 1);
                 } else if (wp == kRedrawTimer) {
                     KillTimer(m_hwnd, kRedrawTimer);
                     m_drawnAt = GetTickCount64();
@@ -1085,7 +1097,7 @@ private:
             case WM_DISPLAYCHANGE:
             case WM_SETTINGCHANGE:
                 if (msg == WM_SETTINGCHANGE && lp && wcscmp(reinterpret_cast<wchar_t const*>(lp), L"intl") == 0) m_services->Tick();  // date/time format
-                if (msg == WM_DISPLAYCHANGE) Place();
+                if (msg == WM_DISPLAYCHANGE) { Place(); Settle(0); }
                 return 0;
             case WM_DPICHANGED: {
                 m_scale = HIWORD(wp) / 96.0f;
@@ -1143,6 +1155,7 @@ private:
     HWINEVENTHOOK m_front = nullptr;
     int m_hot = -1, m_wheel = 0, m_modeEpoch = -1;
     ULONGLONG m_drawnAt = 0, m_activationPressAt = 0;
+    int m_settleStep = 0;
     bool m_appbar = false, m_fullscreen = false, m_tracking = false, m_queued = false;
     std::unique_ptr<StripHelper> m_strip;  // (the process holding the top strip under the bar)
     static inline StatusBar* s_bar = nullptr;
