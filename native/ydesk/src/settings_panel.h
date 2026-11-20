@@ -50,6 +50,7 @@ public:
             Place();
             m_shown = true;
             Render();
+            SetTimer(m_hwnd, kLiveTimer, 250, nullptr);
         } catch (...) {
             // A failed first frame must not leave hidden WGC sessions active.
             m_shown = false;
@@ -74,6 +75,7 @@ public:
         // Drafts survive programmatic hiding (for example opening a tool).
         HandBack(m_hwnd, m_previous);
         m_shown = false;
+        KillTimer(m_hwnd, kLiveTimer);
         ShowWindow(m_hwnd, SW_HIDE);
         if (onHidden) onHidden();
         // Stop copying immediately. Release sessions on our next UI message,
@@ -101,7 +103,7 @@ private:
         std::wstring sw;  // a switch: the setting it flips (its knob turns into a lens while held)
     };
     static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62;
-    static constexpr float kPad = 40;
+    static constexpr float kPad = 14;  // (the soft lift only: the window region below makes everything outside it not part of the window)
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
     HINSTANCE m_instance{};
@@ -210,13 +212,18 @@ private:
         }
         m_window = {x, y, x + w, y + h};
         SetWindowPos(m_hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+        if (m_maximized) SetWindowRgn(m_hwnd, nullptr, FALSE);
+        else {  // only the glass and its lift take clicks: the rounded outline of the panel plus the margin
+            int round = static_cast<int>(Px(30 + kPad) * 2);
+            SetWindowRgn(m_hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round), FALSE);
+        }
         m_root.Size({static_cast<float>(w), static_cast<float>(h)});
         m_root.Children().RemoveAll();
         // Match Start exactly: no Apps wallpaper-only override or extra blur.
         LiquidStyle style = PanelStyle(30);
         style.shadowOpacity = 0.14f;  // (a soft lift, never a dark ring)
-        style.shadowBlur = 22;
-        style.shadowOffset = 10;
+        style.shadowBlur = 12;
+        style.shadowOffset = 4;
         m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         auto const& c = m_gpu.Compositor();
@@ -242,7 +249,42 @@ private:
             x + Px(kPad), y + Px(kPad));
         if (wasVisible && m_shown) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
     }
-    static constexpr UINT_PTR kBehindTimer = 7;
+    static constexpr UINT_PTR kBehindTimer = 7, kLiveTimer = 8;
+    size_t m_underSig = 0; ULONGLONG m_lastSample = 0; bool m_samplePending = false;
+    // A fingerprint of the windows under the panel (which, where): it changes when focus moves another window in front or
+    // anything under the panel is opened, closed, moved or resized.
+    size_t UnderSignature() const {
+        size_t h = 1469598103934665603ull; RECT panel = PanelScreen(); int n = 0;
+        for (HWND w = GetWindow(m_hwnd, GW_HWNDNEXT); w && n < 60; w = GetWindow(w, GW_HWNDNEXT)) {
+            RECT r{}, x{};
+            if (!IsWindowVisible(w) || IsIconic(w) || !GetWindowRect(w, &r) || !IntersectRect(&x, &r, &panel)) continue;
+            for (size_t v : {reinterpret_cast<size_t>(w), static_cast<size_t>(r.left), static_cast<size_t>(r.top), static_cast<size_t>(r.right), static_cast<size_t>(r.bottom)}) h = (h ^ v) * 1099511628211ull;
+            ++n;
+        }
+        return h;
+    }
+    // Every 250 ms while open: when what is under the panel changed, the captures are collected again (so a window that
+    // was in front and is no longer does not linger in the glass), and how light it is there is read again (at most about
+    // once a second, with the panel itself left out of the reading), so the glass follows light and dark backgrounds.
+    void LiveTick() {
+        if (!m_shown || !m_glass || !m_behind || IsIconic(m_hwnd) || m_placing || m_rendering) return;
+        size_t sig = UnderSignature(); ULONGLONG now = GetTickCount64();
+        if (sig != m_underSig) { m_underSig = sig; m_samplePending = true; RefreshBehind(); }
+        if (!m_samplePending && now - m_lastSample < 6000) return;
+        if (now - m_lastSample < 1000) return;
+        m_samplePending = false; m_lastSample = now;
+        RECT panel = PanelScreen();
+        SetWindowDisplayAffinity(m_hwnd, 0x11 /* WDA_EXCLUDEFROMCAPTURE */);
+        DwmFlush();
+        Backdrop b = ReadBackdrop(panel);
+        SetWindowDisplayAffinity(m_hwnd, 0);
+        if (!b.valid) return;
+        if (std::fabs(b.mean - m_backdrop.mean) < 0.04f && std::fabs(b.bright - m_backdrop.bright) < 0.04f && std::fabs(b.busy - m_backdrop.busy) < 0.02f) return;
+        m_backdrop = b;
+        ApplyMaterial();
+        m_glass->Redraw();
+        Render();
+    }
     ULONGLONG m_lastBehind = 0;
     void LayoutGlass() {
         m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {m_window.left, m_window.top},
@@ -1210,6 +1252,7 @@ private:
         }
         // An app window with its frame hidden: the whole window is the glass's (and Windows still animates it).
         case WM_NCCALCSIZE: if (wp) return 0; break;
+        case WM_ACTIVATE: if (m_shown && m_glass && m_behind && !m_placing) { m_underSig = UnderSignature(); RefreshBehind(); m_samplePending = true; } break;  // focus moved: what is under the panel is looked at again
         case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, wp, -1);  // (no frame to repaint)
         case WM_NCPAINT: return 0;
         case WM_SIZE:
@@ -1256,6 +1299,7 @@ private:
             }
             break;
         case WM_TIMER:
+            if (wp == kLiveTimer) { LiveTick(); return 0; }
             if (wp == kBehindTimer) { KillTimer(hwnd, kBehindTimer); if (m_shown) { m_lastBehind = GetTickCount64(); RefreshBehind(); } return 0; }
             break;
         case WM_EXITSIZEMOVE:
