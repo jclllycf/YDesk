@@ -177,7 +177,18 @@ private:
             m_away = false;
             return Hide();
         }
-        if (m_away) return Hide();
+        // Win+N lost the keyboard (Windows is closing it): the glass fades out in the same 140 ms as the mod fades the panel's
+        // words (they cannot be followed in their slide, so both leave together instead of one staying behind).
+        if (m_away) {
+            auto now = GetTickCount64();
+            if (!m_fadeAt) m_fadeAt = now;
+            float t = std::min(1.0f, static_cast<float>(now - m_fadeAt) / 140.0f);
+            m_root.Opacity(1.0f - t * t);
+            if (t >= 1.0f) { m_root.Opacity(1.0f); m_fadeAt = 0; return Hide(); }
+            SetTimer(m_hwnd, 1, 16, nullptr);
+            return;
+        }
+        if (m_fadeAt) { m_fadeAt = 0; m_root.Opacity(1.0f); }
         auto cards = ReadCards();
         // Opening: Win+N's window is up but its cards are not measured yet (they
         // are written a few frames later). The last opening's cards stand in for
@@ -295,6 +306,7 @@ private:
     std::vector<Piece> m_pieces;
     GlassLook m_look;
     bool m_shown = false, m_dirty = false;
+    ULONGLONG m_fadeAt = 0;
     bool m_away = false;  // Win+N lost the keyboard: no glass until it has it again
     HWINEVENTHOOK m_front = nullptr;
     static inline NotificationGlass* s_self = nullptr;

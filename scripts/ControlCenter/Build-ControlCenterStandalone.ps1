@@ -32,6 +32,77 @@ $text = $text.Replace($find, 'bool ready = g_target == Target::ShellExperienceHo
 $rule = 'L"Background:=<SolidColorBrush Color=\"#E82E2E34\"/>", L"CornerRadius=26"'
 if (-not $text.Contains($rule)) { throw 'Win+N card theme rule not found in the generated mod' }
 $text = $text.Replace($rule, 'L"Background:=<SolidColorBrush Color=\"#01101010\"/>", L"CornerRadius=26"')
+# Win+N: the glass is drawn by YDesk in its own window from the cards' positions this mod writes. While Windows slides the
+# panel in and out those positions must be where the cards are now, not where they will rest: the horizontal part of
+# what TransformToVisual says over the layout position is added, and they are written every frame while the panel is up.
+$find = '                float scale = panel.XamlRoot() ? static_cast<float>(panel.XamlRoot().RasterizationScale()) : 1.0f;'
+if (-not $text.Contains($find)) { throw 'WriteCards marker not found' }
+$text = $text.Replace($find, $find + @'
+
+                float slideDx = 0;
+                try {
+                    auto at = Locate(panel);
+                    auto moved = panel.TransformToVisual(nullptr).TransformPoint({0, 0});
+                    slideDx = (moved.X - at.pos.x) * scale;
+                    if (!(std::fabs(slideDx) < 1200.0f)) slideDx = 0;
+                    static int traced = 0;
+                    if (std::fabs(slideDx) > 0.5f && traced++ < 40) ydesk::Log(L"YDesk: Win+N slide dx %.1f px", slideDx);
+                } catch (...) {}
+'@)
+$find = 'p->x, p->y, p->w, p->h, h->radius * scale);'
+if (-not $text.Contains($find)) { throw 'WriteCards line not found' }
+$text = $text.Replace($find, 'p->x + slideDx, p->y, p->w, p->h, h->radius * scale);')
+$find = '    if (following) WriteCards(s->shown);'
+if (-not $text.Contains($find)) { throw 'Tick write marker not found' }
+$text = $text.Replace($find, '    if (following || (g_target == Target::ShellExperienceHost && s->shown)) WriteCards(s->shown);')
+# Win+N: when the panel loses the keyboard (Windows then closes it) its content fades out in 140 ms, together with YDesk's
+# glass (notification_glass.h), instead of sliding away without it. It is back at the next opening.
+$sig = 'void YDeskOnElementAdded(winrt::Windows::UI::Xaml::FrameworkElement const& element, PCWSTR type) {'
+if (-not $text.Contains($sig)) { throw 'YDeskOnElementAdded not found in the generated mod' }
+$fadeCode = @'
+#include <winrt/Windows.UI.Core.h>
+static thread_local bool t_activationHooked = false;
+static thread_local winrt::Windows::UI::Xaml::DispatcherTimer t_fadeTimer{nullptr};
+static thread_local ULONGLONG t_fadeStart = 0;
+static void YDeskContentFade(bool out) {
+    try {
+        auto window = winrt::Windows::UI::Xaml::Window::Current();
+        auto content = window ? window.Content() : nullptr;
+        if (!content) return;
+        if (!out) { if (t_fadeTimer) t_fadeTimer.Stop(); content.Opacity(1.0); return; }
+        t_fadeStart = GetTickCount64();
+        if (!t_fadeTimer) {
+            t_fadeTimer = winrt::Windows::UI::Xaml::DispatcherTimer();
+            t_fadeTimer.Interval(std::chrono::milliseconds(16));
+            t_fadeTimer.Tick([](auto const&, auto const&) {
+                try {
+                    auto w = winrt::Windows::UI::Xaml::Window::Current();
+                    auto c = w ? w.Content() : nullptr;
+                    double t = (GetTickCount64() - t_fadeStart) / 140.0;
+                    if (!c || t >= 1.0) { if (c) c.Opacity(0.0); t_fadeTimer.Stop(); return; }
+                    c.Opacity(1.0 - t * t);
+                } catch (...) {}
+            });
+        }
+        t_fadeTimer.Start();
+    } catch (...) {}
+}
+static void YDeskHookActivation() {
+    if (g_target != Target::ShellExperienceHost) return;
+    YDeskContentFade(false);
+    if (t_activationHooked) return;
+    try {
+        auto window = winrt::Windows::UI::Xaml::Window::Current();
+        if (!window) return;
+        t_activationHooked = true;
+        window.Activated([](auto const&, winrt::Windows::UI::Core::WindowActivatedEventArgs const& args) {
+            YDeskContentFade(args.WindowActivationState() == winrt::Windows::UI::Core::CoreWindowActivationState::Deactivated);
+        });
+        ydesk::Log(L"YDesk: Win+N content fades out when the panel loses the keyboard");
+    } catch (...) {}
+}
+'@
+$text = $text.Replace($sig, $fadeCode + "`n" + $sig + "`n    YDeskHookActivation();")
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
