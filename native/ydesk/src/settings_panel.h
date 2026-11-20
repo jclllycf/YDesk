@@ -477,11 +477,6 @@ private:
             Note(ToolText(L"App windows", L"应用窗口"), ToolText(L"Dock keeps window restore size and cycles through an app's windows. Minimize to tray is available on running apps' right-click menus.", L"Dock 保留窗口恢复尺寸，并按顺序切换应用窗口。运行中应用的右键菜单提供“缩小到托盘”。"), 106);
             break;
             Setting(L"winkeys.space", L"Win+Space in YDesk style", L"Win+Space 使用 YDesk 样式", L"The input method list opens in YDesk glass under the input indicator. Space moves along, Shift+Space goes back, letting go of Windows chooses. Restart YDesk to apply.", L"输入法列表用 YDesk 玻璃样式显示在输入指示下方。空格切换下一个，Shift+空格返回，松开 Windows 键确认。重启 YDesk 后生效。");
-            Setting(L"winkeys.v", L"Win+V in YDesk style", L"Win+V 使用 YDesk 样式", L"The clipboard history (the clipboard tab of Emoji and more) opens in YDesk glass beside the text caret. Restart YDesk to apply.", L"剪贴板历史（“表情符号和更多”的剪贴板页）用 YDesk 玻璃样式显示在文字光标旁。重启 YDesk 后生效。");
-            Setting(L"winkeys.emoji", L"Win+. / Win+; in YDesk style", L"Win+. / Win+; 使用 YDesk 样式", L"Emoji, kaomoji and symbols open in YDesk glass beside the text caret. Restart YDesk to apply.", L"表情符号、颜文字和符号用 YDesk 玻璃样式显示在文字光标旁。重启 YDesk 后生效。");
-            Setting(L"winkeys.h", L"Win+H in YDesk style", L"Win+H 使用 YDesk 样式", L"Voice typing opens in YDesk glass. Restart YDesk to apply.", L"语音输入用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
-            Setting(L"winkeys.space", L"Win+Space in YDesk style", L"Win+Space 使用 YDesk 样式", L"The input method list opens in YDesk glass under the input indicator. Space moves along, Shift+Space goes back, letting go of Windows chooses. Restart YDesk to apply.", L"输入法列表用 YDesk 玻璃样式显示在输入指示下方。空格切换下一个，Shift+空格返回，松开 Windows 键确认。重启 YDesk 后生效。");
-            Setting(L"winkeys.v", L"Win+V in YDesk style", L"Win+V 使用 YDesk 样式", L"The clipboard history opens in YDesk glass. Restart YDesk to apply.", L"剪贴板历史用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
             Setting(L"winkeys.h", L"Win+H in YDesk style", L"Win+H 使用 YDesk 样式", L"Voice typing opens in YDesk glass. Restart YDesk to apply.", L"语音输入用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
         case 3:
             Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the bar at the top of the screen. When off, nothing is shown there; open Settings from Apps.", L"在屏幕顶部显示状态栏。关闭后顶部不显示任何内容；可从 Apps 打开设置。");

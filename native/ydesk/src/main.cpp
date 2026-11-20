@@ -546,11 +546,6 @@ int RunShell(HINSTANCE instance) {
             unsigned shift = key & 0x10000u; key &= 0xFFFFu;
         if (ydesk::CoverNativeDesktop()) cover.Apply();
             else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
-            else if (statusBar && key == 'V' && !ydesk::ProductivityEnabled()) statusBar->OpenClipboard();
-            else if (statusBar && key == 'H') statusBar->OpenVoice();
-            else if (statusBar && (key == VK_OEM_PERIOD || key == VK_OEM_1)) statusBar->OpenEmoji();
-            else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
-            else if (statusBar && key == 'V' && !ydesk::ProductivityEnabled()) statusBar->OpenClipboard();
             else if (statusBar && key == 'H') statusBar->OpenVoice();
         startupStage(L"Windows taskbar covered");
         if (ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"startup");

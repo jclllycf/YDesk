@@ -141,9 +141,7 @@ public:
         if (ownBar && !TrayCompare()) for (auto key : kStatusBarWinKeys) taken.push_back(key);
         if (ProductivityEnabled()) taken.push_back('V');
         if (ownBar && WinKeyOwn(L"space")) taken.push_back(VK_SPACE);  // Win+Space, Win+V, Win+H in YDesk's own glass (settings.ini [winkeys])
-        if (ownBar && WinKeyOwn(L"v") && !ProductivityEnabled()) taken.push_back('V');
         if (ownBar && WinKeyOwn(L"h")) taken.push_back('H');
-        if (ownBar && WinKeyOwn(L"emoji")) { taken.push_back(VK_OEM_PERIOD); taken.push_back(VK_OEM_1); }  // Win+. and Win+; : Emoji and more
         m_winKeys = std::make_unique<WinKeyHook>(m_hwnd, kWinXMessage, kWinDownMessage, OwnStartEnabled() ? kStartMessage : 0, taken);
         m_shrinkWhenMaximized = ReadShrinkWhenMaximized();
         m_items = c.CreateContainerVisual();
