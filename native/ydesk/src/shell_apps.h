@@ -162,7 +162,20 @@ inline bool IsAppWindow(HWND hwnd) {
     if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return false;
     if (ex & WS_EX_NOACTIVATE) return false;
     if (GetWindow(hwnd, GW_OWNER) && !(ex & WS_EX_APPWINDOW)) return false;
-    if (GetWindowTextLengthW(hwnd) == 0) return false;
+    if (GetWindowTextLengthW(hwnd) == 0) {
+        // Untitled windows are skipped, except the hosted PowerToys tools (Screen Ruler's bar has no title).
+        DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
+        bool tool = false;
+        if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            wchar_t path[MAX_PATH]{}; DWORD size = MAX_PATH;
+            if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+                wchar_t const* name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
+                tool = !_wcsnicmp(name, L"PowerToys.", 10) && _wcsicmp(name, L"PowerToys.AlwaysOnTop.exe") && _wcsicmp(name, L"PowerToys.GrabAndMove.exe");
+            }
+            CloseHandle(process);
+        }
+        if (!tool) return false;
+    }
     wchar_t cls[64]{};
     GetClassNameW(hwnd, cls, 64);
     std::wstring c = cls;

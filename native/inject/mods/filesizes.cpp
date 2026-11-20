@@ -6,10 +6,14 @@
 //    stays empty, then Explorer is told the item changed (SHChangeNotify) and the next query returns the number;
 //  - results are cached for two minutes; reparse-point folders (junctions, symlinks) are not entered; network
 //    locations are skipped; a folder that takes more than two minutes stays empty;
+//  - sizes are shown in the fitting unit (bytes, KB, MB, GB, TB) instead of always KB: the Size property's own
+//    FormatForDisplay (IPropertyDescription vtable, from propsys) is hooked for System.Size only;
 //  - crash guard: three starts in a row that did not stay alive for 30 s switch the mod off until YDesk re-enables it.
 #include "../mod_runtime.h"
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <propsys.h>
+#include <cstring>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -115,6 +119,35 @@ bool FolderPath(void* folder, ITEMID_CHILD const* child, std::wstring& out) {
     return ok;
 }
 
+// System.Size {B725F130-47EF-101A-A5F1-02608C9EEBAC},12
+constexpr PROPERTYKEY kSizeKey{{0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 12};
+using Format_t = HRESULT(STDMETHODCALLTYPE*)(IPropertyDescription*, REFPROPVARIANT, PROPDESC_FORMAT_FLAGS, LPWSTR*);
+Format_t g_format = nullptr;
+HRESULT STDMETHODCALLTYPE HookFormat(IPropertyDescription* self, REFPROPVARIANT value, PROPDESC_FORMAT_FLAGS flags, LPWSTR* out) {
+    if (!g_stop && out && (value.vt == VT_UI8 || value.vt == VT_UI4)) {
+        PROPERTYKEY key{};
+        if (SUCCEEDED(self->GetPropertyKey(&key)) && !std::memcmp(&key, &kSizeKey, sizeof(key))) {
+            unsigned long long bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
+            wchar_t text[64]{};
+            if (SUCCEEDED(StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, text, 64))) {
+                size_t n = (wcslen(text) + 1) * sizeof(wchar_t);
+                if (auto* m = static_cast<LPWSTR>(CoTaskMemAlloc(n))) { std::memcpy(m, text, n); *out = m; return S_OK; }
+            }
+        }
+    }
+    return g_format(self, value, flags, out);
+}
+void HookSizeFormat() {
+    using Get_t = HRESULT(WINAPI*)(REFPROPERTYKEY, REFIID, void**);
+    HMODULE ps = GetModuleHandleW(L"propsys.dll"); if (!ps) ps = LoadLibraryW(L"propsys.dll");
+    auto get = ps ? reinterpret_cast<Get_t>(GetProcAddress(ps, "PSGetPropertyDescription")) : nullptr;
+    IPropertyDescription* d = nullptr;
+    if (!get || FAILED(get(kSizeKey, __uuidof(IPropertyDescription), reinterpret_cast<void**>(&d))) || !d) return;
+    void** vtable = *reinterpret_cast<void***>(d);
+    MH_CreateHook(vtable[22], reinterpret_cast<void*>(&HookFormat), reinterpret_cast<void**>(&g_format));  // FormatForDisplay
+    d->Release();
+}
+
 HRESULT WINAPI HookGetSize(void* folder, ITEMID_CHILD const* child, void const* idFolder, PROPVARIANT* value) {
     HRESULT hr = g_getSize(folder, child, idFolder, value);
     if (hr != S_OK || !value || value->vt != VT_EMPTY || g_stop) return hr;  // files (and anything already answered) stay as Windows has them
@@ -155,6 +188,7 @@ bool Init() {
     for (int i = 0; i < 12; ++i) { wchar_t pair[3] = {bytesText[i * 2], bytesText[i * 2 + 1], 0}; if (target[i] != static_cast<BYTE>(wcstoul(pair, nullptr, 16))) return false; }
     wchar_t count[16]; wsprintfW(count, L"%d", starts + 1); WritePrivateProfileStringW(L"guard", L"starts", count, guard.c_str());  // counted only once everything matched and we are about to hook
     if (MH_CreateHook(target, reinterpret_cast<void*>(&HookGetSize), reinterpret_cast<void**>(&g_getSize)) != MH_OK) return false;
+    HookSizeFormat();
     g_stop = false;
     for (auto& t : g_workers) t = std::thread(Worker);
     std::thread([guard] {  // alive for 30 s: this start counts as good

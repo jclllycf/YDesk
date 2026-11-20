@@ -506,6 +506,7 @@ private:
             Note(ToolText(en[i], zh[i]), ToolText(L"The original signed Command Palette package from PowerToys. Switching it on installs it for your account (no admin rights); switching it off removes it. The shortcut is owned by YDesk and opens the palette. Logged in package-journal.jsonl.", L"PowerToys 原版已签名的命令面板包。启用时为当前账户安装（无需管理员权限），关闭时移除。快捷键由 YDesk 持有并打开面板。变更记录在 package-journal.jsonl。"), 120);
             Setting(L"cmdpal.enabled", en[i], zh[i], L"Installs or removes the Command Palette package.", L"安装或移除命令面板包。");
             Setting(L"cmdpal.hotkey", L"Activation shortcut", L"激活快捷键", L"Press Enter, then the new keys. YDesk is the only owner; conflicts are reported.", L"按 Enter 后输入新按键。快捷键只由 YDesk 持有，冲突会提示。");
+            Setting(L"cmdpal.autostart", L"Start with YDesk", L"随 YDesk 启动", L"Starts Command Palette hidden when YDesk starts, so the shortcut opens it at once.", L"YDesk 启动时在后台启动命令面板，按快捷键即可立即打开。");
             ResetModule(L"cmdpal.");
             return;
         }
@@ -539,8 +540,9 @@ private:
             ModuleBack();
             Note(ToolText(L"Window arrangement", L"窗口排列"), ToolText(L"Drag a window as usual. Let go while moving and it keeps gliding a short way and slows to a stop (about a tenth of a second of travel); a screen edge within 25 px catches it and holds it there. Nothing is changed during the drag, so it never stutters. Hold Alt when you release to skip the edge catch. Works from outside the apps (no injection); elevated windows are left alone. Reference: the Windhawk mod Slick Window Arrangement (rewritten natively).", L"照常拖动窗口。边移动边松手，窗口会再滑行一小段并慢慢停下（约十分之一秒的行程）；25 像素内的屏幕边缘会把它吸住并停在那里。拖动过程中不做任何改动，所以不会卡顿。松手时按住 Alt 可跳过边缘吸附。由 YDesk 在应用外部完成（不注入进程），管理员权限的窗口不受影响。参考 Windhawk 的 Slick Window Arrangement（已用原生方式重写）。"), 150);
             Setting(L"windowarrange.enabled", L"Window arrangement", L"窗口排列", L"Glide and snap after dragging a window.", L"拖动窗口后滑行并吸附。");
-            Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window when you let go; pushing a window out through a screen edge takes a little force.", L"松手时，25 像素内的屏幕边缘会吸住窗口；把窗口拖出屏幕边缘需要用一点力。");
+            Setting(L"windowarrange.snap", L"Snap to edges", L"吸附边缘", L"A screen edge within 25 px catches the window when you let go; pushing a window out through a screen edge takes a little force. Hold Alt during the drag to move freely.", L"松手时，25 像素内的屏幕边缘会吸住窗口；把窗口拖出屏幕边缘需要用一点力。拖动中按住 Alt 可不受阻力自由移动。");
             Setting(L"windowarrange.slide", L"Sliding animation", L"滑行动画", L"Keep sliding after release, then ease to a stop.", L"松手后继续滑行，然后缓慢停下。");
+            Setting(L"windowarrange.grab", L"Also for Grab And Move", L"同样用于抓取并移动", L"Windows moved with PowerToys Grab And Move (hold Alt before the drag) get the same edge resistance and edge catch. Needs Grab And Move switched on in Tools.", L"用 PowerToys 抓取并移动（拖动前按住 Alt）移动的窗口，同样有边缘阻力和边缘吸附。需要在工具里打开抓取并移动。");
             bool snapOn = SnapShown();
             Action(ToolText(L"Windows layouts bar when dragging to the top", L"拖到屏幕顶部时的 Windows 布局条"), snapOn ?
                 ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off, press Apply, then restart YDesk and Explorer together.", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后点击“应用”，再一起重启 YDesk 和资源管理器即可生效。") :

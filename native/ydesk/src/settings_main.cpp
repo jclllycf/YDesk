@@ -42,7 +42,7 @@ void RestartYDeskAndExplorer() {
     RestartYDesk();
     Sleep(1200);
     wchar_t sys[MAX_PATH]{}; GetSystemDirectoryW(sys, MAX_PATH);
-    ydesk::StartToolProcess(std::wstring(sys) + L"\taskkill.exe", L"/f /im explorer.exe");
+    ydesk::StartToolProcess(std::wstring(sys) + L"/taskkill.exe", L"/f /im explorer.exe");
 }
 
 }  // namespace

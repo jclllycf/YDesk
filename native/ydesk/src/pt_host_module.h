@@ -120,6 +120,7 @@ public:
     void OnSlotChord(std::wstring const& slot) override {
         m_lastUse = GetTickCount64();
         if (m_lazy && !Alive()) { std::wstring error; if (!StartHost(error)) { m_error = error; return; } }
+        AllowSetForegroundWindow(ASFW_ANY);  // the tool's window may take the front (YDesk received the key press)
         Send(slot == L"ex" ? "hotkeyex" : "hotkey " + std::to_string(_wtoi(slot.c_str())));
     }
     ModuleState State() const override { return m_lazy || (Alive() && m_enabled) ? ModuleState::Running : ModuleState::Off; }

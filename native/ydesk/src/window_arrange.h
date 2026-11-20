@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; };
+    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; bool grab = true; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -37,9 +37,12 @@ public:
             WNDCLASSW wc{}; wc.lpfnWndProc = &WindowArrangement::RawProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"YDeskArrangeRaw";
             RegisterClassW(&wc);
             m_msgWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+            m_pollTimer = SetTimer(nullptr, 0, 30, &WindowArrangement::OnPoll);
             m_startHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, &WindowArrangement::OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
             RemoveLocationHook();
+            if (m_pollTimer) KillTimer(nullptr, m_pollTimer);
+            m_pollTimer = 0;
             if (m_msgWnd) DestroyWindow(m_msgWnd);
             m_msgWnd = nullptr;
             if (m_startHook) UnhookWinEvent(m_startHook);
@@ -58,7 +61,7 @@ private:
     static void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
         auto& self = Instance();
         if (idObject != OBJID_WINDOW || !hwnd) return;
-        if (event == EVENT_SYSTEM_MOVESIZESTART) self.Begin(hwnd);
+        if (event == EVENT_SYSTEM_MOVESIZESTART) { self.m_grabMode = false; self.Begin(hwnd); }
         else if (event == EVENT_SYSTEM_MOVESIZEEND) self.End(hwnd);
         else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd == self.m_window) self.Track(hwnd);
     }
@@ -103,45 +106,63 @@ private:
         Hold(hwnd, cursor);
     }
     // While dragging: only the position is noted (for the release speed). Nothing is ever set on the window.
+    // Every 16 ms also: Alt held during a title-bar drag frees the pointer (no resistance while it is held); a side that was
+    // pushed through is armed again as soon as the window is back inside the work area on that side.
     void Track(HWND hwnd) {
         POINT cursor{}; GetCursorPos(&cursor);
         (void)hwnd;
         m_samples.push_back({GetTickCount64(), cursor.x - m_grab.x, cursor.y - m_grab.y});  // where the pointer takes the window
         if (m_samples.size() > 12) m_samples.erase(m_samples.begin(), m_samples.begin() + 6);
-        if (m_clipOn && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ReleaseHold();  // safety: never leave the pointer confined
+        if (!m_clipOn) return;
+        if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) { ReleaseHold(); return; }  // safety: never leave the pointer confined
+        bool alt = !m_grabMode && (GetAsyncKeyState(VK_MENU) & 0x8000);
+        if (alt) { if (!m_freed) { m_freed = true; ClipCursor(nullptr); } return; }
+        bool changed = m_freed; m_freed = false;
+        auto rearm = [&](LONG& edge, LONG armed, LONG open, bool inside) { if (edge == open && armed != open && inside) { edge = armed; changed = true; } };
+        rearm(m_clip.left, m_armed.left, m_virt.left, cursor.x > m_armed.left + 1);
+        rearm(m_clip.top, m_armed.top, m_virt.top, cursor.y > m_armed.top + 1);
+        rearm(m_clip.right, m_armed.right, m_virt.right, cursor.x < m_armed.right - 2);
+        rearm(m_clip.bottom, m_armed.bottom, m_virt.bottom, cursor.y < m_armed.bottom - 2);
+        if (changed) { m_push[0] = m_push[1] = m_push[2] = m_push[3] = 0; ClipCursor(&m_clip); }
     }
     // Edge resistance without touching the window: the pointer is confined to the area in which the dragged window stays
     // inside the work area, so the system itself keeps the window on the edge (no shake). The raw mouse movement still
     // arrives while the pointer is held; once it has pushed `resist` px against a side, that side is let go and the window
-    // follows the pointer out, from exactly where it stood.
+    // follows the pointer out, from exactly where it stood. Coming back inside arms that side again.
     void Hold(HWND hwnd, POINT c0) {
-        if (m_options.resist <= 0 || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000)) return;
         (void)hwnd;
+        if (m_options.resist <= 0 || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) return;
         MONITORINFO const* mi = nullptr;
         for (auto const& m : m_screens) if (c0.x >= m.rcMonitor.left && c0.x < m.rcMonitor.right && c0.y >= m.rcMonitor.top && c0.y < m.rcMonitor.bottom) mi = &m;
         if (!mi) return;
         auto outer = [&](int x, int y) { for (auto const& m : m_screens) if (x >= m.rcMonitor.left && x < m.rcMonitor.right && y >= m.rcMonitor.top && y < m.rcMonitor.bottom) return false; return true; };
         m_virt = RECT{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
         m_virt.right = m_virt.left + GetSystemMetrics(SM_CXVIRTUALSCREEN); m_virt.bottom = m_virt.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        m_clip = m_virt; RECT const& v = m_startVisible; RECT const& w = mi->rcWork; RECT const& mon = mi->rcMonitor;
-        if (v.left >= w.left && outer(mon.left - 4, c0.y)) m_clip.left = w.left + (c0.x - v.left);
-        if (v.right <= w.right && outer(mon.right + 4, c0.y)) m_clip.right = w.right - (v.right - c0.x) + 1;
-        if (v.top >= w.top && outer(c0.x, mon.top - 4)) m_clip.top = w.top + (c0.y - v.top);
-        if (v.bottom <= w.bottom && outer(c0.x, mon.bottom + 4)) m_clip.bottom = w.bottom - (v.bottom - c0.y) + 1;
-        if (m_clip.left >= m_clip.right || m_clip.top >= m_clip.bottom) return;
-        if (m_clip.left == m_virt.left && m_clip.right == m_virt.right && m_clip.top == m_virt.top && m_clip.bottom == m_virt.bottom) return;
+        m_armed = m_virt; RECT const& v = m_startVisible; RECT const& w = mi->rcWork; RECT const& mon = mi->rcMonitor;
+        if (outer(mon.left - 4, c0.y)) m_armed.left = w.left + (c0.x - v.left);
+        if (outer(mon.right + 4, c0.y)) m_armed.right = w.right - (v.right - c0.x) + 1;
+        if (outer(c0.x, mon.top - 4)) m_armed.top = w.top + (c0.y - v.top);
+        if (outer(c0.x, mon.bottom + 4)) m_armed.bottom = w.bottom - (v.bottom - c0.y) + 1;
+        if (m_armed.left >= m_armed.right || m_armed.top >= m_armed.bottom) return;
+        // a side only holds while the window is inside on that side (one already outside is armed when it comes back)
+        m_clip = m_virt;
+        if (c0.x >= m_armed.left) m_clip.left = m_armed.left;
+        if (c0.y >= m_armed.top) m_clip.top = m_armed.top;
+        if (c0.x < m_armed.right) m_clip.right = m_armed.right;
+        if (c0.y < m_armed.bottom) m_clip.bottom = m_armed.bottom;
         m_limit = static_cast<int>(m_options.resist * m_dpi); m_push[0] = m_push[1] = m_push[2] = m_push[3] = 0;
         RAWINPUTDEVICE rid{0x01, 0x02, RIDEV_INPUTSINK, m_msgWnd};
         if (!m_msgWnd || !RegisterRawInputDevices(&rid, 1, sizeof(rid))) return;
-        if (ClipCursor(&m_clip)) m_clipOn = true;
+        m_clipOn = true; m_freed = !m_grabMode && (GetAsyncKeyState(VK_MENU) & 0x8000);
+        if (!m_freed) ClipCursor(&m_clip);
     }
     void ReleaseHold() {
         if (!m_clipOn) return;
-        m_clipOn = false; ClipCursor(nullptr);
+        m_clipOn = false; m_freed = false; ClipCursor(nullptr);
         RAWINPUTDEVICE rid{0x01, 0x02, RIDEV_REMOVE, nullptr}; RegisterRawInputDevices(&rid, 1, sizeof(rid));
     }
     void OnRaw(LPARAM lparam) {
-        if (!m_clipOn) return;
+        if (!m_clipOn || m_freed) return;
         RAWINPUT in{}; UINT size = sizeof(in);
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &in, &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1) || in.header.dwType != RIM_TYPEMOUSE) return;
         if (in.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) return;
@@ -162,6 +183,25 @@ private:
     static LRESULT CALLBACK RawProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (m == WM_INPUT) { Instance().OnRaw(l); return 0; }
         return DefWindowProcW(h, m, w, l);
+    }
+    // PowerToys Grab And Move (hold Alt, drag anywhere in a window) moves windows itself, without the system's move loop,
+    // so its drags are noticed here: every 30 ms, Alt + left button down over a window starts a session (resistance at the
+    // screen edges, glide and edge catch on release) when the option is on; letting the button go ends it.
+    static void CALLBACK OnPoll(HWND, UINT, UINT_PTR, DWORD) { Instance().Poll(); }
+    void Poll() {
+        ULONGLONG now = GetTickCount64();
+        if (now - m_pollRead > 1000) { m_pollRead = now; m_grabOption = m_read && m_read().grab; }
+        bool left = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (m_grabMode) { if (!left) { HWND w = m_window; End(w); m_grabMode = false; } return; }
+        if (!m_grabOption || m_window || !left || !(GetAsyncKeyState(VK_MENU) & 0x8000)) { m_grabArmed = !left; return; }
+        if (!m_grabArmed) return;  // the button was already down before Alt: not a Grab And Move drag
+        m_grabArmed = false;
+        POINT p{}; GetCursorPos(&p);
+        HWND under = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        if (!under || !Eligible(under)) return;
+        m_grabMode = true;
+        Begin(under);
+        if (!m_window) m_grabMode = false;
     }
     struct Edges { std::vector<int> xs, ys; };
     // Edges a dragged window can stick to: every monitor's work area and the visible edges of the other windows.
@@ -201,7 +241,7 @@ private:
         RECT now{}; GetWindowRect(window, &now);
         if (now.right - now.left != m_startRect.right - m_startRect.left || now.bottom - now.top != m_startRect.bottom - m_startRect.top) return;  // a resize, not a move
         if (IsZoomed(window)) return;
-        bool noSnap = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        bool noSnap = !m_grabMode && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         double vx = 0, vy = 0;
         ULONGLONG t1 = GetTickCount64();
         if (m_options.slide && m_samples.size() >= 2 && t1 - m_samples.back().t < 100) {
@@ -282,8 +322,8 @@ private:
     }
     std::function<Options()> m_read; Options m_options;
     std::thread m_thread, m_anim; DWORD m_tid{};
-    HWINEVENTHOOK m_startHook{}; UINT_PTR m_timer{}; HWND m_msgWnd{}; RECT m_clip{}, m_virt{}; int m_push[4]{}, m_limit = 0; bool m_clipOn = false;
-    HWND m_window{}; RECT m_startRect{}, m_startVisible{}; int m_offL = 0, m_offT = 0, m_vw = 0, m_vh = 0; double m_dpi = 1; std::vector<MONITORINFO> m_screens; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges; bool m_adjusting = false;
+    HWINEVENTHOOK m_startHook{}; UINT_PTR m_timer{}; HWND m_msgWnd{}; RECT m_clip{}, m_virt{}, m_armed{}; bool m_freed = false, m_grabMode = false, m_grabOption = false, m_grabArmed = true; UINT_PTR m_pollTimer{}; ULONGLONG m_pollRead = 0; int m_push[4]{}, m_limit = 0; bool m_clipOn = false;
+    HWND m_window{}; RECT m_startRect{}, m_startVisible{}; int m_offL = 0, m_offT = 0, m_vw = 0, m_vh = 0; double m_dpi = 1; std::vector<MONITORINFO> m_screens; std::vector<Sample> m_samples; POINT m_grab{}, m_startCursor{}; Edges m_edges;
     std::atomic<bool> m_cancel{false};
 };
 }  // namespace ydesk
