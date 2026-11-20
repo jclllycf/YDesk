@@ -451,6 +451,19 @@ private:
         return text;
     }
     // Windows' own "show snap layouts when I drag a window to the top" (HKCU ...\Explorer\Advanced\EnableSnapBar): on unless set to 0.
+    // Whether the running Explorer started before the layouts-bar setting was last written (so it has not read it yet).
+    static bool ExplorerStale() {
+        HKEY key{}; FILETIME written{};
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+        bool ok = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &written) == ERROR_SUCCESS;
+        RegCloseKey(key);
+        DWORD pid = 0; GetWindowThreadProcessId(GetShellWindow(), &pid);
+        HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+        if (!ok || !process) { if (process) CloseHandle(process); return false; }
+        FILETIME created{}, a{}, b{}, d{}; bool timed = GetProcessTimes(process, &created, &a, &b, &d) != 0;
+        CloseHandle(process);
+        return timed && CompareFileTime(&written, &created) > 0;
+    }
     bool SnapShown() const { return m_snapWant >= 0 ? m_snapWant != 0 : SnapBarOn(); }
     bool Pending() const { return m_model.Dirty() || m_snapWant >= 0; }
     static bool SnapBarOn() {
@@ -548,6 +561,7 @@ private:
                 ToolText(L"On: dragging a window to the top of the screen opens Windows' snap layouts. Turn it off, press Apply, then restart YDesk and Explorer together.", L"已开启：把窗口拖到屏幕顶部会出现 Windows 的贴靠布局。关闭后点击“应用”，再一起重启 YDesk 和资源管理器即可生效。") :
                 ToolText(L"Off: nothing appears when you drag a window to the top (takes effect after Apply and restarting YDesk and Explorer).", L"已关闭：把窗口拖到顶部不会再出现布局条（应用并一起重启 YDesk 和资源管理器后生效）。"),
                 [this] { bool want = !SnapShown(); m_snapWant = want == SnapBarOn() ? -1 : (want ? 1 : 0); Render(); }, 92);
+            if (m_snapWant < 0 && ExplorerStale()) { m_restartPending = true; m_explorerPending = true; }  // saved, but the running Explorer read it before
             m_rows.back().id = L"button:" + std::wstring(snapOn ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"开启"));
             ResetModule(L"windowarrange.");
             return;
