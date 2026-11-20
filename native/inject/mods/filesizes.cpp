@@ -21,12 +21,13 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 struct Entry { int state = 0; unsigned long long size = 0; ULONGLONG at = 0; };  // 0 queued, 1 known, 2 unavailable
 std::mutex g_mutex; std::condition_variable g_wake;
 std::unordered_map<std::wstring, Entry> g_cache; std::deque<std::wstring> g_queue;
-std::atomic<bool> g_stop{false}; std::thread g_workers[2];
+std::atomic<bool> g_stop{false}; std::thread g_workers[4];
 constexpr ULONGLONG kFresh = 120000, kBudget = 120000;
 
 std::wstring DataDir() {
@@ -43,29 +44,75 @@ bool IsNetwork(std::wstring const& p) {
     return false;
 }
 
-// Total bytes of everything under 'path' (an absolute path), or false when it should not be shown.
-bool Measure(std::wstring const& path, unsigned long long& total) {
+// Total bytes of everything under 'path' (an absolute path), or false when it should not be shown. On the way, the totals of
+// the folders up to three levels below it are noted too (`inner`), so opening one of them shows its sizes at once.
+bool Measure(std::wstring const& path, unsigned long long& total, std::vector<std::pair<std::wstring, unsigned long long>>& inner) {
     if (IsNetwork(path)) return false;
     ULONGLONG start = GetTickCount64();
-    std::deque<std::wstring> pending; pending.push_back(path); total = 0;
+    struct Node { int parent; int depth; unsigned long long bytes; };
+    std::vector<Node> nodes; std::vector<std::wstring> names;  // names kept only for depth 1..3
+    std::vector<std::pair<std::wstring, int>> pending;  // (directory, node index)
+    nodes.push_back({-1, 0, 0}); names.emplace_back(); pending.push_back({path, 0});
     while (!pending.empty()) {
         if (g_stop || GetTickCount64() - start > kBudget) return false;
-        std::wstring dir = std::move(pending.back()); pending.pop_back();
+        auto [dir, index] = std::move(pending.back()); pending.pop_back();
         std::wstring pattern = (dir.rfind(L"\\\\?\\", 0) == 0 ? L"" : L"\\\\?\\") + dir + L"\\*";
         WIN32_FIND_DATAW data;
         HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (find == INVALID_HANDLE_VALUE) { if (dir == path) return false; continue; }  // an unreadable subfolder counts as empty
+        if (find == INVALID_HANDLE_VALUE) { if (index == 0) return false; continue; }  // an unreadable subfolder counts as empty
+        int depth = nodes[index].depth;
         do {
             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // never follow junctions or symbolic links
-                pending.push_back(dir + L"\\" + data.cFileName);
-            } else total += (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                std::wstring child = dir + L"\\" + data.cFileName;
+                int at = static_cast<int>(nodes.size());
+                nodes.push_back({index, depth + 1, 0});
+                names.push_back(depth + 1 <= 3 ? child : std::wstring());
+                pending.push_back({std::move(child), at});
+            } else nodes[index].bytes += (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
             if (g_stop) { FindClose(find); return false; }
         } while (FindNextFileW(find, &data));
         FindClose(find);
     }
+    for (size_t i = nodes.size(); i-- > 1;) nodes[nodes[i].parent].bytes += nodes[i].bytes;  // children always come after their parent
+    total = nodes[0].bytes;
+    for (size_t i = 1; i < nodes.size(); ++i) if (!names[i].empty()) inner.emplace_back(std::move(names[i]), nodes[i].bytes);
     return true;
+}
+
+// Sizes survive Explorer restarts: known totals are kept in inject\filesizes-cache.txt ("bytes<TAB>path" lines) and shown
+// at once next time (then measured again in the background).
+std::atomic<bool> g_dirty{false}; std::thread g_saver;
+std::wstring CacheFile() { return DataDir() + L"\\filesizes-cache.txt"; }
+void LoadCache() {
+    HANDLE file = CreateFileW(CacheFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{}; GetFileSizeEx(file, &size);
+    if (size.QuadPart <= 0 || size.QuadPart > 64ll * 1024 * 1024) { CloseHandle(file); return; }
+    std::wstring text(static_cast<size_t>(size.QuadPart) / sizeof(wchar_t), L'\0'); DWORD got = 0;
+    ReadFile(file, text.data(), static_cast<DWORD>(size.QuadPart), &got, nullptr); CloseHandle(file);
+    std::lock_guard lock(g_mutex);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find(L'\n', pos); if (end == std::wstring::npos) end = text.size();
+        size_t tab = text.find(L'\t', pos);
+        if (tab != std::wstring::npos && tab < end) g_cache[text.substr(tab + 1, end - tab - 1)] = Entry{1, wcstoull(text.c_str() + pos, nullptr, 10), 0};  // at 0: stale, re-measured when asked
+        pos = end + 1;
+    }
+}
+void SaveCache() {
+    std::wstring text;
+    {
+        std::lock_guard lock(g_mutex);
+        size_t n = 0;
+        for (auto const& [key, e] : g_cache) if (e.state == 1 && n++ < 50000) text += std::to_wstring(e.size) + L"\t" + key + L"\n";
+    }
+    std::wstring tmp = CacheFile() + L".tmp";
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0; WriteFile(file, text.data(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &put, nullptr); CloseHandle(file);
+    MoveFileExW(tmp.c_str(), CacheFile().c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
 void Worker() {
@@ -78,16 +125,20 @@ void Worker() {
             path = std::move(g_queue.front()); g_queue.pop_front();
         }
         unsigned long long size = 0; bool ok = false;
+        std::vector<std::pair<std::wstring, unsigned long long>> inner;
         DWORD attrs = GetFileAttributesW(path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ok = Measure(path, size);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ok = Measure(path, size, inner);
         bool changed;
         {
             std::lock_guard lock(g_mutex);
+            ULONGLONG now = GetTickCount64();
             auto& e = g_cache[Lower(path)];
             changed = ok && !(e.state == 1 && e.size == size);
-            e.state = ok ? 1 : 2; e.size = size; e.at = GetTickCount64();
+            e.state = ok ? 1 : 2; e.size = size; e.at = now;
+            for (auto& [p, bytes] : inner) g_cache[Lower(p)] = Entry{1, bytes, now};
         }
-        if (changed && !g_stop) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, path.c_str(), nullptr);  // Explorer asks again and now finds the number
+        if (ok) g_dirty = true;
+        if (changed && !g_stop) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path.c_str(), nullptr);  // Explorer asks again and now finds the number
     }
 }
 
@@ -129,7 +180,9 @@ HRESULT STDMETHODCALLTYPE HookFormat(IPropertyDescription* self, REFPROPVARIANT 
         if (SUCCEEDED(self->GetPropertyKey(&key)) && !std::memcmp(&key, &kSizeKey, sizeof(key))) {
             unsigned long long bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
             wchar_t text[64]{};
-            if (SUCCEEDED(StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, text, 64))) {
+            bool ok = bytes < 1024 ? (wsprintfW(text, L"%d KB", bytes ? 1 : 0), true)  // never bytes: KB is the smallest unit
+                                   : SUCCEEDED(StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, text, 64));
+            if (ok) {
                 size_t n = (wcslen(text) + 1) * sizeof(wchar_t);
                 if (auto* m = static_cast<LPWSTR>(CoTaskMemAlloc(n))) { std::memcpy(m, text, n); *out = m; return S_OK; }
             }
@@ -189,8 +242,10 @@ bool Init() {
     wchar_t count[16]; wsprintfW(count, L"%d", starts + 1); WritePrivateProfileStringW(L"guard", L"starts", count, guard.c_str());  // counted only once everything matched and we are about to hook
     if (MH_CreateHook(target, reinterpret_cast<void*>(&HookGetSize), reinterpret_cast<void**>(&g_getSize)) != MH_OK) return false;
     HookSizeFormat();
+    LoadCache();
     g_stop = false;
     for (auto& t : g_workers) t = std::thread(Worker);
+    g_saver = std::thread([] { while (!g_stop) { for (int i = 0; i < 200 && !g_stop; ++i) Sleep(100); if (!g_stop && g_dirty.exchange(false)) SaveCache(); } });  // saved every 20 s when something changed
     std::thread([guard] {  // alive for 30 s: this start counts as good
         for (int i = 0; i < 300 && !g_stop; ++i) Sleep(100);
         if (!g_stop) WritePrivateProfileStringW(L"guard", L"starts", L"0", guard.c_str());
@@ -200,6 +255,8 @@ bool Init() {
 
 void Shutdown() {
     g_stop = true; g_wake.notify_all();
+    if (g_saver.joinable()) g_saver.join();
+    if (g_dirty.exchange(false)) SaveCache();
     for (auto& t : g_workers) if (t.joinable()) t.join();
     Sleep(150);  // the 30 s timer thread sees g_stop and ends
 }
