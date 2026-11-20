@@ -27,6 +27,11 @@ $text = [IO.File]::ReadAllText($generated)
 $find = 'bool ready = g_target == Target::ShellExperienceHost ? s.ydeskGlass : !s.noCapture;'
 if (-not $text.Contains($find)) { throw 'Win+N card colour line not found in the generated mod' }
 $text = $text.Replace($find, 'bool ready = g_target == Target::ShellExperienceHost ? true : !s.noCapture;')
+# The theme rule that gave Win+N's two cards a readable grey "until the external background is ready" would put that grey
+# back every time Windows rebuilds the cards (the grey ghost while the panel slides out): clear instead.
+$rule = 'L"Background:=<SolidColorBrush Color=\"#E82E2E34\"/>", L"CornerRadius=26"'
+if (-not $text.Contains($rule)) { throw 'Win+N card theme rule not found in the generated mod' }
+$text = $text.Replace($rule, 'L"Background:=<SolidColorBrush Color=\"#01101010\"/>", L"CornerRadius=26"')
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
