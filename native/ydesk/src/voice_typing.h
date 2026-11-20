@@ -21,7 +21,7 @@ namespace ydesk {
 class VoiceTyping final : public StatusPanel {
 public:
     VoiceTyping(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance)
-        : StatusPanel(gpu, wallpaper, instance, L"YDeskVoiceTyping", 330) {
+        : StatusPanel(gpu, wallpaper, instance, L"YDeskVoiceTyping", 360) {
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
         wchar_t language[32]{};
         GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, 32, SettingsPath().c_str());
@@ -29,10 +29,15 @@ public:
     }
     ~VoiceTyping() override { Stop(); }
 
-    // Win+H: opens listening at once; Win+H again closes.
-    void Toggle(POINT anchor) {
+    // Win+H: opens listening at once, at the top middle of the screen as Windows' own pill does; Win+H again closes.
+    void Toggle() {
         if (Visible()) { Close(); return; }
-        StatusPanel::Toggle(anchor);
+        HWND front = GetForegroundWindow();
+        POINT cursor{}; GetCursorPos(&cursor);
+        MONITORINFO info{sizeof(info)};
+        GetMonitorInfoW(front ? MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &info);
+        LONG cx = (info.rcWork.left + info.rcWork.right) / 2;
+        StatusPanel::Toggle({cx + static_cast<LONG>(W() / 2), info.rcWork.top + static_cast<LONG>(Px(48))});
     }
 
 protected:
@@ -40,54 +45,51 @@ protected:
 
     bool TakesFocus() const override { return false; }
     bool CloseOnOutsideClick() const override { return false; }  // it stays while the person clicks into the window to type in
-    float MaxHeightDips() const override { return 230; }
+    float MaxHeightDips() const override { return 64; }
     void Opened() override { Start(); }
     void Closing() override { Stop(); }
     void Message(UINT msg, WPARAM, LPARAM) override {
         if (msg == kVoiceUpdate) Refresh();
     }
 
+    // A pill, as Windows' voice typing is: the microphone on the left, what it hears, the language, close.
     float Build(int, wuc::ContainerVisual const& root) override {
         bool zh = m_chinese;
-        float pad = 18, w = m_widthDips - 2 * pad, y = pad - 2;
+        float pad = 8, h = 56, w = m_widthDips - 2 * pad;
         State state; std::wstring heard;
         { std::lock_guard lock(m_mutex); state = m_state; heard = m_heard; }
-        Text(root, zh ? L"语音输入" : L"Voice typing", 15, pad + 2, y, 0.97f, DWRITE_FONT_WEIGHT_SEMI_BOLD, zh ? L"Microsoft YaHei UI" : L"Segoe UI Variable Display");
-        // The language chip and the close mark.
-        float chipW = 54;
-        Plate(root, pad + w - 36 - chipW - 8, y - 2, chipW, 26, 13, 0x26FFFFFF);
-        auto lang = Text(root, m_chinese ? L"中文" : L"EN", 12.5f, 0, 0, 0.95f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_chinese ? L"Microsoft YaHei UI" : L"Segoe UI Variable Text");
-        Centre(lang, pad + w - 36 - chipW - 8, y - 2, chipW, 26);
-        OnClick(pad + w - 36 - chipW - 8, y - 2, chipW, 26, [this] { m_chinese = !m_chinese; Stop(); Start(); });
-        auto close = Glyph(root, L"\xE711", 11, 0, 0, 0.75f);
-        Centre(close, pad + w - 30, y - 2, 30, 26);
-        OnClick(pad + w - 34, y - 4, 34, 30, [this] { Close(); });
-        y += 44;
-        // The microphone: blue while it listens.
         bool on = state == State::Listening;
-        float d = 64, cx = pad + (w - d) / 2;
-        if (on) Plate(root, cx - 7, y - 7, d + 14, d + 14, (d + 14) / 2, 0x330A84FF);
-        Plate(root, cx, y, d, d, d / 2, on ? 0xFF0A84FF : 0x2EFFFFFF);
-        auto mic = Glyph(root, L"\xE720", 24, 0, 0, 0.98f);
-        Centre(mic, cx, y, d, d);
-        OnClick(cx, y, d, d, [this] { ToggleListening(); });
-        y += d + 16;
+        float d = 40, my = pad + (h - 2 * pad - d) / 2 + 4;
+        if (on) Plate(root, pad + 1, my - 3, d + 6, d + 6, (d + 6) / 2, 0x330A84FF);
+        Plate(root, pad + 4, my, d, d, d / 2, on ? 0xFF0A84FF : 0x2EFFFFFF);
+        Centre(Glyph(root, L"\xE720", 18, 0, 0, 0.98f), pad + 4, my, d, d);
+        OnClick(pad + 4, my, d, d, [this] { ToggleListening(); });
+        float right = pad + w;
+        Centre(Glyph(root, L"\xE711", 11, 0, 0, 0.75f), right - 32, my, 32, d);
+        OnClick(right - 34, my, 34, d, [this] { Close(); });
+        float chipW = 46;
+        Plate(root, right - 36 - chipW - 4, my + 7, chipW, 26, 13, 0x26FFFFFF);
+        Centre(Text(root, m_chinese ? L"中文" : L"EN", 12.5f, 0, 0, 0.95f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_chinese ? L"Microsoft YaHei UI" : L"Segoe UI Variable Text"),
+               right - 36 - chipW - 4, my + 7, chipW, 26);
+        OnClick(right - 36 - chipW - 4, my + 7, chipW, 26, [this] { m_chinese = !m_chinese; Stop(); Start(); });
         std::wstring line;
         wchar_t const* uri = nullptr;
         switch (state) {
-            case State::Listening: line = heard.empty() ? (zh ? L"正在听…… 请说话" : L"Listening\x2026 speak now") : heard; break;
+            case State::Listening: line = heard.empty() ? (zh ? L"正在听……" : L"Listening\x2026") : heard; break;
             case State::Idle: line = zh ? L"点击麦克风开始" : L"Click the microphone to start"; break;
-            case State::Privacy: line = zh ? L"需要先开启“在线语音识别”（隐私设置）" : L"Turn on \"Online speech recognition\" first (privacy settings)"; uri = L"ms-settings:privacy-speech"; break;
-            case State::Microphone: line = zh ? L"没有麦克风权限（隐私设置）" : L"Microphone access is off (privacy settings)"; uri = L"ms-settings:privacy-microphone"; break;
-            case State::Failed: line = zh ? L"语音识别无法启动，请稍后再试" : L"Speech recognition could not start; try again"; break;
+            case State::Privacy: line = zh ? L"请先开启“在线语音识别”" : L"Turn on Online speech recognition"; uri = L"ms-settings:privacy-speech"; break;
+            case State::Microphone: line = zh ? L"没有麦克风权限" : L"Microphone access is off"; uri = L"ms-settings:privacy-microphone"; break;
+            case State::Failed: line = zh ? L"语音识别无法启动" : L"Speech recognition could not start"; break;
         }
-        auto text = Text(root, Fit(line, 30), 13, 0, 0, state == State::Listening && !heard.empty() ? 0.97f : 0.8f, DWRITE_FONT_WEIGHT_NORMAL,
+        float tx = pad + 4 + d + 12, tw = right - 36 - chipW - 8 - tx;
+        auto text = Text(root, Fit(line, zh ? 13 : 24), 14, 0, 0, on && !heard.empty() ? 0.97f : 0.82f, DWRITE_FONT_WEIGHT_NORMAL,
                          zh ? L"Microsoft YaHei UI" : L"Segoe UI Variable Text");
-        Centre(text, pad, y, w, 20);
-        if (uri) OnClick(pad, y - 4, w, 28, [uri] { OpenUri(uri); });
-        y += 28 + pad - 8;
+        auto size = text.Size();
+        text.Offset({std::round(Px(tx)), std::round(Px(my) + (Px(d) - size.y) / 2), 0});
+        (void)tw;
+        if (uri) OnClick(tx, my, tw, d, [uri] { OpenUri(uri); });
         Commit();
-        return Px(y);
+        return Px(h + 8);
     }
 
 private:

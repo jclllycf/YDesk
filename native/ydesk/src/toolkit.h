@@ -224,7 +224,18 @@ inline LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }  // namespace toolkit_ui
 
+// The running YDesk shows the Toolkit in its own glass (toolkit_glass.h). True when it answered and took the request.
+inline bool AskRunningYDesk() {
+    HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);  // (StatusBar::kClassName)
+    if (!bar) return false;
+    DWORD_PTR ignored = 0;
+    if (!SendMessageTimeoutW(bar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 700, &ignored)) return false;  // stuck: the plain window below
+    DWORD pid = 0; GetWindowThreadProcessId(bar, &pid); AllowSetForegroundWindow(pid);
+    return PostMessageW(bar, WM_APP + 44 /*StatusBar::kShowPanelMessage*/, 8, 0) != FALSE;
+}
+
 inline int RunToolkit(HINSTANCE instance) {
+    if (AskRunningYDesk()) return 0;
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\YDesk.Toolkit");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {  // already open: bring it to the front
         if (HWND open = FindWindowW(kToolkitClass, nullptr)) { ShowWindow(open, SW_SHOW); SetForegroundWindow(open); }

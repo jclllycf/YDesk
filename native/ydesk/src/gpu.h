@@ -185,6 +185,28 @@ public:
         return result;
     }
 
+    // A colour emoji (Segoe UI Emoji's colour glyphs), one line, no shadow.
+    TextSurface MakeEmoji(std::wstring const& text, float sizePx) const {
+        TextSurface result;
+        winrt::com_ptr<IDWriteTextFormat> format;
+        if (FAILED(m_dwrite->CreateTextFormat(L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                              DWRITE_FONT_STRETCH_NORMAL, sizePx, L"", format.put()))) return result;
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        winrt::com_ptr<IDWriteTextLayout> layout;
+        if (FAILED(m_dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(), 512, 512, layout.put()))) return result;
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        result.width = std::ceil(metrics.widthIncludingTrailingWhitespace) + 4;
+        result.height = std::ceil(metrics.height) + 4;
+        result.surface = NewSurface(static_cast<int>(result.width), static_cast<int>(result.height));
+        Paint(result.surface, [&](ID2D1DeviceContext* dc) {
+            winrt::com_ptr<ID2D1SolidColorBrush> brush;
+            dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), brush.put());
+            dc->DrawTextLayout(D2D1::Point2F(2, 2), layout.get(), brush.get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        });
+        return result;
+    }
+
     // Up to two centred lines in a fixed-width box, trimmed with an ellipsis.
     TextSurface MakeLabel(std::wstring const& text, float sizePx, float boxWidth, D2D1_COLOR_F color, int maxLines = 2) const {
         TextSurface result;

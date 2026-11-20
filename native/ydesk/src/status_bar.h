@@ -23,6 +23,8 @@
 #include "status_panels.h"
 #include "voice_typing.h"
 #include "input_switcher.h"
+#include "toolkit_glass.h"
+#include "input_panel.h"
 #include "status_services.h"
 #include "system_controls.h"
 #include "tray_bridge.h"
@@ -135,6 +137,8 @@ public:
         m_clipboard = std::make_unique<ClipboardCentre>(gpu, wallpaper, instance, *m_controls);
         m_voice = std::make_unique<VoiceTyping>(gpu, wallpaper, instance);
         m_input = std::make_unique<InputSwitcher>(gpu, wallpaper, instance);
+        m_toolkit = std::make_unique<ToolkitGlass>(gpu, wallpaper, instance);
+        m_inputPanel = std::make_unique<InputPanel>(gpu, wallpaper, instance, *m_controls);
         if (TrayBridgeEnabled()) m_tray = std::make_unique<TrayBridge>(m_hwnd, kTrayMessage);
         m_services->ForegroundChanged(GetForegroundWindow());
         SetTimer(m_hwnd, kSecondTimer, 1000, nullptr);  // the clock (redraws only when the minute changes) and the IME mode
@@ -156,6 +160,8 @@ public:
         m_clipboard.reset();
         m_voice.reset();
         m_input.reset();
+        m_toolkit.reset();
+        m_inputPanel.reset();
         m_centre.reset();
         m_calendar.reset();
         m_controls.reset();
@@ -188,7 +194,14 @@ public:
         if (ProductivityEnabled()) { LaunchProductivityTool(L"advanced-paste"); return; }
         m_centre->Dismiss();
         m_calendar->Dismiss();
-        m_clipboard->Toggle(PanelAnchor());
+        m_inputPanel->Open(InputPanel::kClipboard);  // Windows' "Emoji and more" panel with its clipboard tab, in YDesk glass
+    }
+    // Win+. / Win+; : the same panel on its emoji tab, beside the text caret.
+    void OpenEmoji() {
+        m_centre->Dismiss();
+        m_calendar->Dismiss();
+        m_clipboard->Dismiss();
+        m_inputPanel->Open(InputPanel::kEmoji);
     }
     // Win+Space in YDesk's glass, laid out as Windows' own switcher (input_switcher.h): the list opens under the input
     // indicator with the next input method in hand; each further Space (with Shift: back) moves along it; letting go of
@@ -208,7 +221,7 @@ public:
         m_centre->Dismiss();
         m_calendar->Dismiss();
         m_clipboard->Dismiss();
-        m_voice->Toggle(PanelAnchor());
+        m_voice->Toggle();
     }
     void OpenInputMenu() {
         for (size_t i = 0; i < m_items.size(); i++)
@@ -927,6 +940,7 @@ private:
                 m_centre->OnStatus(part);
                 m_calendar->OnStatus(part);
                 m_clipboard->OnStatus(part);
+                m_inputPanel->OnStatus(part);
                 if (part == StatusPart::Volume) {  // a change of the system volume (this wheel, the keys, the panel): the glass indicator
                     int percent = -1; bool muted = false;
                     if (VolumeNow(percent, muted)) { if (m_volumeSeen && onVolumeChanged) onVolumeChanged(percent, muted); m_volumeSeen = true; }
@@ -949,6 +963,8 @@ private:
                 if (wp == 4) m_calendar->Toggle(PanelAnchor());
                 if (wp == 5) OpenClipboard();
                 if (wp == 6) OpenVoice();
+                if (wp == 8) m_toolkit->OpenCentred();
+                if (wp == 9) OpenEmoji();  // YDesk Toolkit (`ydesk.exe --toolkit` asks the running YDesk)
                 if (wp == 7) { POINT at{m_window.right - static_cast<LONG>(Px(8)), m_window.bottom + static_cast<LONG>(Px(8))}; if (auto a = GetPropW(m_hwnd, L"YDesk.InputAnchorRight")) at.x = static_cast<LONG>(reinterpret_cast<INT_PTR>(a)); m_input->Step(at, false); }
 
                 return 0;
@@ -1122,6 +1138,8 @@ private:
     std::unique_ptr<ClipboardCentre> m_clipboard;
     std::unique_ptr<VoiceTyping> m_voice;
     std::unique_ptr<InputSwitcher> m_input;
+    std::unique_ptr<ToolkitGlass> m_toolkit;
+    std::unique_ptr<InputPanel> m_inputPanel;
     std::unique_ptr<TrayBridge> m_tray;
     std::vector<TrayIcon> m_trayIcons;
     std::vector<std::wstring> m_pins;  // the tray icons kept in the bar (PinKey)
