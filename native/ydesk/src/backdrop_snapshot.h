@@ -1,0 +1,117 @@
+#pragma once
+// A picture of what is behind Win+N, for the glass inside Win+N's own panel. Win+N runs in ShellExperienceHost, an
+// AppContainer sandbox that may not capture the screen (backdrop_beacon.h), so the Control Center mod there has nothing to
+// refract. Every 1.5 s, while neither Quick Settings nor the Notification Center is on screen, YDesk copies the right-hand
+// strip of the screen (where Win+N opens: wallpaper, the windows behind, the status bar) into the sandbox's own temp
+// folder; at each opening the mod loads the newest one as the backdrop of the glass it draws inside the panel, so the
+// glass moves, slides and closes with Windows' own panel exactly as Quick Settings' does.
+//   file: %LOCALAPPDATA%\Packages\Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy\AC\Temp\ydesk-backdrop.raw
+//   layout: uint32 'YDBK', int32 x, y, w, h (screen px of the picture's top-left and its size), uint32 tick, uint32 material
+//   (0 = YDesk's clear glass, 1 = the frosted panel glass; [skin] notificationmaterial), then w*h BGRA.
+#include <windows.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "strings.h"
+
+namespace ydesk {
+
+class BackdropSnapshot {
+public:
+    BackdropSnapshot() {
+        wchar_t* base = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) {
+            std::filesystem::path dir = std::filesystem::path(base) / L"Packages" / L"Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy" / L"AC" / L"Temp";
+            std::error_code ec;
+            if (std::filesystem::is_directory(dir, ec)) m_path = (dir / L"ydesk-backdrop.raw").wstring();
+        }
+        CoTaskMemFree(base);
+        if (m_path.empty()) return;
+        m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_thread = std::thread([this] { Run(); });
+    }
+    ~BackdropSnapshot() {
+        if (m_thread.joinable()) {
+            SetEvent(m_stop);
+            m_thread.join();
+        }
+        if (m_stop) CloseHandle(m_stop);
+    }
+    BackdropSnapshot(BackdropSnapshot const&) = delete;
+    BackdropSnapshot& operator=(BackdropSnapshot const&) = delete;
+
+private:
+    static bool OnScreen(HWND h) {
+        if (!h || !IsWindowVisible(h)) return false;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        return !cloaked;
+    }
+    static bool PanelUp() {
+        for (auto title : {L"Notification Center", L"通知中心"})
+            if (OnScreen(FindWindowW(L"Windows.UI.Core.CoreWindow", title))) return true;
+        return OnScreen(FindWindowW(L"ControlCenterWindow", nullptr));
+    }
+
+    void Capture() {
+        HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(bar ? MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+        LONG left = std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880);
+        int w = mi.rcMonitor.right - left, h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (w < 64 || h < 64) return;
+        HDC screen = GetDC(nullptr);
+        HDC dc = CreateCompatibleDC(screen);
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        bool ok = false;
+        if (bmp && bits) {
+            HGDIOBJ old = SelectObject(dc, bmp);
+            ok = BitBlt(dc, 0, 0, w, h, screen, left, mi.rcMonitor.top, SRCCOPY | CAPTUREBLT) != FALSE;
+            GdiFlush();
+            SelectObject(dc, old);
+            if (ok && !PanelUp()) Write(bits, left, mi.rcMonitor.top, w, h);  // (a panel that opened meanwhile is in the picture: not kept)
+        }
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(nullptr, screen);
+    }
+
+    void Write(void const* bits, LONG x, LONG y, int w, int h) {
+        std::wstring tmp = m_path + L".tmp";
+        FILE* f = _wfopen(tmp.c_str(), L"wb");
+        if (!f) return;
+        wchar_t material[16]{};
+        GetPrivateProfileStringW(L"skin", L"notificationmaterial", L"clear", material, 16, SettingsPath().c_str());
+        struct Head { uint32_t magic; int32_t x, y, w, h; uint32_t tick; uint32_t material; } head{0x4B424459u, x, y, w, h, static_cast<uint32_t>(GetTickCount64()), _wcsicmp(material, L"frosted") == 0 ? 1u : 0u};
+        bool ok = fwrite(&head, sizeof(head), 1, f) == 1 && fwrite(bits, 1, static_cast<size_t>(w) * h * 4, f) == static_cast<size_t>(w) * h * 4;
+        fclose(f);
+        if (ok) MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        else DeleteFileW(tmp.c_str());
+    }
+
+    void Run() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
+            if (PanelUp()) continue;  // (the last picture stands: it is of the screen before the panel)
+            try { Capture(); } catch (...) {}
+        }
+    }
+
+    std::wstring m_path;
+    HANDLE m_stop = nullptr;
+    std::thread m_thread;
+};
+
+}  // namespace ydesk
