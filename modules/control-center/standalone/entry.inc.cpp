@@ -1,0 +1,66 @@
+// Appended to the generated Control Center mod by Build-ControlCenterStandalone.ps1: starts the mod without Windhawk.
+// YDesk's loader (xamldump.exe --control-center) makes the shell host load this DLL through XAML diagnostics; the DLL
+// pins itself, and a thread runs the mod's own Wh_ModInit / Wh_ModAfterInit. Only ShellHost.exe and
+// ShellExperienceHost.exe are served; in any other process the DLL does nothing and lets go.
+#include <tlhelp32.h>
+#include <shellapi.h>
+
+namespace {
+bool StandaloneTarget() {
+    WCHAR path[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return false;
+    PCWSTR name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    return !_wcsicmp(name, L"ShellHost.exe") || !_wcsicmp(name, L"ShellExperienceHost.exe");
+}
+
+// Windows' flyouts take their side and their slide direction from the taskbar location the shell reads from the
+// registry (HKCU\...\Explorer\Advanced, TaskbarLocation: an ABE_* edge). The Windows taskbar is hidden and YDesk's bar is
+// at the top, so in these two hosts the value is read as "top": the panels then open under the bar and slide down from
+// it. Only what the host reads is changed; the stored value is not touched.
+using RegGetValueW_t = decltype(&RegGetValueW);
+RegGetValueW_t g_regGetValue = nullptr;
+LONG WINAPI RegGetValueHook(HKEY key, LPCWSTR subKey, LPCWSTR value, DWORD flags, LPDWORD type, PVOID data, LPDWORD size) {
+    DWORD capacity = size ? *size : 0;
+    LONG result = g_regGetValue(key, subKey, value, flags, type, data, size);
+    if (subKey && value && data && capacity >= sizeof(DWORD) && (flags & RRF_RT_REG_DWORD) && key == HKEY_CURRENT_USER &&
+        !_wcsicmp(subKey, L"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced") && !_wcsicmp(value, L"TaskbarLocation")) {
+        static LONG logged = 0;
+        if (InterlockedIncrement(&logged) <= 3) Wh_Log(L"standalone: TaskbarLocation read (%ld) -> top", result);
+        *static_cast<DWORD*>(data) = ABE_TOP;
+        if (size) *size = sizeof(DWORD);
+        if (type) *type = REG_DWORD;
+        return ERROR_SUCCESS;
+    }
+    return result;
+}
+
+DWORD WINAPI StandaloneThread(LPVOID) {
+    Wh_Log(L"standalone: start");
+    MH_STATUS initialized = MH_Initialize();
+    if (initialized != MH_OK && initialized != MH_ERROR_ALREADY_INITIALIZED) return 1;
+    if (HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll"))
+        if (void* target = reinterpret_cast<void*>(GetProcAddress(kernelBase, "RegGetValueW")))
+            Wh_SetFunctionHook(target, reinterpret_cast<void*>(RegGetValueHook), reinterpret_cast<void**>(&g_regGetValue));
+    if (!Wh_ModInit()) { Wh_Log(L"standalone: Wh_ModInit failed"); return 1; }
+    MH_EnableHook(MH_ALL_HOOKS);
+    Wh_ModAfterInit();
+    Wh_Log(L"standalone: running");
+    return 0;
+}
+}  // namespace
+
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(module);
+        if (!StandaloneTarget()) return TRUE;
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<PCWSTR>(&DllMain), &pinned);
+        static LONG started = 0;
+        if (InterlockedExchange(&started, 1) == 0) {
+            if (HANDLE thread = CreateThread(nullptr, 0, StandaloneThread, nullptr, 0, nullptr)) CloseHandle(thread);
+        }
+    }
+    return TRUE;
+}
