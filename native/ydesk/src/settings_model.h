@@ -118,6 +118,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"windowarrange.snap", L"windowarrange", L"snap", L"1", false},
     {L"windowarrange.slide", L"windowarrange", L"slide", L"1", false},
     {L"windowarrange.grab", L"windowarrange", L"grab", L"1", false},
+    {L"windowarrange.center", L"windowarrange", L"center", L"1", false},
     {L"windowarrange.slowdown", L"windowarrange", L"slowdown", L"20", false},
     {L"peek.enabled", L"peek", L"enabled", L"0", false},
     {L"peek.hotkey", L"peek", L"hotkey", L"Ctrl+Space", false},

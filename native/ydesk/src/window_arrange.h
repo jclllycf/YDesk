@@ -26,7 +26,7 @@
 namespace ydesk {
 class WindowArrangement {
 public:
-    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; bool grab = true; };
+    struct Options { bool snap = true; bool slide = true; int distance = 25; int slowdown = 20; int resist = 60; bool grab = true; bool center = true; };
     static WindowArrangement& Instance() { static WindowArrangement w; return w; }
     void Start(std::function<Options()> read) {
         m_read = std::move(read);
@@ -203,13 +203,13 @@ private:
         Begin(under);
         if (!m_window) m_grabMode = false;
     }
-    struct Edges { std::vector<int> xs, ys; };
+    struct Edges { std::vector<int> xs, ys, cxs, cys; };  // cxs/cys: the middle of each work area
     // Edges a dragged window can stick to: every monitor's work area and the visible edges of the other windows.
     static Edges CollectEdges(HWND window) {
         Edges e;
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
             auto* e = reinterpret_cast<Edges*>(p); MONITORINFO mi{sizeof(mi)};
-            if (GetMonitorInfoW(m, &mi)) { e->xs.push_back(mi.rcWork.left); e->xs.push_back(mi.rcWork.right); e->ys.push_back(mi.rcWork.top); e->ys.push_back(mi.rcWork.bottom); }
+            if (GetMonitorInfoW(m, &mi)) { e->xs.push_back(mi.rcWork.left); e->xs.push_back(mi.rcWork.right); e->ys.push_back(mi.rcWork.top); e->ys.push_back(mi.rcWork.bottom); e->cxs.push_back((mi.rcWork.left + mi.rcWork.right) / 2); e->cys.push_back((mi.rcWork.top + mi.rcWork.bottom) / 2); }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&e));
         (void)window;  // only the edges of the screen's work area; other windows are not snapped to
@@ -220,12 +220,13 @@ private:
         RECT vis = Visible(window), win{}; GetWindowRect(window, &win);
         int offL = vis.left - win.left, offT = vis.top - win.top, vw = vis.right - vis.left, vh = vis.bottom - vis.top;
         int vl = want.left + offL, vt = want.top + offT;
-        auto best = [&](int low, int size, std::vector<int> const& edges) {
+        auto best = [&](int low, int size, std::vector<int> const& edges, std::vector<int> const& centers) {
             int bestShift = 0, bestAbs = m_options.distance + 1;
             for (int edge : edges) for (int d : {edge - low, edge - (low + size)}) if (std::abs(d) <= m_options.distance && std::abs(d) < bestAbs) { bestShift = d; bestAbs = std::abs(d); }
+            if (m_options.center) for (int c : centers) { int d = c - (low + size / 2); if (std::abs(d) <= m_options.distance && std::abs(d) < bestAbs) { bestShift = d; bestAbs = std::abs(d); } }  // the window centred on the screen
             return bestShift;
         };
-        vl += best(vl, vw, m_edges.xs); vt += best(vt, vh, m_edges.ys);
+        vl += best(vl, vw, m_edges.xs, m_edges.cxs); vt += best(vt, vh, m_edges.ys, m_edges.cys);
         return RECT{vl - offL, vt - offT, vl - offL + (win.right - win.left), vt - offT + (win.bottom - win.top)};
     }
     static void CALLBACK OnTimer(HWND, UINT, UINT_PTR, DWORD) { auto& self = Instance(); if (self.m_window) self.Track(self.m_window); }

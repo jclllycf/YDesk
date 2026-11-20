@@ -262,6 +262,7 @@ public:
             o.slide = r(L"windowarrange", L"slide", L"1") == L"1";
             int resist = _wtoi(r(L"windowarrange", L"resist", L"60").c_str()); o.resist = resist >= 0 && resist <= 200 ? resist : 60;
             o.grab = r(L"windowarrange", L"grab", L"1") == L"1" && r(L"grabandmove", L"enabled", L"0") == L"1";
+            o.center = r(L"windowarrange", L"center", L"1") == L"1";
             int slow = _wtoi(r(L"windowarrange", L"slowdown", L"20").c_str()); o.slowdown = slow >= 5 && slow <= 60 ? slow : 20;
             int d = _wtoi(r(L"windowarrange", L"distance", L"25").c_str()); o.distance = d >= 4 && d <= 80 ? d : 25;
             return o;
