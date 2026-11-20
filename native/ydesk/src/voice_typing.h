@@ -36,8 +36,18 @@ public:
         POINT cursor{}; GetCursorPos(&cursor);
         MONITORINFO info{sizeof(info)};
         GetMonitorInfoW(front ? MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &info);
-        LONG cx = (info.rcWork.left + info.rcWork.right) / 2;
-        StatusPanel::Toggle({cx + static_cast<LONG>(W() / 2), info.rcWork.top + static_cast<LONG>(Px(48))});
+        // Where Windows' own voice typing bar sits: its centre as a share of the screen (in 1/100000), the place it
+        // remembers (HKCU\Software\Microsoft\TabletTip\1.7); bottom middle when it has none.
+        auto share = [](wchar_t const* name, DWORD fallback) {
+            DWORD value = 0, size = sizeof(value);
+            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", name, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS || value > 100000) return fallback;
+            return value;
+        };
+        RECT screen = info.rcMonitor;
+        LONG cx = screen.left + MulDiv(screen.right - screen.left, static_cast<int>(share(L"OptimizedDictationPanelRelativeXPositionOnScreen", 50000)), 100000);
+        LONG cy = screen.top + MulDiv(screen.bottom - screen.top, static_cast<int>(share(L"OptimizedDictationPanelRelativeYPositionOnScreen", 91000)), 100000);
+        LONG top = std::min(cy - static_cast<LONG>(Px(32)), info.rcWork.bottom - static_cast<LONG>(Px(72)));
+        StatusPanel::Toggle({cx + static_cast<LONG>(W() / 2), std::max(info.rcWork.top, top)});
     }
 
 protected:
