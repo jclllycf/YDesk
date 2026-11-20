@@ -22,7 +22,12 @@ if (!(Test-Path -LiteralPath $cxx)) { throw 'Set YDESK_LLVM_MINGW to the project
 $generated = Join-Path $out 'gen/ydesk-control-center.wh.cpp'
 $standalone = Join-Path $root 'modules/control-center/standalone'
 $unit = Join-Path $out 'ydesk-control-center.standalone.cpp'
-[IO.File]::WriteAllText($unit, ([IO.File]::ReadAllText($generated) + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
+$text = [IO.File]::ReadAllText($generated)
+# Win+N's native cards are clear from the first frame (never Windows' own grey while YDesk's glass comes up).
+$find = 'bool ready = g_target == Target::ShellExperienceHost ? s.ydeskGlass : !s.noCapture;'
+if (-not $text.Contains($find)) { throw 'Win+N card colour line not found in the generated mod' }
+$text = $text.Replace($find, 'bool ready = g_target == Target::ShellExperienceHost ? true : !s.noCapture;')
+[IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
 $objs = @()

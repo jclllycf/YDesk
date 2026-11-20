@@ -24,7 +24,7 @@ LONG WINAPI RegGetValueHook(HKEY key, LPCWSTR subKey, LPCWSTR value, DWORD flags
     DWORD capacity = size ? *size : 0;
     LONG result = g_regGetValue(key, subKey, value, flags, type, data, size);
     if (subKey && value && data && capacity >= sizeof(DWORD) && (flags & RRF_RT_REG_DWORD) && key == HKEY_CURRENT_USER &&
-        !_wcsicmp(subKey, L"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced") && !_wcsicmp(value, L"TaskbarLocation")) {
+        !_wcsicmp(subKey, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced") && !_wcsicmp(value, L"TaskbarLocation")) {
         static LONG logged = 0;
         if (InterlockedIncrement(&logged) <= 3) Wh_Log(L"standalone: TaskbarLocation read (%ld) -> top", result);
         *static_cast<DWORD*>(data) = ABE_TOP;
