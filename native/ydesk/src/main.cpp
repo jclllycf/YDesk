@@ -280,7 +280,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (HasArg(L"--status-probe")) return StatusProbe(ArgText(L"--status-probe"));
     if (HasArg(L"--show-panel")) {  // development checks: the running status bar opens a panel
         std::wstring which = ArgText(L"--show-panel");
-        WPARAM page = which == L"controls" ? 1 : which == L"wifi" ? 2 : which == L"media" ? 3 : which == L"calendar" ? 4 : 0;
+        WPARAM page = which == L"controls" ? 1 : which == L"wifi" ? 2 : which == L"media" ? 3 : which == L"calendar" ? 4 : which == L"clipboard" ? 5 : which == L"voice" ? 6 : which == L"input" ? 7 : 0;
         if (HWND bar = FindWindowW(ydesk::StatusBar::kClassName, nullptr)) PostMessageW(bar, ydesk::StatusBar::kShowPanelMessage, page, 0);
         return 0;
     }
@@ -543,7 +543,11 @@ int RunShell(HINSTANCE instance) {
         // All YDesk while it runs: the Windows taskbar hidden (and back as it was when YDesk quits).
         ydesk::NativeCover cover;
         startupStage(L"handlers wired");
+            unsigned shift = key & 0x10000u; key &= 0xFFFFu;
         if (ydesk::CoverNativeDesktop()) cover.Apply();
+            else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
+            else if (statusBar && key == 'V' && !ydesk::ProductivityEnabled()) statusBar->OpenClipboard();
+            else if (statusBar && key == 'H') statusBar->OpenVoice();
         startupStage(L"Windows taskbar covered");
         if (ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"startup");
         RegisterHotKey(nullptr, kQuitHotkey, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'Q');

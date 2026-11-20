@@ -1,6 +1,6 @@
 // YDesk Toolkit: the small control window that works even when YDesk's own UI is stuck (like the Windhawk
 // Toolkit). `ydesk.exe --toolkit` is a separate, short-lived process with a plain Win32 window: no GPU, no
-// hooks, no modules. It is opened by Ctrl+Alt+Shift+Y (registered by the recovery guardian, which is a separate
+// hooks, no modules. It is opened by Ctrl+Win+Y (registered by the recovery guardian, which is a separate
 // process too) and from the YDesk menu.
 //   Open YDesk settings | Loaded modules | Exit YDesk | Safe mode (or back to normal) | Close Toolkit
 // Safe mode = YDesk without any PowerToys module, extra hook or native add-on (safe_mode.h). It never changes
@@ -125,40 +125,57 @@ inline void EnsureTarget(HWND hwnd, State& s) {
 inline void Draw(HWND hwnd, State& s) {
     EnsureTarget(hwnd, s); if (!s.rt) return;
     s.rt->BeginDraw();
-    s.rt->Clear(Col(0x1D1F24));
+    // YDesk's look in plain Direct2D (no composition: this window has to open when YDesk's own renderer is stuck): the
+    // soft grey glass plate of Settings, a sheen along the top, a hairline rim, rounded plates, the YDesk blue.
+    constexpr unsigned kBlue = 0x0A84FF;
+    s.rt->Clear(Col(0x38383D));
     ID2D1SolidColorBrush* brush = nullptr; s.rt->CreateSolidColorBrush(Col(0xFFFFFF), &brush);
     auto fill = [&](D2D1_RECT_F r, float radius, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush); };
+    auto rim = [&](D2D1_RECT_F r, float radius, D2D1_COLOR_F c, float w = 1.0f) { brush->SetColor(c); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush, w); };
     auto text = [&](IDWriteTextFormat* f, std::wstring const& t, D2D1_RECT_F r, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->DrawText(t.c_str(), static_cast<UINT32>(t.size()), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE); };
-    // Header: accent badge, title, close.
-    fill(D2D1::RectF(0, 0, kWidth, kHeaderH), 0, Col(0x23262C));
-    fill(D2D1::RectF(0, kHeaderH - 1, kWidth, kHeaderH), 0, Col(0xFFFFFF, 0.06f));
-    fill(D2D1::RectF(kPad, 18, kPad + 28, 46), 8, Col(0xC4776F));
-    text(s.icon, L"\xE713", D2D1::RectF(kPad, 18, kPad + 28, 46), Col(0xFFFFFF));
-    text(s.title, L"YDesk Toolkit", D2D1::RectF(kPad + 40, 12, kWidth - 60, 40), Col(0xF4F5F7));
-    text(s.small, ToolText(L"Control and recovery", L"控制与恢复"), D2D1::RectF(kPad + 40, 38, kWidth - 60, 58), Col(0x9BA1AB));
-    if (s.closeHover) fill(D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), 8, Col(0xE5484D, 0.9f));
-    text(s.icon, L"\xE711", D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), Col(0xFFFFFF, s.closeHover ? 1.0f : 0.7f));
+    float height = TotalHeight(s);
+    {   // the sheen: light from the top edge fading out
+        D2D1_GRADIENT_STOP stops[2] = {{0.0f, Col(0xFFFFFF, 0.16f)}, {1.0f, Col(0xFFFFFF, 0.0f)}};
+        ID2D1GradientStopCollection* collection = nullptr; ID2D1LinearGradientBrush* sheen = nullptr;
+        if (SUCCEEDED(s.rt->CreateGradientStopCollection(stops, 2, &collection)) &&
+            SUCCEEDED(s.rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, height * 0.55f)), collection, &sheen))) {
+            s.rt->FillRectangle(D2D1::RectF(0, 0, kWidth, height * 0.55f), sheen);
+        }
+        if (sheen) sheen->Release();
+        if (collection) collection->Release();
+    }
+    rim(D2D1::RectF(0.5f, 0.5f, kWidth - 0.5f, height - 0.5f), 12, Col(0xFFFFFF, 0.22f));
+    // Header: blue badge, title, close.
+    fill(D2D1::RectF(kPad, 16, kPad + 32, 48), 10, Col(kBlue));
+    rim(D2D1::RectF(kPad + 0.5f, 16.5f, kPad + 31.5f, 47.5f), 10, Col(0xFFFFFF, 0.35f));
+    text(s.icon, L"\xE713", D2D1::RectF(kPad, 16, kPad + 32, 48), Col(0xFFFFFF));
+    text(s.title, L"YDesk Toolkit", D2D1::RectF(kPad + 44, 10, kWidth - 60, 38), Col(0xFFFFFF));
+    text(s.small, ToolText(L"Control and recovery", L"控制与恢复"), D2D1::RectF(kPad + 44, 36, kWidth - 60, 58), Col(0xFFFFFF, 0.62f));
+    if (s.closeHover) fill(D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), 10, Col(0xFF453A, 0.9f));
+    text(s.icon, L"\xE711", D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), Col(0xFFFFFF, s.closeHover ? 1.0f : 0.75f));
+    fill(D2D1::RectF(kPad, kHeaderH - 1, kWidth - kPad, kHeaderH), 0, Col(0xFFFFFF, 0.10f));
     // Status pill.
     D2D1_RECT_F pill = D2D1::RectF(kPad, kHeaderH + 14, kWidth - kPad, kHeaderH + 14 + kStatusH - 6);
-    fill(pill, 10, s.safe ? Col(0xF5A623, 0.14f) : Col(0x3DD68C, 0.12f));
-    brush->SetColor(s.safe ? Col(0xF5A623) : Col(0x3DD68C)); s.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pill.left + 16, (pill.top + pill.bottom) / 2), 4.5f, 4.5f), brush);
+    fill(pill, 14, s.safe ? Col(0xFF9F0A, 0.20f) : Col(0x30D158, 0.18f));
+    rim(pill, 14, s.safe ? Col(0xFF9F0A, 0.35f) : Col(0x30D158, 0.30f));
+    brush->SetColor(s.safe ? Col(0xFF9F0A) : Col(0x30D158)); s.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pill.left + 16, (pill.top + pill.bottom) / 2), 4.5f, 4.5f), brush);
     text(s.label, s.safe ? ToolText(L"Safe mode: modules and add-ons are off", L"安全模式：模块和附加功能已关闭") : ToolText(L"YDesk is running normally", L"YDesk 正常运行"),
-         D2D1::RectF(pill.left + 32, pill.top, pill.right - 8, pill.bottom), s.safe ? Col(0xFFD28A) : Col(0xB5F0D2));
+         D2D1::RectF(pill.left + 32, pill.top, pill.right - 8, pill.bottom), Col(0xFFFFFF, 0.92f));
     // Rows.
     for (int i = 0; i < static_cast<int>(s.rows.size()); ++i) {
         auto const& row = s.rows[i];
         D2D1_RECT_F r = D2D1::RectF(kPad, RowTop(i), kWidth - kPad, RowTop(i) + kRowH);
         bool hot = s.hover == i, down = s.pressed == i;
-        D2D1_COLOR_F base = row.danger ? Col(0xE5484D, hot ? (down ? 0.30f : 0.22f) : 0.10f) : Col(hot ? (down ? 0x41454F : 0x363A43) : 0x2A2D34);
-        fill(r, 12, base);
-        if (hot) { brush->SetColor(Col(0xFFFFFF, 0.08f)); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), brush, 1.0f); }
-        D2D1_RECT_F badge = D2D1::RectF(r.left + 12, r.top + 11, r.left + 42, r.top + 41);
-        fill(badge, 9, row.danger ? Col(0xE5484D, 0.22f) : Col(0xC4776F, 0.22f));
-        text(s.icon, row.glyph, badge, row.danger ? Col(0xFF8A8E) : Col(0xF0B5AE));
-        text(s.label, ToolText(row.en, row.zh), D2D1::RectF(r.left + 56, r.top, r.right - 56, r.bottom), row.danger ? Col(0xFFB4B7) : Col(0xF4F5F7));
+        D2D1_COLOR_F base = row.danger ? Col(0xFF453A, hot ? (down ? 0.34f : 0.26f) : 0.14f) : Col(0xFFFFFF, hot ? (down ? 0.26f : 0.19f) : 0.10f);
+        fill(r, 16, base);
+        rim(r, 16, row.danger ? Col(0xFF453A, hot ? 0.45f : 0.22f) : Col(0xFFFFFF, hot ? 0.30f : 0.14f));
+        D2D1_RECT_F badge = D2D1::RectF(r.left + 11, r.top + 10, r.left + 43, r.top + 42);
+        fill(badge, 11, row.danger ? Col(0xFF453A, 0.30f) : Col(kBlue, 0.30f));
+        text(s.icon, row.glyph, badge, row.danger ? Col(0xFFB4AE) : Col(0xBFDDFF));
+        text(s.label, ToolText(row.en, row.zh), D2D1::RectF(r.left + 58, r.top, r.right - 56, r.bottom), row.danger ? Col(0xFFD1CE) : Col(0xFFFFFF, 0.96f));
         D2D1_RECT_F cap = D2D1::RectF(r.right - 40, r.top + 15, r.right - 12, r.top + 37);
-        fill(cap, 6, Col(0x14161A)); brush->SetColor(Col(0xFFFFFF, 0.10f)); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(cap, 6, 6), brush, 1.0f);
-        wchar_t k[2] = {row.key, 0}; text(s.keycap, k, cap, Col(0xC3C8D0));
+        fill(cap, 8, Col(0x000000, 0.22f)); rim(cap, 8, Col(0xFFFFFF, 0.14f));
+        wchar_t k[2] = {row.key, 0}; text(s.keycap, k, cap, Col(0xFFFFFF, 0.75f));
     }
     brush->Release();
     if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) { s.rt->Release(); s.rt = nullptr; }
@@ -224,9 +241,10 @@ inline int RunToolkit(HINSTANCE instance) {
         IDWriteTextFormat* f = nullptr; state.dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
         if (f) { f->SetTextAlignment(align); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
         return f; };
-    state.title = format(L"Segoe UI Variable Display", 17, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    state.label = format(L"Segoe UI Variable Text", 14, DWRITE_FONT_WEIGHT_NORMAL);
-    state.small = format(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    bool zh = wcsncmp(ToolText(L"en", L"zh"), L"zh", 2) == 0;  // (Chinese in Microsoft YaHei UI, as the rest of YDesk)
+    state.title = format(zh ? L"Microsoft YaHei UI" : L"Segoe UI Variable Display", 17, zh ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    state.label = format(zh ? L"Microsoft YaHei UI" : L"Segoe UI Variable Text", 14, DWRITE_FONT_WEIGHT_NORMAL);
+    state.small = format(zh ? L"Microsoft YaHei UI Light" : L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_NORMAL);
     state.icon = format(L"Segoe Fluent Icons", 16, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
     state.keycap = format(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -238,7 +256,7 @@ inline int RunToolkit(HINSTANCE instance) {
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kToolkitClass, L"YDesk Toolkit", WS_POPUP, (work.left + work.right - width) / 2, (work.top + work.bottom - height) / 2, width, height, nullptr, nullptr, instance, nullptr);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
     int corner = 2; DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE: round*/, &corner, sizeof(corner));
-    COLORREF border = RGB(70, 74, 84); DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+    COLORREF border = 0xFFFFFFFE; DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR: none, the rim is drawn*/, &border, sizeof(border));
     BOOL dark = TRUE; DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd);
     MSG msg;

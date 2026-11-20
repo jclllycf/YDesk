@@ -62,14 +62,14 @@ private:
                 bool injected = (key.flags & LLKHF_INJECTED) != 0;
                 unsigned observed = (Down(VK_LWIN) ? 1u : 0u) | (Down(VK_RWIN) ? 2u : 0u);
                 auto action = self->m_routing.Route(key.vkCode, down, injected, observed,
-                    Down(VK_CONTROL) || Down(VK_MENU) || Down(VK_SHIFT), self->m_start != 0);
+                    Down(VK_CONTROL) || Down(VK_MENU) || (Down(VK_SHIFT) && key.vkCode != VK_SPACE), self->m_start != 0);  // (Win+Shift+Space: the way back along the input list)
                 // The mask goes in from the hook's thread once this event has been handed
                 // on: sent from inside the callback, Windows still treated the press as a
                 // lone Win and opened its own Start on every press (log 2026-11-06 06:13-06:18).
                 if (action.mask) PostThreadMessageW(self->m_threadId, kMaskMessage, 0, 0);
                 if (action.winDown && self->m_winDown) PostMessageW(self->m_target, self->m_winDown, 0, 0);
                 if (action.start) PostMessageW(self->m_target, self->m_start, 0, 0);
-                if (action.winX) PostMessageW(self->m_target, self->m_message, action.winKey, 0);
+                if (action.winX) PostMessageW(self->m_target, self->m_message, action.winKey, Down(VK_SHIFT) ? 1 : 0);
                 if (action.consume && key.vkCode != VK_LWIN && key.vkCode != VK_RWIN) return 1;
             }
         }

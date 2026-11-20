@@ -21,6 +21,8 @@
 #include "liquid_glass.h"
 #include "native_panel_skin.h"
 #include "status_panels.h"
+#include "voice_typing.h"
+#include "input_switcher.h"
 #include "status_services.h"
 #include "system_controls.h"
 #include "tray_bridge.h"
@@ -131,6 +133,8 @@ public:
         m_centre = std::make_unique<ControlCentre>(gpu, wallpaper, instance, *m_services, *m_controls);
         m_calendar = std::make_unique<CalendarCentre>(gpu, wallpaper, instance, *m_services, *m_controls);
         m_clipboard = std::make_unique<ClipboardCentre>(gpu, wallpaper, instance, *m_controls);
+        m_voice = std::make_unique<VoiceTyping>(gpu, wallpaper, instance);
+        m_input = std::make_unique<InputSwitcher>(gpu, wallpaper, instance);
         if (TrayBridgeEnabled()) m_tray = std::make_unique<TrayBridge>(m_hwnd, kTrayMessage);
         m_services->ForegroundChanged(GetForegroundWindow());
         SetTimer(m_hwnd, kSecondTimer, 1000, nullptr);  // the clock (redraws only when the minute changes) and the IME mode
@@ -150,6 +154,8 @@ public:
         s_bar = nullptr;
         m_tray.reset();
         m_clipboard.reset();
+        m_voice.reset();
+        m_input.reset();
         m_centre.reset();
         m_calendar.reset();
         m_controls.reset();
@@ -184,6 +190,26 @@ public:
         m_calendar->Dismiss();
         m_clipboard->Toggle(PanelAnchor());
     }
+    // Win+Space in YDesk's glass, laid out as Windows' own switcher (input_switcher.h): the list opens under the input
+    // indicator with the next input method in hand; each further Space (with Shift: back) moves along it; letting go of
+    // Windows chooses it; Esc leaves it as it was.
+    void WinSpace(bool back) {
+        if (!m_input) return;
+        m_centre->Dismiss();
+        m_calendar->Dismiss();
+        m_clipboard->Dismiss();
+        POINT at{m_window.right - static_cast<LONG>(Px(8)), m_window.bottom + static_cast<LONG>(Px(8))};
+        if (auto anchor = GetPropW(m_hwnd, L"YDesk.InputAnchorRight")) at.x = static_cast<LONG>(reinterpret_cast<INT_PTR>(anchor));  // (the same place the native one is put)
+        m_input->Step(at, back);
+        if (m_input->Visible() && !m_spaceActive) { m_spaceActive = true; SetTimer(m_hwnd, kSpaceTimer, 25, nullptr); }
+    }
+    // Win+H: voice typing in the YDesk glass, under the bar; it does not take the keyboard.
+    void OpenVoice() {
+        m_centre->Dismiss();
+        m_calendar->Dismiss();
+        m_clipboard->Dismiss();
+        m_voice->Toggle(PanelAnchor());
+    }
     void OpenInputMenu() {
         for (size_t i = 0; i < m_items.size(); i++)
             if (m_items[i].kind == Kind::Input) ShowInputMenu(static_cast<int>(i), true);
@@ -215,7 +241,8 @@ private:
     static constexpr UINT kToolsMessage = WM_APP + 46;
     POINT m_toolsAnchor{};
     HWND m_toolsTarget{};
-    static constexpr UINT_PTR kSecondTimer = 1, kBatteryTimer = 2, kRedrawTimer = 3, kTrayTimer = 4;
+    static constexpr UINT_PTR kSecondTimer = 1, kBatteryTimer = 2, kRedrawTimer = 3, kTrayTimer = 4, kSpaceTimer = 5;
+    bool m_spaceActive = false;
     // Dips: the strip, its capsules, the gaps.
     static constexpr float kBarH = 28, kIslandH = 24, kIslandTop = 2, kSide = 8, kPadX = 11, kGap = 13, kText = 12.5f, kGlyph = 13.5f;
 
@@ -917,8 +944,13 @@ private:
             case kShowPanelMessage:
                 m_centre->Dismiss();
                 m_calendar->Dismiss();
+                m_input->Dismiss();  // (development checks: the input list is shown by "7" without Windows held, so it stays until "0")
                 if (wp >= 1 && wp <= 3) m_centre->Toggle(PanelAnchor(), static_cast<int>(wp) - 1);
                 if (wp == 4) m_calendar->Toggle(PanelAnchor());
+                if (wp == 5) OpenClipboard();
+                if (wp == 6) OpenVoice();
+                if (wp == 7) { POINT at{m_window.right - static_cast<LONG>(Px(8)), m_window.bottom + static_cast<LONG>(Px(8))}; if (auto a = GetPropW(m_hwnd, L"YDesk.InputAnchorRight")) at.x = static_cast<LONG>(reinterpret_cast<INT_PTR>(a)); m_input->Step(at, false); }
+
                 return 0;
             case kRedrawMessage: {
                 m_queued = false;
@@ -936,6 +968,12 @@ private:
                     m_services->Tick();
                 }
                 else if (wp == kBatteryTimer) m_services->PowerChanged();
+                else if (wp == kSpaceTimer) {
+                    bool win = (GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000);
+                    if (!m_input->Visible()) { KillTimer(m_hwnd, kSpaceTimer); m_spaceActive = false; }  // a click elsewhere
+                    else if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { KillTimer(m_hwnd, kSpaceTimer); m_spaceActive = false; m_input->Cancel(); }
+                    else if (!win) { KillTimer(m_hwnd, kSpaceTimer); m_spaceActive = false; m_input->Choose(); }
+                }
                 else if (wp == kTrayTimer) {
                     KillTimer(m_hwnd, kTrayTimer);
                     Rebuild();
@@ -1082,6 +1120,8 @@ private:
     std::unique_ptr<ControlCentre> m_centre;
     std::unique_ptr<CalendarCentre> m_calendar;
     std::unique_ptr<ClipboardCentre> m_clipboard;
+    std::unique_ptr<VoiceTyping> m_voice;
+    std::unique_ptr<InputSwitcher> m_input;
     std::unique_ptr<TrayBridge> m_tray;
     std::vector<TrayIcon> m_trayIcons;
     std::vector<std::wstring> m_pins;  // the tray icons kept in the bar (PinKey)

@@ -140,6 +140,9 @@ public:
         std::vector<unsigned> taken;
         if (ownBar && !TrayCompare()) for (auto key : kStatusBarWinKeys) taken.push_back(key);
         if (ProductivityEnabled()) taken.push_back('V');
+        if (ownBar && WinKeyOwn(L"space")) taken.push_back(VK_SPACE);  // Win+Space, Win+V, Win+H in YDesk's own glass (settings.ini [winkeys])
+        if (ownBar && WinKeyOwn(L"v") && !ProductivityEnabled()) taken.push_back('V');
+        if (ownBar && WinKeyOwn(L"h")) taken.push_back('H');
         m_winKeys = std::make_unique<WinKeyHook>(m_hwnd, kWinXMessage, kWinDownMessage, OwnStartEnabled() ? kStartMessage : 0, taken);
         m_shrinkWhenMaximized = ReadShrinkWhenMaximized();
         m_items = c.CreateContainerVisual();
@@ -376,6 +379,7 @@ private:
     int m_glassModeEpoch = -1;
     static constexpr UINT kBehindMessage = WM_APP + 4;
     static constexpr UINT kPointerDownMessage = WM_APP + 31;  // from the mouse-hook thread: a button went down somewhere
+    static bool WinKeyOwn(wchar_t const* key) { return GetPrivateProfileIntW(L"winkeys", key, 1, SettingsPath().c_str()) != 0; }
     static constexpr UINT kWinXMessage = WM_APP + 6;  // Win+X, from the keyboard hook
     static constexpr UINT kWinDownMessage = WM_APP + 7;  // a Windows key went down: Start may open
     static constexpr UINT kStartMessage = WM_APP + 8;  // a lone Windows key: YDesk's Start
@@ -2271,7 +2275,7 @@ private:
                 return 0;  // (Start has one shade now; nothing to prepare)
             case kWinXMessage:
                 if (wp == 0 || wp == 'X') ShowWinXMenu(true);
-                else if (onWinKey) onWinKey(static_cast<unsigned>(wp));
+                else if (onWinKey) onWinKey(static_cast<unsigned>(wp) | (lp ? 0x10000u : 0u));  // 0x10000: Shift was down
                 return 0;
             case kBehindMessage: {
                 PerfScope perf(L"Dock: find windows behind");

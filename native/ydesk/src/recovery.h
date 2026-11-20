@@ -89,7 +89,7 @@ inline int Run(DWORD pid) {
     Log(L"Recovery guardian: watching YDesk %lu", pid);
     // The YDesk Toolkit hotkey lives here, in a process that shares nothing with the renderer, so it works when the main UI is stuck.
     std::thread([] {
-        if (!RegisterHotKey(nullptr, 0x5954, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'Y')) { Log(L"Toolkit hotkey Ctrl+Alt+Shift+Y is taken (%lu)", GetLastError()); return; }
+        if (!RegisterHotKey(nullptr, 0x5954, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, 'Y')) { Log(L"Toolkit hotkey Ctrl+Win+Y is taken (%lu)", GetLastError()); return; }
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) if (msg.message == WM_HOTKEY) {
             AllowSetForegroundWindow(ASFW_ANY);  // the hotkey is input: let the Toolkit window come to the front

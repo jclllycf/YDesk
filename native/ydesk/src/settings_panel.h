@@ -476,6 +476,9 @@ private:
             });
             Note(ToolText(L"App windows", L"应用窗口"), ToolText(L"Dock keeps window restore size and cycles through an app's windows. Minimize to tray is available on running apps' right-click menus.", L"Dock 保留窗口恢复尺寸，并按顺序切换应用窗口。运行中应用的右键菜单提供“缩小到托盘”。"), 106);
             break;
+            Setting(L"winkeys.space", L"Win+Space in YDesk style", L"Win+Space 使用 YDesk 样式", L"The input method list opens in YDesk glass under the input indicator. Space moves along, Shift+Space goes back, letting go of Windows chooses. Restart YDesk to apply.", L"输入法列表用 YDesk 玻璃样式显示在输入指示下方。空格切换下一个，Shift+空格返回，松开 Windows 键确认。重启 YDesk 后生效。");
+            Setting(L"winkeys.v", L"Win+V in YDesk style", L"Win+V 使用 YDesk 样式", L"The clipboard history opens in YDesk glass. Restart YDesk to apply.", L"剪贴板历史用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
+            Setting(L"winkeys.h", L"Win+H in YDesk style", L"Win+H 使用 YDesk 样式", L"Voice typing opens in YDesk glass. Restart YDesk to apply.", L"语音输入用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
         case 3:
             Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the bar at the top of the screen. When off, nothing is shown there; open Settings from Apps.", L"在屏幕顶部显示状态栏。关闭后顶部不显示任何内容；可从 Apps 打开设置。");
             Setting(L"statusbar.reserve", L"Reserve space for status bar", L"为状态栏预留空间", L"Keep maximized windows below the top bar.", L"让最大化窗口保持在顶部状态栏下方。");
@@ -687,7 +690,7 @@ private:
         Module(L"resredirect", ToolText(L"Resource redirect", L"资源重定向"), 530);
         Module(L"filesizes", ToolText(L"Folder sizes in Explorer", L"资源管理器文件夹大小"), 540);
         Header(ToolText(L"Control", L"总控"));
-        Action(L"YDesk Toolkit", ToolText(L"The safety panel that works even if YDesk's own UI is stuck: settings, loaded modules, safe mode, exit. Hotkey Ctrl+Alt+Shift+Y.", L"即使 YDesk 界面卡住也能用的安全面板：设置、已加载模块、安全模式、退出。快捷键 Ctrl+Alt+Shift+Y。"), [] { LaunchToolkit(); }, 88);
+        Action(L"YDesk Toolkit", ToolText(L"The safety panel that works even if YDesk's own UI is stuck: settings, loaded modules, safe mode, exit. Hotkey Ctrl+Win+Y.", L"即使 YDesk 界面卡住也能用的安全面板：设置、已加载模块、安全模式、退出。快捷键 Ctrl+Win+Y。"), [] { LaunchToolkit(); }, 88);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Header(ToolText(L"Other Windows add-ons", L"其他 Windows 附加功能"));
         Action(ToolText(L"Browser tab wheel", L"浏览器标签栏滚轮"), ProviderStatus(m_wheelState) + L"\n" + (m_providerNotice.empty() ?

@@ -98,6 +98,7 @@ public:
     void Close() {
         if (!m_shown) return;
         m_shown = false;
+        Closing();
         OutsideClick::Stop(m_hwnd);
         HandBack(m_hwnd, m_previous);
         m_open.Aim(0);
@@ -172,6 +173,10 @@ protected:
     // Builds `page` into `root` (content coordinates, px) and returns its height in px.
     virtual float Build(int page, wuc::ContainerVisual const& root) = 0;
     virtual void Opened() {}
+    virtual bool TakesFocus() const { return true; }
+    virtual bool CloseOnOutsideClick() const { return true; }
+    virtual void Closing() {}  // it is being closed (Esc, a click elsewhere, the shortcut again)
+    virtual void Message(UINT, WPARAM, LPARAM) {}  // WM_APP + 60..69 posted to the panel by a subclass
     virtual void PageShown(int) {}  // a page came up (Show or GoTo): fetch what it needs
     virtual float MaxHeightDips() const { return 600; }
 
@@ -297,9 +302,9 @@ protected:
         m_shown = true;
         KillTimer(m_hwnd, kHideTimer);
         Apply();
-        ShowWindow(m_hwnd, SW_SHOW);
-        TakeFocus();
-        OutsideClick::Watch(m_hwnd, kCloseMessage);
+        ShowWindow(m_hwnd, TakesFocus() ? SW_SHOW : SW_SHOWNOACTIVATE);
+        if (TakesFocus()) TakeFocus();
+        if (CloseOnOutsideClick()) OutsideClick::Watch(m_hwnd, kCloseMessage);
         Opened();
         PageShown(page);
         FrameClock::Run(this, [this](float dt) { return Step(dt); });
@@ -433,7 +438,7 @@ protected:
                 if (wp == VK_ESCAPE) {
                     if (m_pageIndex != 0) GoTo(0);
                     else Close();
-                }
+                } else Key(wp);
                 return 0;
             case WM_LBUTTONDOWN: {
                 auto p = ToContent(lp);
@@ -475,9 +480,11 @@ protected:
                 return 0;
             }
         }
+        if (msg >= WM_APP + 60 && msg < WM_APP + 70) { Message(msg, wp, lp); return 0; }
         return DefWindowProcW(m_hwnd, msg, wp, lp);
     }
     virtual void Wheel(D2D1_POINT_2F, int) {}
+    virtual void Key(WPARAM) {}  // a key other than Esc, for panels that are driven from the keyboard
 
     static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
@@ -865,8 +872,21 @@ public:
     }
 
 private:
-    void Opened() override { m_controls.RefreshClips(); }
+    void Opened() override { m_sel = 0; m_controls.RefreshClips(); }
     float MaxHeightDips() const override { return 640; }
+    // Win+V from the keyboard: Up/Down move along the history, Enter pastes, Delete removes the item.
+    void Key(WPARAM vk) override {
+        auto c = m_controls.Snapshot();
+        int n = static_cast<int>(c.clipList.size());
+        if (n == 0) return;
+        m_sel = std::clamp(m_sel, 0, n - 1);
+        if (vk == VK_DOWN) m_sel = (m_sel + 1) % n;
+        else if (vk == VK_UP) m_sel = (m_sel + n - 1) % n;
+        else if (vk == VK_RETURN) { std::wstring id = c.clipList[m_sel].id; Close(); m_controls.PasteClip(id); return; }
+        else if (vk == VK_DELETE) { m_controls.DeleteClip(c.clipList[m_sel].id); m_sel = std::max(0, std::min(m_sel, n - 2)); return; }
+        else return;
+        Refresh();
+    }
 
     float Build(int, wuc::ContainerVisual const& root) override {
         auto c = m_controls.Snapshot();
@@ -886,9 +906,10 @@ private:
             Text(root, Ps().clipboardEmpty, 12.5f, pad + 2, y, 0.6f);
             y += 26;
         } else {
+            int index = 0;
             for (auto const& clip : c.clipList) {
                 float rh = 46;
-                Plate(root, pad, y, w, rh, 14, 0x1CFFFFFF);
+                Plate(root, pad, y, w, rh, 14, index++ == m_sel ? 0x3CFFFFFF : 0x1CFFFFFF);
                 if (clip.image) {
                     Glyph(root, L"\xEB9F", 15, pad + 14, y + 15, 0.85f);
                     Text(root, Ps().image, 13, pad + 40, y + 13, 0.9f);
@@ -911,6 +932,7 @@ private:
     }
 
     SystemControls& m_controls;
+    int m_sel = 0;
 };
 
 }  // namespace ydesk
