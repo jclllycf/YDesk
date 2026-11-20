@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <DispatcherQueue.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
 #include "settings_app.h"
 #include "settings_panel.h"
@@ -37,12 +38,32 @@ void RestartYDesk() {
     if (ydesk::StartToolProcess(exe, L"--after " + std::to_wstring(pid))) PostMessageW(dock, WM_CLOSE, 0, 0);
 }
 
-// Restart YDesk and Explorer together: the new YDesk waits for the old one, Explorer is relaunched by Windows.
+bool ExplorerRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W e{sizeof(e)}; bool found = false;
+    for (BOOL ok = Process32FirstW(snap, &e); ok && !found; ok = Process32NextW(snap, &e)) found = !_wcsicmp(e.szExeFile, L"explorer.exe");
+    CloseHandle(snap);
+    return found;
+}
+
+// Restart Explorer, then YDesk. Windows does not always start the shell again after it is ended (it did not here, which
+// left a black desktop), so Explorer is started explicitly; YDesk restarts only once the new shell is up.
 void RestartYDeskAndExplorer() {
+    wchar_t sys[MAX_PATH]{}, win[MAX_PATH]{};
+    GetSystemDirectoryW(sys, MAX_PATH); GetWindowsDirectoryW(win, MAX_PATH);
+    std::wstring command = L"\"" + std::wstring(sys) + L"\\taskkill.exe\" /f /im explorer.exe";
+    STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    for (int i = 0; i < 50 && ExplorerRunning(); ++i) Sleep(100);
+    Sleep(2000);  // Windows may start it again by itself
+    if (!ExplorerRunning()) ydesk::StartToolProcess(std::wstring(win) + L"\\explorer.exe");
+    for (int i = 0; i < 100 && !GetShellWindow(); ++i) Sleep(100);
+    Sleep(1500);
     RestartYDesk();
-    Sleep(1200);
-    wchar_t sys[MAX_PATH]{}; GetSystemDirectoryW(sys, MAX_PATH);
-    ydesk::StartToolProcess(std::wstring(sys) + L"/taskkill.exe", L"/f /im explorer.exe");
 }
 
 }  // namespace
