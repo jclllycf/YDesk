@@ -144,10 +144,10 @@ protected:
         m_root = c.CreateContainerVisual();
         m_target.Root(m_root);
         m_behind = std::make_unique<BehindWindows>(gpu);
-        // Frosted on purpose (the glass field's frosted role, as the Apps folders): small text
-        // sits on it, and a busy window behind in focus fought it (07:02 check). The dock stays clear.
+        // The one panel material of YDesk (Start, Win+N, Win+A, the menus): the panel glass with the jelly's light blur, dimmed by what is
+        // behind it (SolveGlass Tinted), the same corners. (It was frosted, blur 3.5, and its own corner radius.)
         LiquidStyle style = PanelStyle(kRadius);
-        style.blur = 3.5f;
+        style.blur = 0.6f;
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         m_content = c.CreateContainerVisual();
@@ -181,12 +181,9 @@ protected:
     virtual void PageShown(int) {}  // a page came up (Show or GoTo): fetch what it needs
     virtual float MaxHeightDips() const { return 600; }
 
-    // Clear glass, as the dock: no frost over the whole panel, only under the words (text_frost.h). For panels
-    // laid out as a Windows surface whose look is "transparent, the lettering frosted" (Win+Space).
+    // Win+Space, Win+H and the Toolkit: the same panel material as every other panel (the constructor's), no longer the transparent
+    // body that only frosted the lettering; the frost under the words is kept, as on Start, over the dimmed glass.
     void MakeClear() {
-        m_root.Children().Remove(m_glass->Visual());
-        m_glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaperRef, m_behind.get(), PanelStyle(kRadius), m_scale);
-        m_root.Children().InsertAtBottom(m_glass->Visual());
         m_frost = std::make_unique<TextFrost>(m_gpu, m_scale);
     }
 
@@ -294,7 +291,7 @@ protected:
         // The backdrop where it opens: its range, look and the words' halo (read before it shows).
         if (IsWindowVisible(m_hwnd)) ShowWindow(m_hwnd, SW_HIDE);
         DwmFlush();  // (the screen without this or another panel, before it is read)
-        auto look = SolveGlass(Glass::Regular, ReadBackdrop({left, top, anchor.x, top + static_cast<LONG>(Px(260))}));
+        auto look = SolveGlass(Glass::Tinted, ReadBackdrop({left, top, anchor.x, top + static_cast<LONG>(Px(260))}));
         m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
         m_glass->SetDepth(look.depth);
         m_halo = look.halo;
@@ -513,7 +510,7 @@ protected:
     // After Build: its hits become the page's.
     void Commit() { m_hits = std::move(m_building), m_building.clear(); }
 
-    static constexpr float kRadius = 28, kMargin = 26;
+    static constexpr float kRadius = 30, kMargin = 26;
     static constexpr UINT kCloseMessage = WM_APP + 50, kRedrawMessage = WM_APP + 51;
     static constexpr UINT_PTR kHideTimer = 1;
 
