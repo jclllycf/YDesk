@@ -156,6 +156,24 @@ private:
             wchar_t stamp[48]{};
             swprintf(stamp, 48, L"%02d%02d%02d_%03d_%ls-to-%ls", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, names[was], names[up]);
             was = up;
+            // Where Win+N's window is through the transition (its rect, and DWM's frame bounds): does the slide move the window?
+            if (FILE* f = _wfopen((m_frames + L"\\" + stamp + L"_rects.txt").c_str(), L"w")) {
+                for (int k = 0; k < 40; ++k) {
+                    HWND n = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
+                    if (!n) n = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
+                    RECT r{}, frame{};
+                    DWORD cloaked = 0;
+                    if (n) {
+                        GetWindowRect(n, &r);
+                        DwmGetWindowAttribute(n, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame));
+                        DwmGetWindowAttribute(n, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+                    }
+                    fwprintf(f, L"%llu %d rect %ld,%ld,%ld,%ld frame %ld,%ld,%ld,%ld visible %d cloaked %lu\n", GetTickCount64(), k, r.left, r.top, r.right, r.bottom,
+                             frame.left, frame.top, frame.right, frame.bottom, n ? IsWindowVisible(n) : -1, cloaked);
+                    Sleep(15);
+                }
+                fclose(f);
+            }
             for (int i = 0; i < 16 && WaitForSingleObject(m_stop, i ? 50 : 0) == WAIT_TIMEOUT; ++i) {
                 MONITORINFO mi{sizeof(mi)};
                 if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi)) break;
