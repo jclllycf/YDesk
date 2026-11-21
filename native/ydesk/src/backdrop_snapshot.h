@@ -123,7 +123,7 @@ private:
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
-            if (PanelUp() || CaptureOverlayUp()) continue;  // (the last picture stands: it is of the screen before the panel)
+            if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
             try { Capture(); } catch (...) {}
         }
     }

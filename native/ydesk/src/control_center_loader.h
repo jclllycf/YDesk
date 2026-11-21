@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -67,32 +68,43 @@ private:
             auto& next = m_next[pid];
             if (now < next) continue;
             if (HasModule(pid, L"ydesk-control-center.dll")) { next = now + 4000; continue; }
-            // A host with no XAML view yet cannot take it (the Notification Center's host makes its views when the panel first
-            // opens): while one of its panels is on screen try again at once, otherwise only now and then.
+            // First, once per host: loaded as soon as the host exists, before its first window (the first opening after a
+            // restart or sign-in is then YDesk's too). If that is refused, XAML diagnostics as before: a host with no XAML view
+            // yet cannot take it that way, so while one of its panels is on screen it is tried again at once, otherwise now and then.
+            if (m_injected.insert(pid).second) {
+                DWORD code = RunLoader(pid, L"--inject-control-center");
+                Log(L"Control Center: host %lu (%ls) -> early load exit %lu", pid, entry.szExeFile, code);
+                if (code == 0) { next = now + 4000; continue; }
+            }
             bool shellHost = _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0;
             HWND panel = shellHost ? FindWindowW(L"ControlCenterWindow", nullptr) : FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
             DWORD panelPid = 0;
             if (panel && IsWindowVisible(panel)) GetWindowThreadProcessId(panel, &panelPid);
             next = now + (panelPid == pid ? 400 : 15000);
-            auto args = L"\"" + m_loader + L"\" " + std::to_wstring(pid) + L" --control-center";
-            STARTUPINFOW startup{sizeof(startup)};
-            PROCESS_INFORMATION process{};
-            if (CreateProcessW(m_loader.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
-                CloseHandle(process.hThread);
-                WaitForSingleObject(process.hProcess, 8000);
-                DWORD code = 1;
-                GetExitCodeProcess(process.hProcess, &code);
-                CloseHandle(process.hProcess);
-                Log(L"Control Center: host %lu (%ls) -> loader exit %lu", pid, entry.szExeFile, code);
-            }
+            DWORD code = RunLoader(pid, L"--control-center");
+            Log(L"Control Center: host %lu (%ls) -> loader exit %lu", pid, entry.szExeFile, code);
         }
         CloseHandle(snapshot);
+    }
+
+    DWORD RunLoader(DWORD pid, wchar_t const* mode) {
+        auto args = L"\"" + m_loader + L"\" " + std::to_wstring(pid) + L" " + mode;
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        DWORD code = 1;
+        if (CreateProcessW(m_loader.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+            CloseHandle(process.hThread);
+            WaitForSingleObject(process.hProcess, 8000);
+            GetExitCodeProcess(process.hProcess, &code);
+            CloseHandle(process.hProcess);
+        }
+        return code;
     }
 
     void Run() {
         while (!m_stop) {
             try { Pass(); } catch (...) {}
-            for (int i = 0; i < 4 && !m_stop; ++i) Sleep(100);
+            for (int i = 0; i < 3 && !m_stop; ++i) Sleep(50);  // (a new host is found within ~150 ms, before its first window)
         }
     }
 
@@ -100,6 +112,7 @@ private:
     std::thread m_thread;
     std::atomic_bool m_stop{false};
     std::map<DWORD, ULONGLONG> m_next;
+    std::set<DWORD> m_injected;  // hosts the early load was tried in
 };
 
 }  // namespace ydesk
