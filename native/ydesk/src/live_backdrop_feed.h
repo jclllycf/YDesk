@@ -46,17 +46,11 @@ public:
     LiveFile& operator=(LiveFile const&) = delete;
     BackdropSnapshot::LiveHead* Head() const { return m_head; }
 
-    // The temp folder of the input panels' host (TextInputHost, in the Windows client package), if it exists.
+    // A file in the user's temp folder: the input panels' host (TextInputHost) is not sandboxed away from it (it writes there itself).
     static std::wstring InputHostPath(wchar_t const* name) {
-        wchar_t* base = nullptr;
-        std::wstring path;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
-            std::filesystem::path dir = std::filesystem::path(base) / L"Packages" / L"MicrosoftWindows.Client.CBS_cw5n1h2txyewy" / L"AC" / L"Temp";
-            std::error_code ec;
-            if (std::filesystem::is_directory(dir, ec)) path = (dir / name).wstring();
-        }
-        CoTaskMemFree(base);
-        return path;
+        wchar_t temp[MAX_PATH]{};
+        DWORD length = GetTempPathW(MAX_PATH, temp);
+        return length && length < MAX_PATH ? std::wstring(temp) + name : std::wstring();
     }
 
 private:
@@ -116,34 +110,42 @@ public:
     // The input panels (the Microsoft Pinyin / Japanese candidate bar and its sibling panels, TextInputHost's framed windows that are
     // on screen): the rectangle they occupy, a margin around it, anchored at the top-most of them.
     static bool InputPanelSource(HWND& anchor, RECT& strip) {
-        struct Search { DWORD pid = 0; HWND first = nullptr; RECT all{}; int count = 0; int screenArea = 0; } search;
-        search.screenArea = GetSystemMetrics(SM_CXSCREEN) * GetSystemMetrics(SM_CYSCREEN);
-        static DWORD hostPid = 0;
-        EnumWindows([](HWND window, LPARAM data) -> BOOL {
-            auto& search = *reinterpret_cast<Search*>(data);
-            if (!OnScreen(window)) return TRUE;
-            wchar_t cls[40]{};
-            if (!GetClassNameW(window, cls, 40) || wcscmp(cls, L"ApplicationFrameWindow") != 0) return TRUE;
-            DWORD pid = 0;
-            GetWindowThreadProcessId(window, &pid);
-            if (!IsTextInputHost(pid)) return TRUE;
-            RECT r{};
-            if (!GetWindowRect(window, &r)) return TRUE;
-            long long area = static_cast<long long>(r.right - r.left) * (r.bottom - r.top);
-            if (area * 2 >= search.screenArea || area < 400) return TRUE;  // (not the full-screen idle frames)
-            if (!search.count++) { search.first = window; search.all = r; }
-            else UnionRect(&search.all, &search.all, &r);
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&search));
-        (void)hostPid;
-        if (!search.first) return false;
+        // The input host says where its glass is and which frame it has (pinyin_glass_layer.h PictureRequest): the frame is in no window
+        // enumeration from outside, so it is the host that names it.
+        struct Want { uint32_t magic; volatile LONG seq; uint32_t tick; int32_t active; int32_t left, top, right, bottom; uint64_t frame; };
+        static HANDLE map = nullptr;
+        static Want const* want = nullptr;
+        if (!want) {
+            static ULONGLONG tried = 0;
+            if (GetTickCount64() - tried < 500) return false;
+            tried = GetTickCount64();
+            std::wstring path = LiveFile::InputHostPath(L"ydesk-input-want.raw");
+            if (path.empty()) return false;
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            CloseHandle(file);
+            if (!map) return false;
+            want = static_cast<Want const*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+            if (!want) return false;
+        }
+        if (want->magic != 0x544E5744u) return false;
+        Want copy{};
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            LONG seq = want->seq;
+            copy = *const_cast<Want*>(want);
+            if (!(seq & 1) && seq == want->seq) break;
+            copy.active = 0;
+        }
+        if (!copy.active || static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - copy.tick) > 600) return false;  // (the host asks every frame it draws)
+        RECT r{copy.left, copy.top, copy.right, copy.bottom};
+        if (IsRectEmpty(&r)) return false;
         MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(MonitorFromWindow(search.first, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
-        RECT r = search.all;
+        if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
         InflateRect(&r, 48, 48);
         IntersectRect(&strip, &r, &mi.rcMonitor);
-        anchor = search.first;
-        return !IsRectEmpty(&strip);
+        anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(copy.frame));
+        return !IsRectEmpty(&strip) && IsWindow(anchor);
     }
 
 private:
