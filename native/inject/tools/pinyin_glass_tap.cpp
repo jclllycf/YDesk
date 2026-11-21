@@ -277,13 +277,40 @@ struct Session {
     // The candidate text and icons turn white with the dimmed glass, as on every YDesk panel. Windows' own text takes its colour from the
     // theme (the dark theme did not move it), so each text and icon of the panel gets a white local colour, again for the ones the panel
     // makes anew while it is typed into; every one is cleared back to its own style when the glass goes.
-    struct Whitened { winrt::weak_ref<xaml::DependencyObject> node; bool icon; };
+    struct Whitened { winrt::weak_ref<xaml::DependencyObject> node; bool icon; media::Animation::Storyboard board{nullptr}; };
     std::vector<Whitened> whitened;
     ULONGLONG nextWhiten = 0;
     media::SolidColorBrush white{nullptr};
 
     void Whiten(Pair const& pair) {
         auto now = GetTickCount64();
+        static ULONGLONG nextDump = 0;
+        if (now >= nextDump && pair.outer) {
+            nextDump = now + 2500;
+            if (auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>()) {
+                std::vector<std::pair<xaml::DependencyObject, std::wstring>> pending{{scope, L""}};
+                int shown = 0;
+                for (unsigned budget = 360; budget && !pending.empty() && shown < 40; --budget) {
+                    auto [node, path] = pending.back();
+                    pending.pop_back();
+                    auto fe = node.try_as<xaml::FrameworkElement>();
+                    std::wstring name = fe ? std::wstring(fe.Name()) : L"";
+                    std::wstring here = path + L"/" + (name.empty() ? L"_" : name);
+                    if (auto text = node.try_as<controls::TextBlock>()) {
+                        if (text.ActualWidth() > 4) {
+                            auto brush = text.Foreground().try_as<media::SolidColorBrush>();
+                            auto c = brush ? brush.Color() : winrt::Windows::UI::Color{};
+                            ydesk::Log(L"Input glass: text %ls fg=%02X%02X%02X%02X %ls op=%.2f", here.c_str(), c.A, c.R, c.G, c.B, text.Foreground() == white ? L"WHITE" : L"other", text.Opacity());
+                            ++shown;
+                        }
+                    } else if (!fe) {
+                    } else if (auto ctl = node.try_as<controls::ContentPresenter>()) {
+                        ydesk::Log(L"Input glass: presenter %ls", here.c_str());
+                    }
+                    for (int i = media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i) pending.push_back({media::VisualTreeHelper::GetChild(node, i - 1), here});
+                }
+            }
+        }
         if (now < nextWhiten || !pair.outer) return;
         nextWhiten = now;  // (every pass: new text must not show in its own dark colour even for a frame)
         auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>();
@@ -294,23 +321,58 @@ struct Session {
             auto node = std::move(pending.back());
             pending.pop_back();
             if (auto text = node.try_as<controls::TextBlock>()) {
-                if (text.Foreground() != white) {
-                    text.Foreground(white);
-                    if (whitened.size() < 400) whitened.push_back({winrt::make_weak(node), false});
-                }
+                if (text.Foreground() != white) Colour(node, text.Foreground() != white, false, [&] { text.Foreground(white); return text.Foreground() == white; });
             } else if (auto icon = node.try_as<controls::FontIcon>()) {
-                if (icon.Foreground() != white) {
-                    icon.Foreground(white);
-                    if (whitened.size() < 400) whitened.push_back({winrt::make_weak(node), true});
-                }
+                if (icon.Foreground() != white) Colour(node, true, true, [&] { icon.Foreground(white); return icon.Foreground() == white; });
             }
             for (int i = media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i)
                 pending.push_back(media::VisualTreeHelper::GetChild(node, i - 1));
         }
+        // The panel's own state of an item (the selected candidate) puts its colour back by an animation of its own, begun at any moment: ours is
+        // begun again every pass, after it, so the last word before each frame is white.
+        for (auto& item : whitened) {
+            if (!item.board) continue;
+            try { item.board.Begin(); item.board.SeekAlignedToLastTick(std::chrono::milliseconds(0)); } catch (...) {}
+        }
+    }
+
+    // White for one element: a local value; if the panel's own state animation (the selected candidate's colour) overrides it, an animation of
+    // ours on the same property, begun after it, takes over for as long as it runs.
+    template <typename Set>
+    void Colour(xaml::DependencyObject const& node, bool, bool icon, Set&& set) {
+        Whitened* entry = nullptr;
+        for (auto& item : whitened)
+            if (item.node.get() == node) { entry = &item; break; }
+        if (!entry) {
+            if (whitened.size() >= 400) return;
+            whitened.push_back({winrt::make_weak(node), icon});
+            entry = &whitened.back();
+        }
+        set();
+        if (entry->board) return;  // (the animation below is begun again every pass: Whiten)
+        try {
+            if (entry->board) entry->board.Stop();
+            media::Animation::ObjectAnimationUsingKeyFrames track;
+            media::Animation::DiscreteObjectKeyFrame key;
+            key.KeyTime(media::Animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
+            key.Value(white);
+            track.KeyFrames().Append(key);
+            media::Animation::Storyboard::SetTarget(track, node);
+            media::Animation::Storyboard::SetTargetProperty(track, L"Foreground");
+            media::Animation::Storyboard board;
+            board.Children().Append(track);
+            board.Begin();
+            board.SeekAlignedToLastTick(std::chrono::milliseconds(0));  // (applied in this very frame, not the next)
+            entry->board = board;
+            { static int count = 0; if (++count <= 60 || count % 50 == 0) { bool ok = false; if (auto t = node.try_as<controls::TextBlock>()) ok = t.Foreground() == white; else if (auto i = node.try_as<controls::FontIcon>()) ok = i.Foreground() == white; ydesk::Log(L"Input glass: override animation #%d, white after seek: %d", count, ok); } }
+        } catch (...) {}
     }
 
     void Unwhiten() {
         for (auto& item : whitened) {
+            try {
+                if (item.board) item.board.Stop();
+            } catch (...) {}
             try {
                 if (auto node = item.node.get()) {
                     if (item.icon) node.ClearValue(controls::IconElement::ForegroundProperty());
