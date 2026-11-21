@@ -111,6 +111,28 @@ $text = $text.Replace($find, $find + @'
         if (unlaid) { ydesk::Log(L"YDesk: Win+N laid out after %d frame(s)", unlaid); unlaid = 0; }
     }
 '@)
+# Where Win+N's window belongs is what the last settled opening found: an opening reads the cards while Windows is still laying them
+# out (05:17: read 798 px down, the window sent 738 px up until "settled" put it back). So, once a place has settled, an opening only
+# returns the window there (no move at all when it already is); the cards are measured only before any place has settled.
+$find = 'void NotificationsAtTop() {'
+$text = $text.Replace($find, "inline bool g_ydSettling = false;`ninline LONG g_ydSettledTop = LONG_MIN;`n" + $find)
+$find = '    if (unplaced) { ydesk::Log(L"YDesk: Win+N window placed after %d frame(s)", unplaced); unplaced = 0; }'
+if (-not $text.Contains($find)) { throw 'unplaced line not found' }
+$text = $text.Replace($find, $find + @'
+
+    if (!g_ydSettling && g_ydSettledTop != LONG_MIN) {
+        if (r.top == g_ydSettledTop) return;
+        BOOL back = SetWindowPos(w, nullptr, r.left, g_ydSettledTop, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        ydesk::Log(L"YDesk: Win+N window back to its settled top %ld (from %ld): %ls", g_ydSettledTop, r.top, back ? L"ok" : L"refused");
+        return;
+    }
+'@)
+$find = '    if (std::abs(delta) <= 2) return;'
+if (-not $text.Contains($find)) { throw 'delta line not found' }
+$text = $text.Replace($find, "    if (g_ydSettling) g_ydSettledTop = std::abs(delta) <= 2 ? r.top : r.top - delta;`n" + $find)
+$find = 'if (g_target == Target::ShellExperienceHost) NotificationsAtTop();'
+if (-not $text.Contains($find)) { throw 'Settled NotificationsAtTop call not found' }
+$text = $text.Replace($find, 'if (g_target == Target::ShellExperienceHost) { g_ydSettling = true; NotificationsAtTop(); g_ydSettling = false; }')
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
