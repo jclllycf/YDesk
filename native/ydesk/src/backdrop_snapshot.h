@@ -38,12 +38,24 @@ public:
         if (m_path.empty()) return;
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_thread = std::thread([this] { Run(); });
+        // Diagnostics only, while %LOCALAPPDATA%\YDesk\panel-frames.on exists: each time Win+A or Win+N appears or disappears, 16
+        // frames of the same strip, 50 ms apart, as BMPs in %LOCALAPPDATA%\YDesk\panel-frames (what the retract really looks like).
+        std::wstring flag = SettingsPath();
+        if (auto cut = flag.find_last_of(L'\\'); cut != std::wstring::npos) {
+            m_frames = flag.substr(0, cut) + L"\\panel-frames";
+            flag = flag.substr(0, cut) + L"\\panel-frames.on";
+            if (GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                CreateDirectoryW(m_frames.c_str(), nullptr);
+                m_recorder = std::thread([this] { Record(); });
+            }
+        }
     }
     ~BackdropSnapshot() {
         if (m_thread.joinable()) {
             SetEvent(m_stop);
             m_thread.join();
         }
+        if (m_recorder.joinable()) m_recorder.join();
         if (m_stop) CloseHandle(m_stop);
     }
     BackdropSnapshot(BackdropSnapshot const&) = delete;
@@ -128,9 +140,61 @@ private:
         }
     }
 
-    std::wstring m_path;
+    void Record() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        auto panels = [] {  // which of the two is on screen: A = Quick Settings, N = Notification Center
+            bool n = OnScreen(FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center")) || OnScreen(FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心"));
+            return (OnScreen(FindWindowW(L"ControlCenterWindow", nullptr)) ? 1 : 0) | (n ? 2 : 0);
+        };
+        int was = panels();
+        while (WaitForSingleObject(m_stop, 30) == WAIT_TIMEOUT) {
+            int up = panels();
+            if (up == was) continue;
+            wchar_t const* names[] = {L"none", L"A", L"N", L"AN"};
+            SYSTEMTIME t{};
+            GetLocalTime(&t);
+            wchar_t stamp[48]{};
+            swprintf(stamp, 48, L"%02d%02d%02d_%03d_%ls-to-%ls", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, names[was], names[up]);
+            was = up;
+            for (int i = 0; i < 16 && WaitForSingleObject(m_stop, i ? 50 : 0) == WAIT_TIMEOUT; ++i) {
+                MONITORINFO mi{sizeof(mi)};
+                if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi)) break;
+                LONG left = std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880);
+                int w = mi.rcMonitor.right - left, h = mi.rcMonitor.bottom - mi.rcMonitor.top, sw = w / 2, sh = h / 2;
+                HDC screen = GetDC(nullptr);
+                HDC dc = CreateCompatibleDC(screen);
+                BITMAPINFO bi{};
+                bi.bmiHeader = {sizeof(BITMAPINFOHEADER), sw, -sh, 1, 32, BI_RGB};
+                void* bits = nullptr;
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (bmp && bits) {
+                    HGDIOBJ old = SelectObject(dc, bmp);
+                    SetStretchBltMode(dc, HALFTONE);
+                    StretchBlt(dc, 0, 0, sw, sh, screen, left, mi.rcMonitor.top, w, h, SRCCOPY | CAPTUREBLT);
+                    GdiFlush();
+                    SelectObject(dc, old);
+                    wchar_t name[MAX_PATH]{};
+                    swprintf(name, MAX_PATH, L"%ls\\%ls_%02d.bmp", m_frames.c_str(), stamp, i);
+                    if (FILE* f = _wfopen(name, L"wb")) {
+                        DWORD size = static_cast<DWORD>(sw) * sh * 4;
+                        BITMAPFILEHEADER fh{0x4D42, static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + size), 0, 0,
+                                            static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER))};
+                        fwrite(&fh, sizeof(fh), 1, f);
+                        fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+                        fwrite(bits, 1, size, f);
+                        fclose(f);
+                    }
+                }
+                if (bmp) DeleteObject(bmp);
+                DeleteDC(dc);
+                ReleaseDC(nullptr, screen);
+            }
+        }  // (a change during a burst starts the next one)
+    }
+
+    std::wstring m_path, m_frames;
     HANDLE m_stop = nullptr;
-    std::thread m_thread;
+    std::thread m_thread, m_recorder;
 };
 
 }  // namespace ydesk
