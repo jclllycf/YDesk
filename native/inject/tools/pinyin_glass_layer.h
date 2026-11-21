@@ -137,6 +137,9 @@ public:
         m_root = nullptr;
         m_glass.reset();
         m_frameAt = 0;
+        m_fillAt = 0;
+        m_fill = nullptr;
+        m_fillShape = nullptr;
         m_havePicture = false;
         m_seen = 0;
         m_radius = 0;
@@ -184,6 +187,9 @@ public:
             float width = static_cast<float>(outer.right - outer.left), height = static_cast<float>(outer.bottom - outer.top);
             m_root.Offset({(outer.left - inner.left) / scale, (outer.top - inner.top) / scale, 0.0f});
             m_root.Size({width, height});
+            m_fill.Size({width, height});
+            m_fillShape.Size({width, height});
+            m_fillShape.CornerRadius({m_radius * scale, m_radius * scale});
             m_glass->Layout(0, 0, width, height, {outer.left, outer.top}, width, 1.0f,
                             static_cast<float>(outer.left), static_cast<float>(outer.top));
             m_outer = outer;
@@ -198,21 +204,26 @@ public:
                     m_place.right - m_place.left, m_place.bottom - m_place.top, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top, m_frameAt != 0);
             }
         }
-        if (!m_havePicture || (!covered && !m_frameAt)) {
-            m_root.IsVisible(false);
-            m_frameAt = 0;
-            return false;
-        }
-        if (newPicture) {
-            Look(outer);
-            m_glass->Redraw();
-        }
-        if (!m_glass->HasDrawnFrame() || m_glass->Engine() != GlassEngine::Field) {
-            m_root.IsVisible(false);
-            m_frameAt = 0;
-            return false;
+        // Until the live picture has arrived (the first moments of every appearance of the bar) a plain dark rounded panel stands in for the
+        // jelly, so the native light bar never shows and the glass comes in over it; it goes once the glass has drawn.
+        bool glassReady = false;
+        if (m_havePicture && (covered || m_frameAt)) {
+            if (newPicture) {
+                Look(outer);
+                m_glass->Redraw();
+            }
+            glassReady = m_glass->HasDrawnFrame() && m_glass->Engine() == GlassEngine::Field;
         }
         m_root.IsVisible(true);
+        if (!glassReady) {
+            m_fill.IsVisible(true);
+            m_glass->Visual().IsVisible(false);
+            if (!m_fillAt) m_fillAt = now;
+            m_frameAt = 0;
+            return instant || now - m_fillAt >= 25;
+        }
+        m_glass->Visual().IsVisible(true);
+        m_fill.IsVisible(false);
         if (!m_frameAt) {
             m_frameAt = now;
             Log(L"Input glass: drew the jelly body from the live picture (dimmed %.2f)", m_depth);
@@ -245,6 +256,7 @@ private:
             }
         (void)ph;
         auto look = SolveGlass(Glass::Tinted, AnalyzeBackdrop(grid, n * sizeof(uint32_t), n));
+        { static float lastLogged = -1; if (std::fabs(look.depth - lastLogged) > 0.12f) { Log(L"Input glass: dimming %.2f -> %.2f", lastLogged, look.depth); lastLogged = look.depth; } }
         if (m_textDark) {
             // Dark words: whatever is behind comes through light (a dark wallpaper too), the body clear: the light jelly. The backdrop's
             // range is lifted into the bright end so dark text keeps its contrast, and the bent edge still shows what lies behind.
@@ -306,6 +318,12 @@ private:
         m_root.Scale({1 / scale, 1 / scale, 1.0f});
         m_root.IsVisible(false);
         hosting::ElementCompositionPreview::SetElementChildVisual(m_layer, m_root);
+        m_fill = compositor.CreateSpriteVisual();
+        m_fill.Brush(compositor.CreateColorBrush(winrt::Windows::UI::Color{0xC0, 0x70, 0x70, 0x70}));
+        m_fillShape = compositor.CreateRoundedRectangleGeometry();
+        m_fill.Clip(compositor.CreateGeometricClip(m_fillShape));
+        m_root.Children().InsertAtBottom(m_fill);
+        m_fillAt = 0;
         m_glass.reset();
         Remake(scale, radiusDips);
         Log(L"Pinyin host: attached native background layer");
@@ -314,6 +332,9 @@ private:
     controls::Grid m_layer{nullptr};
     winrt::weak_ref<controls::Grid> m_parent;
     wuc::ContainerVisual m_root{nullptr};
+    wuc::SpriteVisual m_fill{nullptr};
+    wuc::CompositionRoundedRectangleGeometry m_fillShape{nullptr};
+    ULONGLONG m_fillAt = 0;
     std::unique_ptr<Gpu> m_gpu;
     std::unique_ptr<WallpaperSource> m_wallpaper;
     std::unique_ptr<LiquidGlass> m_glass;

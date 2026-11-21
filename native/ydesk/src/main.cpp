@@ -18,9 +18,14 @@
 #include "status_bar.h"
 #include "native_panel_skin.h"
 #include "native_input_anchor.h"
+#include "native_input_glass.h"
 #include "system_controls.h"
 #include "backdrop_beacon.h"
+#include "backdrop_snapshot.h"
+#include "live_backdrop_feed.h"
 #include "notification_glass.h"
+#include "shell_glass.h"
+#include "control_center_loader.h"
 #include "settings_app.h"
 #include "settings_panel.h"
 #include "module_adapters.h"
@@ -373,13 +378,50 @@ int RunShell(HINSTANCE instance) {
         ydesk::Launchpad apps(gpu, wallpaper, instance);
         startupStage(L"Apps created");
         // YDesk's glass under Windows' own Quick Settings (Windows keeps every function).
+        // The Control Center DLL (Windows' own panels with YDesk's glass inside the shell hosts, no Windhawk) is the default;
+        // the separate-window preview below is used only when it is switched off ([skin] controlcenter=0).
+        bool controlCenter = !ydesk::SafeModeActive() &&
+            GetPrivateProfileIntW(L"skin", L"controlcenter", 1, ydesk::SettingsPath().c_str()) != 0;
+        std::unique_ptr<ydesk::ControlCenterLoader> controlCenterLoader;
+        if (controlCenter) controlCenterLoader = std::make_unique<ydesk::ControlCenterLoader>();
+        bool shellGlassPreview = !controlCenter && !ydesk::SafeModeActive() &&
+            GetPrivateProfileIntW(L"skin", L"shellglasspreview", 0, ydesk::SettingsPath().c_str()) != 0;
+        bool trayGlassPreview = !ydesk::SafeModeActive() &&
+            GetPrivateProfileIntW(L"skin", L"trayglasspreview", 0, ydesk::SettingsPath().c_str()) != 0;
         std::unique_ptr<ydesk::NativePanelSkin> panelSkin;
-        if (ydesk::SkinQuickSettings()) panelSkin = std::make_unique<ydesk::NativePanelSkin>(gpu, wallpaper, instance);
+        if (!shellGlassPreview && ydesk::SkinQuickSettings())
+            panelSkin = std::make_unique<ydesk::NativePanelSkin>(gpu, wallpaper, instance);
         startupStage(L"Quick Settings skin created");
         // How light the screen is where Win+N opens, for the control-centre mod in its sandbox.
         ydesk::BackdropBeacon backdropBeacon;
+        // With the Control Center DLL, Win+N's glass is drawn inside its own panel from a picture YDesk keeps for it
+        // (backdrop_snapshot.h); [skin] notificationinprocess=0 goes back to the glass window below.
+        bool notificationInProcess = controlCenter &&
+            GetPrivateProfileIntW(L"skin", L"notificationinprocess", 1, ydesk::SettingsPath().c_str()) != 0;
+        std::unique_ptr<ydesk::BackdropSnapshot> backdropSnapshot;
+        if (notificationInProcess) backdropSnapshot = std::make_unique<ydesk::BackdropSnapshot>();
+        // ...and, while Win+N is open, a live picture of what is under it ([skin] notificationlive=0: the still alone).
+        std::unique_ptr<ydesk::LiveBackdropFeed> liveBackdrop;
+        // The input panels' live picture (the candidate bar: its glass is drawn inside TextInputHost, which cannot capture the screen).
+        std::unique_ptr<ydesk::LiveFile> inputLiveFile;
+        std::unique_ptr<ydesk::LiveBackdropFeed> inputBackdrop;
+        std::unique_ptr<ydesk::TypingRecorder> typingRecorder = std::make_unique<ydesk::TypingRecorder>();  // (only with panel-frames.on)
+        if (GetPrivateProfileIntW(L"skin", L"inputlive", 1, ydesk::SettingsPath().c_str())) {
+            inputLiveFile = std::make_unique<ydesk::LiveFile>(ydesk::LiveFile::InputHostPath(L"ydesk-input-live.raw"), 1920, 1080);
+            if (inputLiveFile->Head())
+                inputBackdrop = std::make_unique<ydesk::LiveBackdropFeed>(gpu, wallpaper, inputLiveFile->Head(), 1920, 1080, &ydesk::LiveBackdropFeed::InputPanelSource, false, L"input");
+        }
+        if (backdropSnapshot && GetPrivateProfileIntW(L"skin", L"notificationlive", 1, ydesk::SettingsPath().c_str()))
+            liveBackdrop = std::make_unique<ydesk::LiveBackdropFeed>(gpu, wallpaper, backdropSnapshot->Live());
         // YDesk's glass under Win+N's cards (its sandbox cannot draw glass).
-        ydesk::NotificationGlass notificationGlass(gpu, wallpaper, instance);
+        std::optional<ydesk::NotificationGlass> notificationGlass;
+        std::optional<ydesk::ShellGlass> shellGlass;
+        if (shellGlassPreview || trayGlassPreview)
+            shellGlass.emplace(gpu, wallpaper, instance, shellGlassPreview, trayGlassPreview);
+        if (!shellGlassPreview && !notificationInProcess) notificationGlass.emplace(gpu, wallpaper, instance);
+        std::optional<ydesk::NativeInputGlass> inputGlass;
+        if (GetPrivateProfileIntW(L"skin", L"inputglass", 0, ydesk::SettingsPath().c_str()))
+            inputGlass.emplace(gpu, wallpaper, instance);
         startupStage(L"Win+N glass created");
         // YDesk's own Start, in place of Windows Start ([start] own=0 turns it off).
         ydesk::StartPanel start(gpu, wallpaper, instance);
@@ -532,7 +574,10 @@ int RunShell(HINSTANCE instance) {
         if (statusBar) statusBar->onVolumeChanged = [&](int percent, bool muted) { levelOsd.Show(ydesk::GlassOsd::Kind::Volume, percent, muted); };
         dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
         dock.onWinKey = [&](unsigned key) {
+            unsigned shift = key & 0x10000u; key &= 0xFFFFu;
             if (statusBar && key == 'B') statusBar->OpenTray();
+            else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
+            else if (statusBar && key == 'H') statusBar->OpenVoice();
             else if (key == 'V' && ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"advanced-paste");
             else if (ydesk::OwnStartEnabled() && (key == 'S' || key == 'C')) {
                 ydesk::Log(L"Launcher route: Win+%lc -> YDesk", static_cast<wchar_t>(key));
@@ -543,11 +588,10 @@ int RunShell(HINSTANCE instance) {
         // All YDesk while it runs: the Windows taskbar hidden (and back as it was when YDesk quits).
         ydesk::NativeCover cover;
         startupStage(L"handlers wired");
-            unsigned shift = key & 0x10000u; key &= 0xFFFFu;
         if (ydesk::CoverNativeDesktop()) cover.Apply();
-            else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
-            else if (statusBar && key == 'H') statusBar->OpenVoice();
         startupStage(L"Windows taskbar covered");
+        std::optional<ydesk::BrowserTabWheel> browserTabWheel;
+        if (!ydesk::SafeModeActive()) browserTabWheel.emplace(instance);
         if (ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"startup");
         RegisterHotKey(nullptr, kQuitHotkey, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'Q');
 

@@ -322,6 +322,7 @@ struct Session {
     }
 
     void Restore() {
+        if (backgrounds.Active() || !whitened.empty()) ydesk::Log(L"Input glass: native look restored");
         if (backgrounds.Active()) RemovePropW(candidate, protocol::kPinyinApplied);
         backgrounds.Stop();
         applyingAt = 0;

@@ -109,9 +109,8 @@ private:
 public:
     // The input panels (the Microsoft Pinyin / Japanese candidate bar and its sibling panels, TextInputHost's framed windows that are
     // on screen): the rectangle they occupy, a margin around it, anchored at the top-most of them.
-    static bool InputPanelSource(HWND& anchor, RECT& strip) {
-        // The input host says where its glass is and which frame it has (pinyin_glass_layer.h PictureRequest): the frame is in no window
-        // enumeration from outside, so it is the host that names it.
+    // What the input host asks for (pinyin_glass_layer.h PictureRequest): the screen rectangle of its glass and its frame's handle.
+    static bool ReadInputWant(RECT& card, uint64_t& frame) {
         struct Want { uint32_t magic; volatile LONG seq; uint32_t tick; int32_t active; int32_t left, top, right, bottom; uint64_t frame; };
         static HANDLE map = nullptr;
         static Want const* want = nullptr;
@@ -138,13 +137,21 @@ public:
             copy.active = 0;
         }
         if (!copy.active || static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - copy.tick) > 600) return false;  // (the host asks every frame it draws)
-        RECT r{copy.left, copy.top, copy.right, copy.bottom};
-        if (IsRectEmpty(&r)) return false;
+        card = {copy.left, copy.top, copy.right, copy.bottom};
+        frame = copy.frame;
+        return !IsRectEmpty(&card);
+    }
+
+    // The input panels: the rectangle of the host's glass, a margin around it, anchored at its frame.
+    static bool InputPanelSource(HWND& anchor, RECT& strip) {
+        RECT r{};
+        uint64_t frame = 0;
+        if (!ReadInputWant(r, frame)) return false;
         MONITORINFO mi{sizeof(mi)};
         if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
         InflateRect(&r, 200, 48);  // (wide: the bar grows sideways as candidates are added, and the picture must already cover it)
         IntersectRect(&strip, &r, &mi.rcMonitor);
-        anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(copy.frame));
+        anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(frame));
         return !IsRectEmpty(&strip) && IsWindow(anchor);
     }
 
@@ -297,6 +304,110 @@ private:
     ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0, m_lastPublish = 0;
     unsigned m_published = 0;
     static inline std::vector<LiveBackdropFeed*> s_all;
+};
+
+}  // namespace ydesk
+
+#include <thread>
+#include <atomic>
+#include <cstdio>
+
+namespace ydesk {
+
+// Diagnostics, only while %LOCALAPPDATA%\YDesk\panel-frames.on exists: while the input host's glass is on screen, the screen under it is
+// recorded about 60 times a second (half size, BMP files in %LOCALAPPDATA%\YDesk\typing-frames, with a line per frame in frames.txt: time,
+// the glass rectangle, mean brightness), so what the typing shows can be read frame by frame. At most 900 frames a session.
+class TypingRecorder {
+public:
+    TypingRecorder() {
+        wchar_t* base = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) m_dir = std::wstring(base) + L"\\YDesk";
+        CoTaskMemFree(base);
+        if (m_dir.empty() || GetFileAttributesW((m_dir + L"\\panel-frames.on").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        m_frames = m_dir + L"\\typing-frames";
+        CreateDirectoryW(m_frames.c_str(), nullptr);
+        m_thread = std::thread([this] { Run(); });
+    }
+    ~TypingRecorder() {
+        m_stop = true;
+        if (m_thread.joinable()) m_thread.join();
+    }
+    TypingRecorder(TypingRecorder const&) = delete;
+    TypingRecorder& operator=(TypingRecorder const&) = delete;
+
+private:
+    void Run() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        int count = 0;
+        ULONGLONG lastSeen = 0, startedAt = 0;
+        FILE* log = nullptr;
+        while (!m_stop) {
+            RECT card{};
+            uint64_t frame = 0;
+            bool active = LiveBackdropFeed::ReadInputWant(card, frame);
+            ULONGLONG now = GetTickCount64();
+            if (active) lastSeen = now;
+            bool recording = log != nullptr;
+            if (!recording && active) {
+                count = 0;
+                startedAt = now;
+                log = _wfopen((m_frames + L"\\frames.txt").c_str(), L"w");
+                recording = log != nullptr;
+            }
+            if (recording && (now - lastSeen > 1500 || count >= 900)) {
+                fclose(log);
+                log = nullptr;
+                if (count >= 900) Sleep(3000);
+                continue;
+            }
+            if (recording) {
+                RECT r = card;
+                InflateRect(&r, 24, 24);
+                int w = r.right - r.left, h = r.bottom - r.top;
+                if (w > 8 && h > 8 && w < 3000 && h < 800) {
+                    int sw = w / 2, sh = h / 2;
+                    HDC screen = GetDC(nullptr);
+                    HDC dc = CreateCompatibleDC(screen);
+                    BITMAPINFO bi{};
+                    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), sw, -sh, 1, 32, BI_RGB};
+                    void* bits = nullptr;
+                    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    if (bmp && bits) {
+                        HGDIOBJ old = SelectObject(dc, bmp);
+                        SetStretchBltMode(dc, HALFTONE);
+                        StretchBlt(dc, 0, 0, sw, sh, screen, r.left, r.top, w, h, SRCCOPY | CAPTUREBLT);
+                        GdiFlush();
+                        SelectObject(dc, old);
+                        double sum = 0;
+                        auto const* px = static_cast<uint8_t const*>(bits);
+                        for (int i = 0; i < sw * sh; i += 7) sum += (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3.0;
+                        fwprintf(log, L"%d %llu %ld,%ld,%ld,%ld %.1f %s\n", count, now - startedAt, card.left, card.top, card.right, card.bottom, sum / ((sw * sh + 6) / 7), active ? L"on" : L"gap");
+                        wchar_t name[MAX_PATH]{};
+                        swprintf(name, MAX_PATH, L"%ls\\t%03d.bmp", m_frames.c_str(), count);
+                        if (FILE* f = _wfopen(name, L"wb")) {
+                            DWORD size = static_cast<DWORD>(sw) * sh * 4;
+                            BITMAPFILEHEADER fh{0x4D42, static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + size), 0, 0,
+                                                static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER))};
+                            fwrite(&fh, sizeof(fh), 1, f);
+                            fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+                            fwrite(bits, 1, size, f);
+                            fclose(f);
+                        }
+                        ++count;
+                    }
+                    if (bmp) DeleteObject(bmp);
+                    DeleteDC(dc);
+                    ReleaseDC(nullptr, screen);
+                }
+            }
+            Sleep(recording ? 8 : 40);
+        }
+        if (log) fclose(log);
+    }
+
+    std::wstring m_dir, m_frames;
+    std::thread m_thread;
+    std::atomic_bool m_stop{false};
 };
 
 }  // namespace ydesk
