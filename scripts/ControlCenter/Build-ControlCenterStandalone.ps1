@@ -79,6 +79,21 @@ $text = $text.Replace($find, 'p.frame.IsVisible(visible);')
 $find = '    RECT strip{all.left - 60, all.top, all.left - 24, all.bottom};  // (past the glass''s soft shadow)'
 if (-not $text.Contains($find)) { throw 'Relook strip line not found in the generated mod' }
 $text = $text.Replace($find, $find + "`n    if (g_target == Target::ShellExperienceHost) strip = all;  // (the picture has no panel in it: read under the panel)")
+# Win+N's first opening in a host Windows has just started: the window has no place yet ([0,0 1x1]) when it is shown, so the card
+# was moved by a nonsense amount (down, not up) and the glass drawn nowhere ("0 drawn") until the next layout ~0.9 s later: a clear
+# panel too low. Until the window has its size, it is tried again each frame (up to ~1.5 s), then drawn at once.
+$find = '    int width = r.right - r.left, height = r.bottom - r.top, workHeight = mi.rcWork.bottom - mi.rcWork.top;'
+if (-not $text.Contains($find)) { throw 'NotificationsAtTop size line not found in the generated mod' }
+$text = $text.Replace($find, $find + @'
+
+    static int unplaced = 0;
+    if (width < 64 || height < 64) {
+        if (unplaced++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); RedrawNow(); Follow(800); } });
+        if (unplaced == 1) ydesk::Log(L"YDesk: Win+N window not placed yet [%ld,%ld %dx%d]: placed when it is", r.left, r.top, width, height);
+        return;
+    }
+    if (unplaced) { ydesk::Log(L"YDesk: Win+N window placed after %d frame(s)", unplaced); unplaced = 0; }
+'@)
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
