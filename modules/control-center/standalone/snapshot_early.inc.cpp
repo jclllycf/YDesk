@@ -6,11 +6,30 @@ struct YDeskSnapshotHead { uint32_t magic; int32_t x, y, w, h; uint32_t tick; ui
 static std::vector<uint8_t> g_snapPixels;
 static YDeskSnapshotHead g_snapHead{};
 
+// Where YDesk keeps the picture: the notification host's own temp folder, which that sandbox may read. ShellHost (Quick Settings,
+// an ordinary process) reads it from there too.
+static std::wstring YDeskSnapshotPath() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t const* name = wcsrchr(exe, L'\\');
+    name = name ? name + 1 : exe;
+    if (!_wcsicmp(name, L"ShellHost.exe")) {
+        wchar_t* base = nullptr;
+        std::wstring path;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base)
+            path = std::wstring(base) + L"\\Packages\\Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy\\AC\\Temp\\ydesk-backdrop.raw";
+        CoTaskMemFree(base);
+        return path;
+    }
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, temp)) return {};
+    return std::wstring(temp) + L"ydesk-backdrop.raw";
+}
+
 // 0: YDesk's clear glass (as the dock and the status panels); 1: the frosted panel glass.
 static int YDeskNotificationMaterial() {
-    wchar_t temp[MAX_PATH]{};
-    if (!GetTempPathW(MAX_PATH, temp)) return 0;
-    std::wstring path = std::wstring(temp) + L"ydesk-backdrop.raw";
+    std::wstring path = YDeskSnapshotPath();
+    if (path.empty()) return 0;
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return 0;
     YDeskSnapshotHead head{};

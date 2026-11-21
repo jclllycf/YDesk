@@ -45,12 +45,16 @@ $text = $text.Replace($find, $find + "`n    YDeskLoadBackdropSnapshot();")
 # glass dims over a bright backdrop and clears over a dark one as it does everywhere else in YDesk.
 $find = 'inline Backdrop ReadBackdrop(RECT r) {'
 if (-not $text.Contains($find)) { throw 'ReadBackdrop not found in the generated mod' }
-$text = $text.Replace($find, [IO.File]::ReadAllText((Join-Path $standalone 'snapshot_early.inc.cpp')) + "`n" + $find + "`n    { Backdrop fromPicture; if (YDeskSnapshotBackdrop(r, fromPicture)) return fromPicture; }")
-# Win+N's glass material: YDesk's clear glass (as the dock and the status panels, the same as the glass window it replaces) by
-# default, the frosted panel glass of this mod's first version with [skin] notificationmaterial=frosted.
-$find = "            style.blur = 3.0f;  // frosted enough that a page's own small text behind blurs away (11:45)"
-if (-not $text.Contains($find)) { throw 'piece blur line not found in the generated mod' }
-$text = $text.Replace($find, "            style.blur = (g_target == Target::ShellExperienceHost && ydesk::YDeskNotificationMaterial() == 0) ? 0.6f : 3.0f;  // (Win+N: clear glass unless frosted is chosen)")
+$text = $text.Replace($find, [IO.File]::ReadAllText((Join-Path $standalone 'snapshot_early.inc.cpp')) + "`n" + [IO.File]::ReadAllText((Join-Path $standalone 'materials.inc.cpp')) + "`n" + $find + "`n    { Backdrop fromPicture; if (YDeskSnapshotBackdrop(r, fromPicture)) return fromPicture; }")
+# Win+N's glass material: each material is its own function (modules/control-center/standalone/materials.inc.cpp), chosen by YDesk
+# ([skin] notificationmaterial); the frosted look of this mod's first version is kept there as a material, apart from the jelly one.
+$find = '        style.radius = host.radius;'
+if (-not $text.Contains($find)) { throw 'piece style line not found in the generated mod' }
+$text = $text.Replace($find, $find + "`n        if (g_target == Target::ShellExperienceHost) style = ydesk::NotificationMaterialStyle(ydesk::YDeskNotificationMaterial(), host.radius);")
+# Quick Settings, too, refracts the picture YDesk keeps (the windows behind it as well as the wallpaper), not only the wallpaper.
+$find = '    } else QuickSettingsAtAnchor();'
+if (-not $text.Contains($find)) { throw 'Shown anchor line not found in the generated mod' }
+$text = $text.Replace($find, '    } else { YDeskLoadBackdropSnapshot(); QuickSettingsAtAnchor(); }')
 # The glass brushes sample WallpaperSource::Surface() (a composition surface), which UseStill leaves alone (it only sets the
 # Direct2D bitmap): the picture is drawn into that same surface, resized to it, so the brushes already made see it.
 $find = "        Stop();`n        m_bitmap = bitmap;`n        m_origin = origin;"
@@ -59,7 +63,9 @@ $text = $text.Replace($find, $find + @'
 
         if (bitmap && m_surface) {
             auto pixels = bitmap->GetPixelSize();
-            m_surface.Resize({static_cast<int>(pixels.width), static_cast<int>(pixels.height)});
+            auto have = m_surface.SizeInt32();
+            if (have.Width != static_cast<int>(pixels.width) || have.Height != static_cast<int>(pixels.height))
+                m_surface.Resize({static_cast<int>(pixels.width), static_cast<int>(pixels.height)});
             m_gpu.Paint(m_surface, [&](ID2D1DeviceContext* dc) { dc->DrawBitmap(bitmap.get()); });
         }
 '@)

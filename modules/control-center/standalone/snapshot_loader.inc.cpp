@@ -3,9 +3,8 @@
 static void YDeskLoadBackdropSnapshot() {
     auto& s = State();
     if (!s.gpu || !s.wallpaper) return;
-    wchar_t temp[MAX_PATH]{};
-    if (!GetTempPathW(MAX_PATH, temp)) return;
-    std::wstring path = std::wstring(temp) + L"ydesk-backdrop.raw";
+    std::wstring path = ydesk::YDeskSnapshotPath();
+    if (path.empty()) return;
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) { ydesk::Log(L"YDesk: Win+N: no backdrop picture from YDesk (%ls)", path.c_str()); return; }
     ydesk::YDeskSnapshotHead head{};
