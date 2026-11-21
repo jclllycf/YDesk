@@ -79,6 +79,23 @@ $text = $text.Replace($find, 'p.frame.IsVisible(visible);')
 $find = '    RECT strip{all.left - 60, all.top, all.left - 24, all.bottom};  // (past the glass''s soft shadow)'
 if (-not $text.Contains($find)) { throw 'Relook strip line not found in the generated mod' }
 $text = $text.Replace($find, $find + "`n    if (g_target == Target::ShellExperienceHost) strip = all;  // (the picture has no panel in it: read under the panel)")
+# Win+N's light or dark look and its colour are read from the picture as well: the sandbox's screen read is black, which turned the
+# look "dark" a second after every opening (whatever the background) and kept light/dark from following it.
+$find = '    StretchBlt(dc, 0, 0, n, n, screen, rect.left, rect.top, w, h, SRCCOPY);'
+if (-not $text.Contains($find)) { throw 'SampleColour screen read not found in the generated mod' }
+$text = $text.Replace($find, $find + @'
+
+    if (g_target == Target::ShellExperienceHost && !ydesk::g_snapPixels.empty() && bits) {
+        auto const& head = ydesk::g_snapHead;
+        auto* to = static_cast<uint32_t*>(bits);
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                long x = std::clamp<long>(rect.left + w * (2 * i + 1) / (2 * n), head.x, head.x + head.w - 1) - head.x;
+                long y = std::clamp<long>(rect.top + h * (2 * j + 1) / (2 * n), head.y, head.y + head.h - 1) - head.y;
+                to[j * n + i] = *reinterpret_cast<uint32_t const*>(ydesk::g_snapPixels.data() + (static_cast<size_t>(y) * head.w + x) * 4);
+            }
+    }
+'@)
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
