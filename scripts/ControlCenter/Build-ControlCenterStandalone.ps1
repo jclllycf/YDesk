@@ -73,11 +73,12 @@ $text = $text.Replace($find, $find + @'
 $find = 'p.frame.IsVisible(visible && g_target != Target::ShellExperienceHost);'
 if (-not $text.Contains($find)) { throw 'piece visibility line not found in the generated mod' }
 $text = $text.Replace($find, 'p.frame.IsVisible(visible);')
-# Win+N's glass dimmed as the Tinted glass does (grey over a bright backdrop, for white symbols on it); the glass window it replaces,
-# YDesk's own panels and the status panels use the Regular look, which keeps the backdrop's colour: the current background shows through.
-$find = 'ydesk::SolveGlass(ydesk::Glass::Tinted, backdrop);'
-if (-not $text.Contains($find)) { throw 'SolveGlass lines not found in the generated mod' }
-$text = $text.Replace($find, 'ydesk::SolveGlass(g_target == Target::ShellExperienceHost ? ydesk::Glass::Regular : ydesk::Glass::Tinted, backdrop);')
+# Win+N's look (how much its glass dims, light or dark) is read where the panel is, from the picture. The mod read it from a strip
+# just left of the controls because, on the live screen, the area under the controls shows the panel itself; for Win+N that strip
+# lies over whatever is left of the panel (a white window there dimmed the glass to grey over a coloured wallpaper).
+$find = '    RECT strip{all.left - 60, all.top, all.left - 24, all.bottom};  // (past the glass''s soft shadow)'
+if (-not $text.Contains($find)) { throw 'Relook strip line not found in the generated mod' }
+$text = $text.Replace($find, $find + "`n    if (g_target == Target::ShellExperienceHost) strip = all;  // (the picture has no panel in it: read under the panel)")
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
