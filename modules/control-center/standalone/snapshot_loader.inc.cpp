@@ -32,3 +32,47 @@ static void YDeskLoadBackdropSnapshot(bool asWallpaper = true) {
     ydesk::Log(L"YDesk: Win+N: backdrop picture %dx%d at %d,%d, %u ms old, material %u", head.w, head.h, head.x, head.y,
                static_cast<unsigned>(GetTickCount() - head.tick), head.material);
 }
+
+// The live feed YDesk writes beside the still (native/ydesk/src/backdrop_snapshot.h, LiveHead): mapped once, read on every frame
+// while Win+N is open. (Probe: only counts the frames that arrive during an opening and logs them when it closes.)
+struct YDeskLiveHead { uint32_t magic; volatile LONG seq; int32_t x, y, w, h; uint32_t tick; uint32_t stride; uint32_t reserved[8]; };
+static YDeskLiveHead const* g_ydLive = nullptr;
+static YDeskLiveHead const* YDeskLiveMap() {
+    if (g_ydLive) return g_ydLive;
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, temp)) return nullptr;
+    std::wstring path = std::wstring(temp) + L"ydesk-live.raw";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { ydesk::Log(L"YDesk: live feed: cannot open %ls (%lu)", path.c_str(), GetLastError()); return nullptr; }
+    HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    DWORD error = GetLastError();
+    CloseHandle(file);
+    if (!map) { ydesk::Log(L"YDesk: live feed: cannot map (%lu)", error); return nullptr; }
+    g_ydLive = static_cast<YDeskLiveHead const*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+    if (!g_ydLive) ydesk::Log(L"YDesk: live feed: cannot view (%lu)", GetLastError());
+    else ydesk::Log(L"YDesk: live feed mapped (magic %08X, seq %ld)", g_ydLive->magic, g_ydLive->seq);
+    return g_ydLive;
+}
+static LONG g_ydLiveSeen = 0, g_ydLiveLast = -1;
+static bool g_ydLivePolling = false;  // (one poll per opening: ApplyBeacon runs more than once)
+static ULONGLONG g_ydLiveFrom = 0;
+static void YDeskLivePoll() {
+    auto* live = YDeskLiveMap();
+    if (!live) return;
+    if (!t_state || !t_state->shown) {
+        g_ydLivePolling = false;
+        ydesk::Log(L"YDesk: live feed: %ld update(s) seen in %llu ms of opening (seq now %ld)", g_ydLiveSeen, GetTickCount64() - g_ydLiveFrom, live->seq);
+        return;
+    }
+    LONG seq = live->seq;
+    if (!(seq & 1) && seq != g_ydLiveLast) { if (g_ydLiveLast != -1) g_ydLiveSeen++; g_ydLiveLast = seq; }
+    Later(YDeskLivePoll);
+}
+static void YDeskLiveProbeStart() {
+    if (!YDeskLiveMap() || g_ydLivePolling) return;
+    g_ydLivePolling = true;
+    g_ydLiveSeen = 0;
+    g_ydLiveLast = -1;
+    g_ydLiveFrom = GetTickCount64();
+    Later(YDeskLivePoll);
+}

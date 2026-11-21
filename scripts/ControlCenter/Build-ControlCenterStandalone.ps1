@@ -40,7 +40,7 @@ if (-not $text.Contains($find)) { throw 'ApplyBeacon not found in the generated 
 $text = $text.Replace($find, [IO.File]::ReadAllText((Join-Path $standalone 'snapshot_loader.inc.cpp')) + "`n" + $find)
 $find = '    s.noCapture = true;  // (no glass can be drawn here: YDesk draws it, or the cards carry the material)'
 if (-not $text.Contains($find)) { throw 'ApplyBeacon body marker not found' }
-$text = $text.Replace($find, $find + "`n    YDeskLoadBackdropSnapshot();")
+$text = $text.Replace($find, $find + "`n    YDeskLoadBackdropSnapshot();`n    YDeskLiveProbeStart();")
 # ReadBackdrop (the screen read the sandbox is refused: the glass always came out "dark") reads the picture instead, so the
 # glass dims over a bright backdrop and clears over a dark one as it does everywhere else in YDesk.
 $find = 'inline Backdrop ReadBackdrop(RECT r) {'

@@ -57,6 +57,8 @@ public:
         }
         if (m_recorder.joinable()) m_recorder.join();
         if (m_stop) CloseHandle(m_stop);
+        if (m_live) UnmapViewOfFile(m_live);
+        if (m_liveMap) CloseHandle(m_liveMap);
     }
     BackdropSnapshot(BackdropSnapshot const&) = delete;
     BackdropSnapshot& operator=(BackdropSnapshot const&) = delete;
@@ -132,9 +134,40 @@ private:
         else DeleteFileW(tmp.c_str());
     }
 
+public:
+    // The live feed for Win+N's glass: one fixed-size file beside the still (ydesk-live.raw), mapped by YDesk and by the mod in the
+    // sandbox, so a frame written here is in the panel's memory at once. Layout: LiveHead (64 bytes), then w*h BGRA rows of
+    // kLiveMaxW px. seq is odd while a frame is being written, even when it is whole.
+    struct LiveHead { uint32_t magic; volatile LONG seq; int32_t x, y, w, h; uint32_t tick; uint32_t stride; uint32_t reserved[8]; };
+    static constexpr int kLiveMaxW = 1024, kLiveMaxH = 2160;
+    LiveHead* Live() { return m_live; }
+
+private:
+    void OpenLive() {
+        std::wstring path = m_path.substr(0, m_path.find_last_of(L'\\') + 1) + L"ydesk-live.raw";
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        uint64_t size = sizeof(LiveHead) + static_cast<uint64_t>(kLiveMaxW) * kLiveMaxH * 4;
+        m_liveMap = CreateFileMappingW(file, nullptr, PAGE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+        CloseHandle(file);
+        if (!m_liveMap) return;
+        m_live = static_cast<LiveHead*>(MapViewOfFile(m_liveMap, FILE_MAP_WRITE, 0, 0, 0));
+        if (m_live) { m_live->magic = 0x564C4459u; m_live->stride = kLiveMaxW * 4; }  // 'YDLV'
+    }
+
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
+        OpenLive();
+        // (probe: while a panel is up, a new "frame" every 100 ms: the counter only, no pixels yet)
+        while (WaitForSingleObject(m_stop, 100) == WAIT_TIMEOUT) {
+            if (m_live && PanelUp()) {
+                InterlockedIncrement(&m_live->seq);
+                m_live->tick = static_cast<uint32_t>(GetTickCount64());
+                InterlockedIncrement(&m_live->seq);
+            }
+            if (++m_slow < 15) continue;
+            m_slow = 0;
             if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
             try { Capture(); } catch (...) {}
         }
@@ -209,6 +242,9 @@ private:
         }  // (a change during a burst starts the next one)
     }
 
+    HANDLE m_liveMap = nullptr;
+    LiveHead* m_live = nullptr;
+    int m_slow = 0;
     std::wstring m_path, m_frames;
     HANDLE m_stop = nullptr;
     std::thread m_thread, m_recorder;
