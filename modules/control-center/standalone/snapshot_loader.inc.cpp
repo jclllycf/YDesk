@@ -53,19 +53,52 @@ static YDeskLiveHead const* YDeskLiveMap() {
     else ydesk::Log(L"YDesk: live feed mapped (magic %08X, seq %ld)", g_ydLive->magic, g_ydLive->seq);
     return g_ydLive;
 }
+// While Win+N is open: each whole new picture (seq even and changed) is copied into a bitmap and becomes the still the glass refracts,
+// so the glass shows what is behind it now. Until the first one arrives the still loaded at the opening stands.
 static LONG g_ydLiveSeen = 0, g_ydLiveLast = -1;
 static bool g_ydLivePolling = false;  // (one poll per opening: ApplyBeacon runs more than once)
-static ULONGLONG g_ydLiveFrom = 0;
+static ULONGLONG g_ydLiveFrom = 0, g_ydLiveFirst = 0;
+static double g_ydLiveCost = 0, g_ydLiveWorst = 0;
+static winrt::com_ptr<ID2D1Bitmap1> g_ydLiveBitmap;
+static void YDeskLiveApply(YDeskLiveHead const* live, LONG seq) {
+    auto& s = State();
+    if (!s.gpu || !s.wallpaper || live->w < 16 || live->h < 16 || live->w > 1024 || live->h > 2160) return;
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    // (made from the pixels each time, as the still is: a bitmap made empty and filled with CopyFromMemory showed black)
+    g_ydLiveBitmap = nullptr;
+    auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+    HRESULT made = s.gpu->Dc()->CreateBitmap({static_cast<UINT32>(live->w), static_cast<UINT32>(live->h)}, live + 1, live->stride, &props, g_ydLiveBitmap.put());
+    if (g_ydLiveSeen % 10 == 0) {
+        auto const* px = reinterpret_cast<uint8_t const*>(live + 1) + static_cast<size_t>(live->h / 2) * live->stride + static_cast<size_t>(live->w - 30) * 4;
+        ydesk::Log(L"YDesk: live backdrop: picture %ld seq %ld %dx%d at %d,%d, bitmap %08X, pixel BGR %u,%u,%u", g_ydLiveSeen, seq, live->w, live->h, live->x, live->y, made, px[0], px[1], px[2]);
+    }
+    if (FAILED(made)) return;
+    if (live->seq != seq) return;  // (written over while copied: the next one)
+    s.wallpaper->UseStill(g_ydLiveBitmap, POINT{live->x, live->y});
+    QueryPerformanceCounter(&b);
+    double ms = 1000.0 * (b.QuadPart - a.QuadPart) / f.QuadPart;
+    g_ydLiveCost += ms;
+    g_ydLiveWorst = std::max(g_ydLiveWorst, ms);
+    if (!g_ydLiveSeen++) g_ydLiveFirst = GetTickCount64();
+}
 static void YDeskLivePoll() {
     auto* live = YDeskLiveMap();
     if (!live) return;
     if (!t_state || !t_state->shown) {
         g_ydLivePolling = false;
-        ydesk::Log(L"YDesk: live feed: %ld update(s) seen in %llu ms of opening (seq now %ld)", g_ydLiveSeen, GetTickCount64() - g_ydLiveFrom, live->seq);
+        ydesk::Log(L"YDesk: live backdrop: %ld picture(s) in %llu ms of opening, first after %lld ms, %.1f ms each (worst %.1f)", g_ydLiveSeen,
+                   GetTickCount64() - g_ydLiveFrom, g_ydLiveFirst ? static_cast<long long>(g_ydLiveFirst - g_ydLiveFrom) : -1LL,
+                   g_ydLiveSeen ? g_ydLiveCost / g_ydLiveSeen : 0.0, g_ydLiveWorst);
         return;
     }
     LONG seq = live->seq;
-    if (!(seq & 1) && seq != g_ydLiveLast) { if (g_ydLiveLast != -1) g_ydLiveSeen++; g_ydLiveLast = seq; }
+    if (!(seq & 1) && seq != g_ydLiveLast) {
+        bool fresh = g_ydLiveLast != -1 || static_cast<LONG>(GetTickCount() - live->tick) < 200;  // (an old picture from a past opening is not used)
+        g_ydLiveLast = seq;
+        if (fresh) YDeskLiveApply(live, seq);
+    }
     Later(YDeskLivePoll);
 }
 static void YDeskLiveProbeStart() {
@@ -73,6 +106,8 @@ static void YDeskLiveProbeStart() {
     g_ydLivePolling = true;
     g_ydLiveSeen = 0;
     g_ydLiveLast = -1;
+    g_ydLiveFirst = 0;
+    g_ydLiveCost = g_ydLiveWorst = 0;
     g_ydLiveFrom = GetTickCount64();
     Later(YDeskLivePoll);
 }

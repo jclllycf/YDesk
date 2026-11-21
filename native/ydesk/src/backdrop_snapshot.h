@@ -36,6 +36,7 @@ public:
         }
         CoTaskMemFree(base);
         if (m_path.empty()) return;
+        OpenLive();  // (before the feed asks for it: LiveBackdropFeed is made right after this)
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_thread = std::thread([this] { Run(); });
         // Diagnostics only, while %LOCALAPPDATA%\YDesk\panel-frames.on exists: each time Win+A or Win+N appears or disappears, 16
@@ -158,16 +159,7 @@ private:
 
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        OpenLive();
-        // (probe: while a panel is up, a new "frame" every 100 ms: the counter only, no pixels yet)
-        while (WaitForSingleObject(m_stop, 100) == WAIT_TIMEOUT) {
-            if (m_live && PanelUp()) {
-                InterlockedIncrement(&m_live->seq);
-                m_live->tick = static_cast<uint32_t>(GetTickCount64());
-                InterlockedIncrement(&m_live->seq);
-            }
-            if (++m_slow < 15) continue;
-            m_slow = 0;
+        while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
             if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
             try { Capture(); } catch (...) {}
         }
@@ -244,7 +236,6 @@ private:
 
     HANDLE m_liveMap = nullptr;
     LiveHead* m_live = nullptr;
-    int m_slow = 0;
     std::wstring m_path, m_frames;
     HANDLE m_stop = nullptr;
     std::thread m_thread, m_recorder;
