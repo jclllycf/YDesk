@@ -55,7 +55,7 @@ $text = $text.Replace($find, $find + "`n        if (g_target == Target::ShellExp
 $find = '    } else QuickSettingsAtAnchor();'
 if (-not $text.Contains($find)) { throw 'Shown anchor line not found in the generated mod' }
 # (Not as its wallpaper: that stopped Quick Settings' live wallpaper capture, a frozen backdrop. Only for windows with no live frame.)
-$text = $text.Replace($find, '    } else { YDeskLoadBackdropSnapshot(false); QuickSettingsAtAnchor(); }')
+$text = $text.Replace($find, '    } else { YDeskLoadBackdropSnapshot(false); YDeskLiveProbeStart(); QuickSettingsAtAnchor(); }')
 # The glass brushes sample WallpaperSource::Surface() (a composition surface), which UseStill leaves alone (it only sets the
 # Direct2D bitmap): the picture is drawn into that same surface, resized to it, so the brushes already made see it.
 $find = "        Stop();`n        m_bitmap = bitmap;`n        m_origin = origin;"
@@ -79,7 +79,7 @@ $text = $text.Replace($find, 'p.frame.IsVisible(visible);')
 # lies over whatever is left of the panel (a white window there dimmed the glass to grey over a coloured wallpaper).
 $find = '    RECT strip{all.left - 60, all.top, all.left - 24, all.bottom};  // (past the glass''s soft shadow)'
 if (-not $text.Contains($find)) { throw 'Relook strip line not found in the generated mod' }
-$text = $text.Replace($find, $find + "`n    if (g_target == Target::ShellExperienceHost) strip = all;  // (the picture has no panel in it: read under the panel)")
+$text = $text.Replace($find, $find + "`n    strip = all;  // (read under the panel, from YDesk's picture of what is behind it: it has no panel in it)")
 # Win+N's first opening in a host Windows has just started: the window has no place yet ([0,0 1x1]) when it is shown, so the card
 # was moved by a nonsense amount (down, not up) and the glass drawn nowhere ("0 drawn") until the next layout ~0.9 s later: a clear
 # panel too low. Until the window has its size, it is tried again each frame (up to ~1.5 s), then drawn at once.
@@ -170,6 +170,23 @@ $text = $text.Replace($find, @'
                     dc->DrawBitmap(still, D2D1_RECT_F{dest.left + (clip.left - from.left), dest.top + (clip.top - from.top), dest.right - (from.right - clip.right),
                                                       dest.bottom - (from.bottom - clip.bottom)}, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, clip);
 '@ + "`n" + $find)
+# Light or dark and the colour behind are read, like the dimming, from YDesk's picture of what is under the panel (kept current from the
+# live feed while open): Win+N's sandbox read the screen as black (always "dark"), Quick Settings read a strip beside itself.
+$find = '    StretchBlt(dc, 0, 0, n, n, screen, rect.left, rect.top, w, h, SRCCOPY);'
+if (-not $text.Contains($find)) { throw 'SampleColour screen read not found in the generated mod' }
+$text = $text.Replace($find, $find + @'
+
+    if (!ydesk::g_snapPixels.empty() && bits) {
+        auto const& head = ydesk::g_snapHead;
+        auto* to = static_cast<uint32_t*>(bits);
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                long x = std::clamp<long>(rect.left + w * (2 * i + 1) / (2 * n), head.x, head.x + head.w - 1) - head.x;
+                long y = std::clamp<long>(rect.top + h * (2 * j + 1) / (2 * n), head.y, head.y + head.h - 1) - head.y;
+                to[j * n + i] = *reinterpret_cast<uint32_t const*>(ydesk::g_snapPixels.data() + (static_cast<size_t>(y) * head.w + x) * 4);
+            }
+    }
+'@)
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'

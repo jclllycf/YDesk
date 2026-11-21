@@ -50,6 +50,15 @@ LONG WINAPI RegGetValueHook(HKEY key, LPCWSTR subKey, LPCWSTR value, DWORD flags
 
 DWORD WINAPI StandaloneThread(LPVOID) {
     Wh_Log(L"standalone: start");
+    // Win+N's sandbox cannot read %LOCALAPPDATA%\YDesk\settings.ini; YDesk keeps a copy in this host's temp folder
+    // (backdrop_snapshot.h MirrorSettings), read as the settings here: the glass button's light / dark / automatic and the rest.
+    if (!TaskbarTopHost()) {
+        WCHAR temp[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, temp)) {
+            std::wstring copy = std::wstring(temp) + L"ydesk-settings.ini";
+            if (GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES) ydesk::LabSettingsPath() = copy;
+        }
+    }
     MH_STATUS initialized = MH_Initialize();
     if (initialized != MH_OK && initialized != MH_ERROR_ALREADY_INITIALIZED) return 1;
     if (HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll"))

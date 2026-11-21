@@ -37,6 +37,7 @@ public:
         CoTaskMemFree(base);
         if (m_path.empty()) return;
         OpenLive();  // (before the feed asks for it: LiveBackdropFeed is made right after this)
+        MirrorSettings();
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_thread = std::thread([this] { Run(); });
         // Diagnostics only, while %LOCALAPPDATA%\YDesk\panel-frames.on exists: each time Win+A or Win+N appears or disappears, 16
@@ -144,6 +145,18 @@ public:
     LiveHead* Live() { return m_live; }
 
 private:
+    // Win+N's sandbox cannot read %LOCALAPPDATA%\YDesk\settings.ini: a copy beside the picture (ydesk-settings.ini), which the mod reads
+    // as its settings there, so the glass button (light, dark, automatic) and the other [glass] settings reach Win+N too.
+    void MirrorSettings() {
+        std::wstring from = SettingsPath(), to = m_path.substr(0, m_path.find_last_of(L'\\') + 1) + L"ydesk-settings.ini";
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(from.c_str(), GetFileExInfoStandard, &a)) return;
+        ULONGLONG stamp = (static_cast<ULONGLONG>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+        if (stamp == m_settingsStamp) return;
+        if (CopyFileW(from.c_str(), to.c_str(), FALSE)) m_settingsStamp = stamp;
+    }
+    ULONGLONG m_settingsStamp = 0;
+
     void OpenLive() {
         std::wstring path = m_path.substr(0, m_path.find_last_of(L'\\') + 1) + L"ydesk-live.raw";
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
@@ -160,6 +173,7 @@ private:
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
+            MirrorSettings();
             if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
             try { Capture(); } catch (...) {}
         }

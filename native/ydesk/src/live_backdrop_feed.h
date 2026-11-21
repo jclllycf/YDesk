@@ -37,13 +37,20 @@ public:
     LiveBackdropFeed& operator=(LiveBackdropFeed const&) = delete;
 
 private:
+    static bool OnScreen(HWND h) {
+        if (!h || !IsWindowVisible(h)) return false;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        return !cloaked;
+    }
+    // The open panel whose glass the picture is for: Win+N (it refracts the picture), else Quick Settings (Win+A refracts its own live
+    // captures, and reads light or dark from this picture, as every YDesk surface reads what is under it).
     static HWND NotificationCenter() {
         HWND h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
         if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
-        if (!h || !IsWindowVisible(h)) return nullptr;
-        DWORD cloaked = 0;
-        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-        return cloaked ? nullptr : h;
+        if (OnScreen(h)) return h;
+        h = FindWindowW(L"ControlCenterWindow", nullptr);
+        return OnScreen(h) ? h : nullptr;
     }
 
     static void CALLBACK OnTimer(HWND, UINT, UINT_PTR, DWORD) {
@@ -55,7 +62,7 @@ private:
         ULONGLONG now = GetTickCount64();
         if (!panel) {
             if (m_open) {
-                Log(L"live backdrop: Win+N closed, %u picture(s) in %llu ms (first after %lld ms)", m_published, now - m_openedAt,
+                Log(L"live backdrop: panel closed, %u picture(s) in %llu ms (first after %lld ms)", m_published, now - m_openedAt,
                     m_firstAt ? static_cast<long long>(m_firstAt - m_openedAt) : -1LL);
                 m_open = false;
             }
@@ -121,7 +128,7 @@ private:
             memcpy(to + static_cast<size_t>(y) * m_live->stride, static_cast<uint8_t const*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, static_cast<size_t>(w) * 4);
         m_live->tick = static_cast<uint32_t>(now);
         InterlockedIncrement(&m_live->seq);  // (even: whole)
-        if (m_published % 10 == 0) {
+        if (m_published == 0) {
             auto const* px = to + static_cast<size_t>(h / 2) * m_live->stride + static_cast<size_t>(w - 30) * 4;
             Log(L"live backdrop: picture %u seq %ld, %zu/%zu windows, wallpaper %ls, pixel BGR %u,%u,%u", m_published, m_live->seq, m_behind->Ready(), m_behind->Count(),
                 m_wallpaper.Bitmap() ? L"yes" : L"no", px[0], px[1], px[2]);

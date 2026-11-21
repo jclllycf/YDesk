@@ -39,9 +39,10 @@ struct YDeskLiveHead { uint32_t magic; volatile LONG seq; int32_t x, y, w, h; ui
 static YDeskLiveHead const* g_ydLive = nullptr;
 static YDeskLiveHead const* YDeskLiveMap() {
     if (g_ydLive) return g_ydLive;
-    wchar_t temp[MAX_PATH]{};
-    if (!GetTempPathW(MAX_PATH, temp)) return nullptr;
-    std::wstring path = std::wstring(temp) + L"ydesk-live.raw";
+    // (beside the still: Win+N's own temp folder, which Quick Settings' host reads too)
+    std::wstring path = ydesk::YDeskSnapshotPath();
+    if (path.empty()) return nullptr;
+    path = path.substr(0, path.find_last_of(L'\\') + 1) + L"ydesk-live.raw";
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (file == INVALID_HANDLE_VALUE) { ydesk::Log(L"YDesk: live feed: cannot open %ls (%lu)", path.c_str(), GetLastError()); return nullptr; }
     HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -62,15 +63,37 @@ static double g_ydLiveCost = 0, g_ydLiveWorst = 0;
 static winrt::com_ptr<ID2D1Bitmap1> g_ydLiveBitmap;
 static void YDeskLiveApply(YDeskLiveHead const* live, LONG seq) {
     auto& s = State();
-    if (!s.gpu || !s.wallpaper || live->w < 16 || live->h < 16 || live->w > 1024 || live->h > 2160) return;
+    if (!s.gpu || !s.wallpaper || !s.shown || live->w < 16 || live->h < 16 || live->w > 1024 || live->h > 2160) return;
     LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&a);
+    // Light or dark, how much the glass dims: read from what is under the panel now, as every YDesk surface does, every ~0.3 s
+    // (the picture's pixels become what ReadBackdrop and the colour reading analyse, then the look is solved again).
+    static ULONGLONG lastLook = 0;
+    if (GetTickCount64() - lastLook >= 300) {
+        lastLook = GetTickCount64();
+        std::vector<uint8_t> pixels(static_cast<size_t>(live->w) * live->h * 4);
+        for (int y = 0; y < live->h; ++y)
+            memcpy(pixels.data() + static_cast<size_t>(y) * live->w * 4, reinterpret_cast<uint8_t const*>(live + 1) + static_cast<size_t>(y) * live->stride, static_cast<size_t>(live->w) * 4);
+        if (live->seq == seq) {
+            ydesk::g_snapPixels = std::move(pixels);
+            ydesk::g_snapHead.x = live->x;
+            ydesk::g_snapHead.y = live->y;
+            ydesk::g_snapHead.w = live->w;
+            ydesk::g_snapHead.h = live->h;
+            Relook();
+        }
+    }
+    // Quick Settings refracts its own live captures: the picture is only read there.
+    if (g_target != Target::ShellExperienceHost) {
+        if (!g_ydLiveSeen++) g_ydLiveFirst = GetTickCount64();
+        return;
+    }
     // (made from the pixels each time, as the still is: a bitmap made empty and filled with CopyFromMemory showed black)
     g_ydLiveBitmap = nullptr;
     auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
     HRESULT made = s.gpu->Dc()->CreateBitmap({static_cast<UINT32>(live->w), static_cast<UINT32>(live->h)}, live + 1, live->stride, &props, g_ydLiveBitmap.put());
-    if (g_ydLiveSeen % 10 == 0) {
+    if (g_ydLiveSeen == 0) {
         auto const* px = reinterpret_cast<uint8_t const*>(live + 1) + static_cast<size_t>(live->h / 2) * live->stride + static_cast<size_t>(live->w - 30) * 4;
         ydesk::Log(L"YDesk: live backdrop: picture %ld seq %ld %dx%d at %d,%d, bitmap %08X, pixel BGR %u,%u,%u", g_ydLiveSeen, seq, live->w, live->h, live->x, live->y, made, px[0], px[1], px[2]);
     }
