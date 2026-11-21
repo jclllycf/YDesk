@@ -62,6 +62,25 @@ private:
         return OnScreen(FindWindowW(L"ControlCenterWindow", nullptr));
     }
 
+    // A screen-recording tool's full-screen overlay (ShareX's region capture) tints everything behind it grey-blue: a picture taken
+    // then would make the glass refract that tint, so none is taken while it is up and the last clean one stands.
+    static bool CaptureOverlayUp() {
+        struct Search { bool found = false; int monitorArea = 0; } search;
+        search.monitorArea = GetSystemMetrics(SM_CXSCREEN) * GetSystemMetrics(SM_CYSCREEN);
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            auto& search = *reinterpret_cast<Search*>(data);
+            if (!IsWindowVisible(window)) return TRUE;
+            wchar_t title[64]{};
+            if (!GetWindowTextW(window, title, 64) || wcsncmp(title, L"ShareX", 6) != 0) return TRUE;
+            RECT r{};
+            if (!GetWindowRect(window, &r)) return TRUE;
+            long long area = static_cast<long long>(r.right - r.left) * (r.bottom - r.top);
+            if (area * 2 >= search.monitorArea) { search.found = true; return FALSE; }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&search));
+        return search.found;
+    }
+
     void Capture() {
         HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);
         MONITORINFO mi{sizeof(mi)};
@@ -104,7 +123,7 @@ private:
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
-            if (PanelUp()) continue;  // (the last picture stands: it is of the screen before the panel)
+            if (PanelUp() || CaptureOverlayUp()) continue;  // (the last picture stands: it is of the screen before the panel)
             try { Capture(); } catch (...) {}
         }
     }

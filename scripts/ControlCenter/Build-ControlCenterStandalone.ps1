@@ -73,6 +73,11 @@ $text = $text.Replace($find, $find + @'
 $find = 'p.frame.IsVisible(visible && g_target != Target::ShellExperienceHost);'
 if (-not $text.Contains($find)) { throw 'piece visibility line not found in the generated mod' }
 $text = $text.Replace($find, 'p.frame.IsVisible(visible);')
+# Win+N's glass dimmed as the Tinted glass does (grey over a bright backdrop, for white symbols on it); the glass window it replaces,
+# YDesk's own panels and the status panels use the Regular look, which keeps the backdrop's colour: the current background shows through.
+$find = 'ydesk::SolveGlass(ydesk::Glass::Tinted, backdrop);'
+if (-not $text.Contains($find)) { throw 'SolveGlass lines not found in the generated mod' }
+$text = $text.Replace($find, 'ydesk::SolveGlass(g_target == Target::ShellExperienceHost ? ydesk::Glass::Regular : ydesk::Glass::Tinted, backdrop);')
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
