@@ -142,7 +142,7 @@ public:
         if (IsRectEmpty(&r)) return false;
         MONITORINFO mi{sizeof(mi)};
         if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
-        InflateRect(&r, 48, 48);
+        InflateRect(&r, 200, 48);  // (wide: the bar grows sideways as candidates are added, and the picture must already cover it)
         IntersectRect(&strip, &r, &mi.rcMonitor);
         anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(copy.frame));
         return !IsRectEmpty(&strip) && IsWindow(anchor);
@@ -201,6 +201,7 @@ private:
             m_lastFind = now;
             m_behind->Update(panel, strip, 6, true);
         }
+        if (now - m_lastPublish >= 500) m_dirty = true;  // (a heartbeat: a reader that has just attached finds a current picture, not an old one)
         if (!m_dirty || m_behind->Ready() < m_behind->Count()) return;
         if (!Target(w, h)) return;
         auto* dc = m_gpu.Dc();
@@ -250,6 +251,7 @@ private:
         }
         m_gpu.Context()->Unmap(m_staging.get(), 0);
         m_dirty = false;
+        m_lastPublish = now;
         if (!m_published++) m_firstAt = now;
     }
 
@@ -292,7 +294,7 @@ private:
     winrt::com_ptr<ID2D1Bitmap1> m_target;
     int m_w = 0, m_h = 0;
     bool m_open = false, m_dirty = false;
-    ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0;
+    ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0, m_lastPublish = 0;
     unsigned m_published = 0;
     static inline std::vector<LiveBackdropFeed*> s_all;
 };

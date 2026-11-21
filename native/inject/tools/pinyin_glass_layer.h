@@ -117,10 +117,12 @@ private:
 
 class InHostGlass {
 public:
-    ~InHostGlass() { Detach(); }
+    ~InHostGlass() { Detach(); Withdraw(); }
+
+    // The picture request is withdrawn when the glass is done (the panel is gone), not when it moves to new nodes.
+    void Withdraw() noexcept { try { m_request.Withdraw(); } catch (...) {} }
 
     void Detach() noexcept {
-        try { m_request.Withdraw(); } catch (...) {}
         if (auto layer = std::exchange(m_layer, nullptr)) {
             try { hosting::ElementCompositionPreview::SetElementChildVisual(layer, nullptr); } catch (...) {}
             try {
@@ -143,7 +145,7 @@ public:
     // The drawing lives as the first child of the background grid. It uses
     // only composition pixels, so its size does not influence XAML layout.
     // Returns true once the glass shows the live picture (the original brushes may go).
-    bool Draw(controls::Grid const& parent, RECT outer, RECT inner, float scale, HWND frame, float radiusDips = 12.0f) {
+    bool Draw(controls::Grid const& parent, RECT outer, RECT inner, float scale, HWND frame, float radiusDips = 12.0f, bool instant = false) {
         m_request.Ask(outer, frame);
         if (!m_layer || m_parent.get() != parent || m_scale != scale) {
             Detach();
@@ -158,7 +160,7 @@ public:
         bool newPicture = false;
         if (m_live.Take(m_seen, m_pixels, place, tick)) {
             // (a picture from before this panel appeared is another place and time: wait for one drawn since)
-            if (static_cast<int32_t>(tick - (m_attachedAt - 250)) >= 0 || m_havePicture) {
+            if (static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - tick) < 1500 || m_havePicture) {
                 winrt::com_ptr<ID2D1Bitmap1> bitmap;
                 int w = place.right - place.left, h = place.bottom - place.top;
                 auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
@@ -216,7 +218,7 @@ public:
             Log(L"Input glass: drew the jelly body from the live picture (dimmed %.2f)", m_depth);
         }
         // Leave the original brushes in place through the first presentation.
-        return now - m_frameAt >= 25;
+        return instant || now - m_frameAt >= 25;
     }
 
     bool Attached() const { return m_layer != nullptr; }

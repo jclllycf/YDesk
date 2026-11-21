@@ -258,8 +258,8 @@ struct Session {
     ULONGLONG applyingAt = 0;
     ULONGLONG geometryValidAt = 0;
     ULONGLONG nextInspection = 0;
-    ULONGLONG nextTone = 0;
     ULONGLONG retryAt = 0;
+    ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
     UINT_PTR failedSequence = 0;
     HRESULT lastError = S_OK;
     bool renderInside = false;
@@ -283,7 +283,7 @@ struct Session {
     void Whiten(Pair const& pair) {
         auto now = GetTickCount64();
         if (now < nextWhiten || !pair.outer) return;
-        nextWhiten = now + 60;
+        nextWhiten = now;  // (every pass: new text must not show in its own dark colour even for a frame)
         auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>();
         if (!scope) return;
         if (!white) white = media::SolidColorBrush(winrt::Windows::UI::Color{0xF2, 255, 255, 255});
@@ -335,6 +335,8 @@ struct Session {
         savedInner = {};
         geometryValidAt = 0;
         if (layer && layer->Attached()) layer->Detach();
+        if (layer) layer->Withdraw();
+        readyAt = 0;
     }
 
     Pair MaterialNodes() {
@@ -382,7 +384,15 @@ struct Session {
         }
         layout.count = 1;
         if (!sameNodes || !EqualRect(&screen, &client) || !protocol::SameGeometry(layout, published)) {
-            if (!renderInside || !sameNodes) Clear();
+            if (!renderInside) Clear();
+            else if (!sameNodes) {
+                // The panel made its nodes anew (every few keystrokes): the glass moves to them at once, the native backgrounds are cleared on
+                // them in the same moment, and nothing of the old look is put back in between (that was the flicker while typing).
+                backgrounds.Stop();
+                RemovePropW(candidate, protocol::kPinyinApplied);
+                applyingAt = 0;
+                failedSequence = 0;
+            }
             static thread_local UINT_PTR sequence = GetTickCount64();
             layout.sequence = ++sequence;
             if (!protocol::Publish(candidate, layout, true)) {
@@ -407,14 +417,18 @@ struct Session {
             if (auto border = pair.outer.try_as<controls::Border>()) radius = static_cast<float>(border.CornerRadius().TopLeft);
             else if (auto grid = pair.outer.try_as<controls::Grid>()) radius = static_cast<float>(grid.CornerRadius().TopLeft);
             if (radius < 4.0f || radius > 40.0f) radius = 12.0f;
+            bool instant = readyAt && now - readyAt < 400;
             ready = layer->Draw(parent, outer, pair.expressive ? outer : inside,
-                                static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, radius);
+                                static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, radius, instant);
             if (ready) Whiten(pair);
         } else {
             ready = protocol::Presented(receiver, candidate, published.sequence, true);
         }
-        if (!ready) {
+        if (ready) readyAt = now;
+        else {
+            if (readyAt && now - readyAt < 400) return;  // (a moment: the backgrounds stay cleared)
             Restore();
+            readyAt = 0;
             return;
         }
         if (failedSequence == published.sequence) return;
@@ -428,8 +442,10 @@ struct Session {
                     ydesk::Log(L"Input glass: backgrounds handed off for %ls",
                                pair.expressive ? L"expressive panel" : L"candidate panel");
             } else if (now - applyingAt >= 70) {
-                Restore();
-                failedSequence = published.sequence;
+                // Cleared again in place (the panel put a brush back): not restored, so the native look never shows.
+                backgrounds.Stop();
+                if (backgrounds.Start(pair.outer, pair.inner)) applyingAt = now;
+                else { Restore(); failedSequence = published.sequence; readyAt = 0; }
             }
         }
     }
@@ -525,6 +541,19 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation, VisualElement element, VisualMutationType change) override try {
+        if (change == Add) {
+            auto& hook = Hook();
+            if (!hook.pending && hook.dispatcher && !hook.session.expired()) {
+                hook.pending = true;
+                hook.dispatcher.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [] {
+                    auto& hook = Hook();
+                    hook.pending = false;
+                    if (auto session = hook.session.lock()) {
+                        try { if (session->running && IsWindow(session->candidate)) session->RenderLease(); } catch (...) {}
+                    }
+                });
+            }
+        }
         auto session = Current();
         if (!session || !session->running || change != Add) return S_OK;
         DWORD thread = session->thread.load();
@@ -655,10 +684,20 @@ private:
         return true;
     }
 
+    // The view's thread: a way to run the render pass right after the panel changes its tree (before the next frame is drawn), without
+    // touching the tree from inside the change notification itself.
+    struct ViewHook { std::weak_ptr<Session> session; winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr}; bool pending = false; };
+    static ViewHook& Hook() { static thread_local ViewHook hook; return hook; }
+
     static void StartRenderTimer(std::shared_ptr<Session> const& session,
                                  std::shared_ptr<Session> const& discovery = {}) {
         if (session->timerStarted) return;
         session->timerStarted = true;
+        try {
+            auto& hook = Hook();
+            hook.session = session;
+            if (auto window = winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread()) hook.dispatcher = window.Dispatcher();
+        } catch (...) {}
         xaml::DispatcherTimer timer;
         timer.Interval(std::chrono::milliseconds(16));
         auto token = std::make_shared<winrt::event_token>();
