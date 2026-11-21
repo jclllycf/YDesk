@@ -215,6 +215,8 @@ public:
             glassReady = m_glass->HasDrawnFrame() && m_glass->Engine() == GlassEngine::Field;
         }
         m_root.IsVisible(true);
+        // (the plain panel also stands in under any part of the glass the picture does not reach yet)
+        if (glassReady && !covered) { m_fill.IsVisible(true); }
         if (!glassReady) {
             m_fill.IsVisible(true);
             m_glass->Visual().IsVisible(false);
@@ -223,7 +225,7 @@ public:
             return instant || now - m_fillAt >= 25;
         }
         m_glass->Visual().IsVisible(true);
-        m_fill.IsVisible(false);
+        if (covered) m_fill.IsVisible(false);
         if (!m_frameAt) {
             m_frameAt = now;
             Log(L"Input glass: drew the jelly body from the live picture (dimmed %.2f)", m_depth);

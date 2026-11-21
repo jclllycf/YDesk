@@ -149,7 +149,10 @@ public:
         if (!ReadInputWant(r, frame)) return false;
         MONITORINFO mi{sizeof(mi)};
         if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
-        InflateRect(&r, 200, 48);  // (wide: the bar grows sideways as candidates are added, and the picture must already cover it)
+        r.left -= 200;  // (wide to the right: the bar grows sideways as candidates are added, and the picture must already cover it)
+        r.right += 1100;
+        r.top -= 48;
+        r.bottom += 48;
         IntersectRect(&strip, &r, &mi.rcMonitor);
         anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(frame));
         return !IsRectEmpty(&strip) && IsWindow(anchor);

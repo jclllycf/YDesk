@@ -259,6 +259,8 @@ struct Session {
     ULONGLONG geometryValidAt = 0;
     ULONGLONG nextInspection = 0;
     ULONGLONG retryAt = 0;
+    winrt::event_token rendering{};  // the per-frame pass (CompositionTarget::Rendering): the glass follows the bar every frame
+    bool renderingOn = false;
     ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
     UINT_PTR failedSequence = 0;
     HRESULT lastError = S_OK;
@@ -727,6 +729,7 @@ private:
             }
             if (stopped) {
                 session->timerStarted = false;
+                if (session->renderingOn) { try { media::CompositionTarget::Rendering(session->rendering); } catch (...) {} session->renderingOn = false; }
                 if (session->running && session->ReceiverAlive()) {
                     session->candidate = nullptr;
                     session->thread = 0;
@@ -737,6 +740,15 @@ private:
                 }
             }
         });
+        // Once per frame, after layout and before the frame is drawn: the glass is the bar's size in the same frame (the 16 ms timer ran up to
+        // two frames late: each time the bar widened, its white words sat on the bare page for a moment).
+        try {
+            session->rendering = media::CompositionTarget::Rendering([session](auto const&, auto const&) {
+                if (!session->running || !IsWindow(session->candidate)) return;
+                try { session->RenderLease(); } catch (...) {}
+            });
+            session->renderingOn = true;
+        } catch (...) {}
         timer.Start();
     }
 
