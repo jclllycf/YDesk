@@ -120,6 +120,20 @@ $find = '    if (unplaced) { ydesk::Log(L"YDesk: Win+N window placed after %d fr
 if (-not $text.Contains($find)) { throw 'unplaced line not found' }
 $text = $text.Replace($find, $find + @'
 
+    // (kept in this host's temp folder with the window's height and the screen's: a host Windows has just started goes straight there)
+    wchar_t ydTemp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, ydTemp);
+    std::wstring ydPlace = std::wstring(ydTemp) + L"ydesk-notification-top.txt";
+    long ydScreen = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (g_ydSettledTop == LONG_MIN)
+        if (FILE* f = _wfopen(ydPlace.c_str(), L"r")) {
+            long top = 0, h = 0, sh = 0;
+            if (fwscanf(f, L"%ld %ld %ld", &top, &h, &sh) == 3 && h == height && sh == ydScreen) g_ydSettledTop = top;
+            fclose(f);
+        }
+    static LONG ydSaved = LONG_MIN;
+    if (g_ydSettledTop != LONG_MIN && g_ydSettledTop != ydSaved)
+        if (FILE* f = _wfopen(ydPlace.c_str(), L"w")) { fwprintf(f, L"%ld %d %ld\n", g_ydSettledTop, height, ydScreen); fclose(f); ydSaved = g_ydSettledTop; }
     if (!g_ydSettling && g_ydSettledTop != LONG_MIN) {
         if (r.top == g_ydSettledTop) return;
         BOOL back = SetWindowPos(w, nullptr, r.left, g_ydSettledTop, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -133,6 +147,12 @@ $text = $text.Replace($find, "    if (g_ydSettling) g_ydSettledTop = std::abs(de
 $find = 'if (g_target == Target::ShellExperienceHost) NotificationsAtTop();'
 if (-not $text.Contains($find)) { throw 'Settled NotificationsAtTop call not found' }
 $text = $text.Replace($find, 'if (g_target == Target::ShellExperienceHost) { g_ydSettling = true; NotificationsAtTop(); g_ydSettling = false; }')
+# Win+N's glass refracts YDesk's picture only. The mod also drew each window behind the panel as a layer of its own (as in Quick
+# Settings, where they are live captures); the sandbox can capture none of them, so with windows behind (05:25: Claude, Steam,
+# "behind 3 (0 with a picture)") those empty layers covered the picture and the cards went flat grey. The picture already has them.
+$find = '        piece->glass = std::make_unique<ydesk::LiquidGlass>(*State().gpu, *State().wallpaper, State().behind.get(), style, s);'
+if (-not $text.Contains($find)) { throw 'glass piece creation line not found' }
+$text = $text.Replace($find, $find + "`n        if (g_target == Target::ShellExperienceHost) piece->glass->SetWallpaperOnly(true);")
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
