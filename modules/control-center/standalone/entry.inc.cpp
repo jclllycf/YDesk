@@ -20,10 +20,23 @@ bool StandaloneTarget() {
 // it. Only what the host reads is changed; the stored value is not touched.
 using RegGetValueW_t = decltype(&RegGetValueW);
 RegGetValueW_t g_regGetValue = nullptr;
+// Only Quick Settings (ShellHost) is told the taskbar is at the top. Win+N (ShellExperienceHost) comes from the right edge as Windows
+// slides it: told "top" it came from above, its window stopped above the screen (y -279) and would not open again.
+static bool TaskbarTopHost() {
+    static int host = -1;
+    if (host < 0) {
+        WCHAR path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        PCWSTR name = wcsrchr(path, L'\\');
+        host = name && !_wcsicmp(name + 1, L"ShellHost.exe") ? 1 : 0;
+    }
+    return host == 1;
+}
+
 LONG WINAPI RegGetValueHook(HKEY key, LPCWSTR subKey, LPCWSTR value, DWORD flags, LPDWORD type, PVOID data, LPDWORD size) {
     DWORD capacity = size ? *size : 0;
     LONG result = g_regGetValue(key, subKey, value, flags, type, data, size);
-    if (subKey && value && data && capacity >= sizeof(DWORD) && (flags & RRF_RT_REG_DWORD) && key == HKEY_CURRENT_USER &&
+    if (TaskbarTopHost() && subKey && value && data && capacity >= sizeof(DWORD) && (flags & RRF_RT_REG_DWORD) && key == HKEY_CURRENT_USER &&
         !_wcsicmp(subKey, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced") && !_wcsicmp(value, L"TaskbarLocation")) {
         static LONG logged = 0;
         if (InterlockedIncrement(&logged) <= 3) Wh_Log(L"standalone: TaskbarLocation read (%ld) -> top", result);
