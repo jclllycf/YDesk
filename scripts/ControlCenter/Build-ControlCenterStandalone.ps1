@@ -54,7 +54,8 @@ $text = $text.Replace($find, $find + "`n        if (g_target == Target::ShellExp
 # Quick Settings, too, refracts the picture YDesk keeps (the windows behind it as well as the wallpaper), not only the wallpaper.
 $find = '    } else QuickSettingsAtAnchor();'
 if (-not $text.Contains($find)) { throw 'Shown anchor line not found in the generated mod' }
-$text = $text.Replace($find, '    } else { YDeskLoadBackdropSnapshot(); QuickSettingsAtAnchor(); }')
+# (Not as its wallpaper: that stopped Quick Settings' live wallpaper capture, a frozen backdrop. Only for windows with no live frame.)
+$text = $text.Replace($find, '    } else { YDeskLoadBackdropSnapshot(false); QuickSettingsAtAnchor(); }')
 # The glass brushes sample WallpaperSource::Surface() (a composition surface), which UseStill leaves alone (it only sets the
 # Direct2D bitmap): the picture is drawn into that same surface, resized to it, so the brushes already made see it.
 $find = "        Stop();`n        m_bitmap = bitmap;`n        m_origin = origin;"
@@ -88,7 +89,7 @@ $text = $text.Replace($find, $find + @'
 
     static int unplaced = 0;
     if (width < 64 || height < 64) {
-        if (unplaced++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); RedrawNow(); Follow(800); } });
+        if (unplaced++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); Relook(); RedrawNow(); Follow(800); } });
         if (unplaced == 1) ydesk::Log(L"YDesk: Win+N window not placed yet [%ld,%ld %dx%d]: placed when it is", r.left, r.top, width, height);
         return;
     }
@@ -104,7 +105,7 @@ $text = $text.Replace($find, $find + @'
         static int unlaid = 0;
         float laid = static_cast<float>(grid.XamlRoot().Size().Height) * scale;
         if (std::fabs(laid - height) > 4 || grid.ActualHeight() < 1) {
-            if (unlaid++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); RedrawNow(); Follow(800); } });
+            if (unlaid++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); Relook(); RedrawNow(); Follow(800); } });
             if (unlaid == 1) ydesk::Log(L"YDesk: Win+N not laid out for its window yet (%.0f of %d px): placed when it is", laid, height);
             return;
         }
@@ -115,7 +116,7 @@ $text = $text.Replace($find, $find + @'
 # out (05:17: read 798 px down, the window sent 738 px up until "settled" put it back). So, once a place has settled, an opening only
 # returns the window there (no move at all when it already is); the cards are measured only before any place has settled.
 $find = 'void NotificationsAtTop() {'
-$text = $text.Replace($find, "inline bool g_ydSettling = false;`ninline LONG g_ydSettledTop = LONG_MIN;`n" + $find)
+$text = $text.Replace($find, "void Relook();`ninline bool g_ydSettling = false;`ninline LONG g_ydSettledTop = LONG_MIN;`n" + $find)
 $find = '    if (unplaced) { ydesk::Log(L"YDesk: Win+N window placed after %d frame(s)", unplaced); unplaced = 0; }'
 if (-not $text.Contains($find)) { throw 'unplaced line not found' }
 $text = $text.Replace($find, $find + @'
@@ -146,13 +147,29 @@ if (-not $text.Contains($find)) { throw 'delta line not found' }
 $text = $text.Replace($find, "    if (g_ydSettling) g_ydSettledTop = std::abs(delta) <= 2 ? r.top : r.top - delta;`n" + $find)
 $find = 'if (g_target == Target::ShellExperienceHost) NotificationsAtTop();'
 if (-not $text.Contains($find)) { throw 'Settled NotificationsAtTop call not found' }
-$text = $text.Replace($find, 'if (g_target == Target::ShellExperienceHost) { g_ydSettling = true; NotificationsAtTop(); g_ydSettling = false; }')
+$text = $text.Replace($find, 'if (g_target == Target::ShellExperienceHost) { g_ydSettling = true; NotificationsAtTop(); g_ydSettling = false; Relook(); }')
 # Win+N's glass refracts YDesk's picture only. The mod also drew each window behind the panel as a layer of its own (as in Quick
 # Settings, where they are live captures); the sandbox can capture none of them, so with windows behind (05:25: Claude, Steam,
 # "behind 3 (0 with a picture)") those empty layers covered the picture and the cards went flat grey. The picture already has them.
 $find = '        piece->glass = std::make_unique<ydesk::LiquidGlass>(*State().gpu, *State().wallpaper, State().behind.get(), style, s);'
 if (-not $text.Contains($find)) { throw 'glass piece creation line not found' }
 $text = $text.Replace($find, $find + "`n        if (g_target == Target::ShellExperienceHost) piece->glass->SetWallpaperOnly(true);")
+# A window behind the glass with no live picture (its capture not started yet, or refused) showed nothing (the wallpaper alone:
+# "Win+A shows the desktop wallpaper") or, refused, an opaque light pane (Win+N, whose sandbox may capture nothing: flat grey).
+# It now shows its own pixels from YDesk's picture of the screen, until (if ever) its live capture has a frame.
+$text = "inline void* g_ydStill = nullptr;`ninline long g_ydStillX = 0, g_ydStillY = 0;`n" + $text
+$find = '            } else if (c.failed) {'
+if (-not $text.Contains($find)) { throw 'BehindWindows fallback line not found in the generated mod' }
+$text = $text.Replace($find, @'
+            } else if (auto* still = static_cast<ID2D1Bitmap1*>(::g_ydStill)) {
+                auto size = still->GetPixelSize();
+                D2D1_RECT_F from{static_cast<float>(c.bounds.left - ::g_ydStillX), static_cast<float>(c.bounds.top - ::g_ydStillY),
+                                 static_cast<float>(c.bounds.right - ::g_ydStillX), static_cast<float>(c.bounds.bottom - ::g_ydStillY)};
+                D2D1_RECT_F clip{std::max(from.left, 0.0f), std::max(from.top, 0.0f), std::min(from.right, static_cast<float>(size.width)), std::min(from.bottom, static_cast<float>(size.height))};
+                if (clip.right > clip.left && clip.bottom > clip.top)
+                    dc->DrawBitmap(still, D2D1_RECT_F{dest.left + (clip.left - from.left), dest.top + (clip.top - from.top), dest.right - (from.right - clip.right),
+                                                      dest.bottom - (from.bottom - clip.bottom)}, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, clip);
+'@ + "`n" + $find)
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'

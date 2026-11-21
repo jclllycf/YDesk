@@ -1,6 +1,9 @@
 // Inserted before ApplyBeacon in the generated mod (Build-ControlCenterStandalone.ps1): at each opening of Win+N the newest
 // backdrop picture from YDesk becomes the still the glass inside the panel refracts, and what ReadBackdrop analyses.
-static void YDeskLoadBackdropSnapshot() {
+// asWallpaper false (Quick Settings, which captures the wallpaper and the windows behind live): the live wallpaper is kept; the
+// picture only stands in for a window behind whose live capture has no frame yet (instead of an opaque grey pane).
+static winrt::com_ptr<ID2D1Bitmap1> g_ydStillKeep;
+static void YDeskLoadBackdropSnapshot(bool asWallpaper = true) {
     auto& s = State();
     if (!s.gpu || !s.wallpaper) return;
     std::wstring path = ydesk::YDeskSnapshotPath();
@@ -21,7 +24,11 @@ static void YDeskLoadBackdropSnapshot() {
     }
     ydesk::g_snapHead = head;
     ydesk::g_snapPixels = std::move(pixels);
-    s.wallpaper->UseStill(bitmap, POINT{head.x, head.y});
+    g_ydStillKeep = bitmap;
+    ::g_ydStill = g_ydStillKeep.get();
+    ::g_ydStillX = head.x;
+    ::g_ydStillY = head.y;
+    if (asWallpaper) s.wallpaper->UseStill(bitmap, POINT{head.x, head.y});
     ydesk::Log(L"YDesk: Win+N: backdrop picture %dx%d at %d,%d, %u ms old, material %u", head.w, head.h, head.x, head.y,
                static_cast<unsigned>(GetTickCount() - head.tick), head.material);
 }
