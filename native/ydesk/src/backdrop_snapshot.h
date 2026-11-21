@@ -120,18 +120,11 @@ private:
         else DeleteFileW(tmp.c_str());
     }
 
-    // Checked every 250 ms; a picture is taken every 1.5 s, but only once no panel has been on screen for 1.2 s: a panel reports itself
-    // hidden as its retract animation starts, so a picture taken in that gap (switching between Win+A and Win+N) had the retracting
-    // panel in it, and the next Win+N refracted its own plate instead of the background. The last clean picture stands meanwhile.
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        ULONGLONG lastPanel = 0, lastPicture = 0;
-        while (WaitForSingleObject(m_stop, 250) == WAIT_TIMEOUT) {
-            ULONGLONG now = GetTickCount64();
-            if (PanelUp()) { lastPanel = now; continue; }
-            if (now - lastPanel < 1200 || now - lastPicture < 1500) continue;
-            lastPicture = now;
-            try { Capture(); } catch (...) {}  // (CaptureOverlayUp is not used: the picture must be current, a recording included)
+        while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
+            if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
+            try { Capture(); } catch (...) {}
         }
     }
 
