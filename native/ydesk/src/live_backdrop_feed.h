@@ -9,7 +9,11 @@
 #include <windows.h>
 #include <dwmapi.h>
 
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "backdrop_snapshot.h"
 #include "behind_windows.h"
@@ -19,19 +23,68 @@
 
 namespace ydesk {
 
+// A fixed-size file in a sandboxed host's own temp folder, mapped for writing: the host maps the same file and sees every frame written here
+// at once (BackdropSnapshot::LiveHead, then maxW x maxH BGRA rows).
+class LiveFile {
+public:
+    LiveFile(std::wstring const& path, int maxW, int maxH) {
+        if (path.empty()) return;
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        uint64_t size = sizeof(BackdropSnapshot::LiveHead) + static_cast<uint64_t>(maxW) * maxH * 4;
+        m_map = CreateFileMappingW(file, nullptr, PAGE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+        CloseHandle(file);
+        if (!m_map) return;
+        m_head = static_cast<BackdropSnapshot::LiveHead*>(MapViewOfFile(m_map, FILE_MAP_WRITE, 0, 0, 0));
+        if (m_head) { m_head->magic = 0x564C4459u; m_head->stride = static_cast<uint32_t>(maxW) * 4; }
+    }
+    ~LiveFile() {
+        if (m_head) UnmapViewOfFile(m_head);
+        if (m_map) CloseHandle(m_map);
+    }
+    LiveFile(LiveFile const&) = delete;
+    LiveFile& operator=(LiveFile const&) = delete;
+    BackdropSnapshot::LiveHead* Head() const { return m_head; }
+
+    // The temp folder of the input panels' host (TextInputHost, in the Windows client package), if it exists.
+    static std::wstring InputHostPath(wchar_t const* name) {
+        wchar_t* base = nullptr;
+        std::wstring path;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+            std::filesystem::path dir = std::filesystem::path(base) / L"Packages" / L"MicrosoftWindows.Client.CBS_cw5n1h2txyewy" / L"AC" / L"Temp";
+            std::error_code ec;
+            if (std::filesystem::is_directory(dir, ec)) path = (dir / name).wstring();
+        }
+        CoTaskMemFree(base);
+        return path;
+    }
+
+private:
+    HANDLE m_map = nullptr;
+    BackdropSnapshot::LiveHead* m_head = nullptr;
+};
+
 class LiveBackdropFeed {
 public:
-    LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live) : m_gpu(gpu), m_wallpaper(wallpaper), m_live(live) {
+    // Which panel the picture is for, and the screen rectangle it covers: false while there is none on screen.
+    using Source = std::function<bool(HWND& anchor, RECT& strip)>;
+
+    // Win+N / Quick Settings: the strip of the screen where they open.
+    LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live)
+        : LiveBackdropFeed(gpu, wallpaper, live, BackdropSnapshot::kLiveMaxW, BackdropSnapshot::kLiveMaxH, &NotificationSource, true, L"notification") {}
+
+    LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live, int maxW, int maxH, Source source, bool skipControlCenter, wchar_t const* label)
+        : m_gpu(gpu), m_wallpaper(wallpaper), m_live(live), m_maxW(maxW), m_maxH(maxH), m_source(std::move(source)), m_label(label) {
         if (!m_live) return;
-        m_behind = std::make_unique<BehindWindows>(gpu, true);
+        m_behind = std::make_unique<BehindWindows>(gpu, skipControlCenter);
         m_behind->onChange = [this] { m_dirty = true; };
         wallpaper.Listen([this] { m_dirty = true; });
-        s_self = this;
+        s_all.push_back(this);
         m_timer = SetTimer(nullptr, 0, 33, &LiveBackdropFeed::OnTimer);
     }
     ~LiveBackdropFeed() {
         if (m_timer) KillTimer(nullptr, m_timer);
-        if (s_self == this) s_self = nullptr;
+        std::erase(s_all, this);
     }
     LiveBackdropFeed(LiveBackdropFeed const&) = delete;
     LiveBackdropFeed& operator=(LiveBackdropFeed const&) = delete;
@@ -43,26 +96,89 @@ private:
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
         return !cloaked;
     }
-    // The open panel whose glass the picture is for: Win+N (it refracts the picture), else Quick Settings (Win+A refracts its own live
-    // captures, and reads light or dark from this picture, as every YDesk surface reads what is under it).
-    static HWND NotificationCenter() {
+    // Win+N (it refracts the picture), else Quick Settings (Win+A refracts its own live captures, and reads light or dark from this
+    // picture, as every YDesk surface reads what is under it): the right 880 px of the screen they open on.
+    static bool NotificationSource(HWND& panel, RECT& strip) {
         HWND h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
         if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
-        if (OnScreen(h)) return h;
-        h = FindWindowW(L"ControlCenterWindow", nullptr);
-        return OnScreen(h) ? h : nullptr;
+        if (!OnScreen(h)) {
+            h = FindWindowW(L"ControlCenterWindow", nullptr);
+            if (!OnScreen(h)) return false;
+        }
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+        panel = h;
+        strip = {std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880), mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
+        return true;
     }
 
-    static void CALLBACK OnTimer(HWND, UINT, UINT_PTR, DWORD) {
-        if (s_self) try { s_self->Tick(); } catch (...) {}
+public:
+    // The input panels (the Microsoft Pinyin / Japanese candidate bar and its sibling panels, TextInputHost's framed windows that are
+    // on screen): the rectangle they occupy, a margin around it, anchored at the top-most of them.
+    static bool InputPanelSource(HWND& anchor, RECT& strip) {
+        struct Search { DWORD pid = 0; HWND first = nullptr; RECT all{}; int count = 0; int screenArea = 0; } search;
+        search.screenArea = GetSystemMetrics(SM_CXSCREEN) * GetSystemMetrics(SM_CYSCREEN);
+        static DWORD hostPid = 0;
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            auto& search = *reinterpret_cast<Search*>(data);
+            if (!OnScreen(window)) return TRUE;
+            wchar_t cls[40]{};
+            if (!GetClassNameW(window, cls, 40) || wcscmp(cls, L"ApplicationFrameWindow") != 0) return TRUE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (!IsTextInputHost(pid)) return TRUE;
+            RECT r{};
+            if (!GetWindowRect(window, &r)) return TRUE;
+            long long area = static_cast<long long>(r.right - r.left) * (r.bottom - r.top);
+            if (area * 2 >= search.screenArea || area < 400) return TRUE;  // (not the full-screen idle frames)
+            if (!search.count++) { search.first = window; search.all = r; }
+            else UnionRect(&search.all, &search.all, &r);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&search));
+        (void)hostPid;
+        if (!search.first) return false;
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromWindow(search.first, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+        RECT r = search.all;
+        InflateRect(&r, 48, 48);
+        IntersectRect(&strip, &r, &mi.rcMonitor);
+        anchor = search.first;
+        return !IsRectEmpty(&strip);
+    }
+
+private:
+    // TextInputHost.exe in the system's apps folder (the process of the input panels), by the window's process; remembered per pid.
+    static bool IsTextInputHost(DWORD pid) {
+        static DWORD good = 0, bad = 0;
+        if (pid == good) return true;
+        if (pid == bad || !pid) return false;
+        bool match = false;
+        if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            wchar_t path[MAX_PATH]{};
+            DWORD size = MAX_PATH;
+            if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+                wchar_t const* name = wcsrchr(path, L'\\');
+                match = name && _wcsicmp(name + 1, L"TextInputHost.exe") == 0;
+            }
+            CloseHandle(process);
+        }
+        (match ? good : bad) = pid;
+        return match;
+    }
+
+    static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD) {
+        for (auto* feed : s_all)
+            if (feed->m_timer == id) { try { feed->Tick(); } catch (...) {} return; }
     }
 
     void Tick() {
-        HWND panel = NotificationCenter();
+        HWND panel = nullptr;
+        RECT strip{};
+        bool any = m_source && m_source(panel, strip);
         ULONGLONG now = GetTickCount64();
-        if (!panel) {
+        if (!any) {
             if (m_open) {
-                Log(L"live backdrop: panel closed, %u picture(s) in %llu ms (first after %lld ms)", m_published, now - m_openedAt,
+                Log(L"live backdrop (%ls): closed, %u picture(s) in %llu ms (first after %lld ms)", m_label, m_published, now - m_openedAt,
                     m_firstAt ? static_cast<long long>(m_firstAt - m_openedAt) : -1LL);
                 m_open = false;
             }
@@ -76,12 +192,9 @@ private:
             m_lastFind = 0;
             m_dirty = true;
         }
-        // The strip the still covers (the right 880 px of the panel's screen), so the mod's picture keeps its place and size.
-        MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
-        RECT strip{std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880), mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
         int w = strip.right - strip.left, h = strip.bottom - strip.top;
-        if (w <= 0 || h <= 0 || w > BackdropSnapshot::kLiveMaxW || h > BackdropSnapshot::kLiveMaxH) return;
+        if (w <= 0 || h <= 0 || w > m_maxW || h > m_maxH) return;
+        if (!EqualRect(&strip, &m_strip)) { m_strip = strip; m_dirty = true; m_lastFind = 0; }
         if (now - m_lastFind >= 150) {  // (the windows below: found again now and then, captured live in between)
             m_lastFind = now;
             m_behind->Update(panel, strip, 6, true);
@@ -130,7 +243,7 @@ private:
         InterlockedIncrement(&m_live->seq);  // (even: whole)
         if (m_published == 0) {
             auto const* px = to + static_cast<size_t>(h / 2) * m_live->stride + static_cast<size_t>(w - 30) * 4;
-            Log(L"live backdrop: picture %u seq %ld, %zu/%zu windows, wallpaper %ls, pixel BGR %u,%u,%u", m_published, m_live->seq, m_behind->Ready(), m_behind->Count(),
+            Log(L"live backdrop (%ls): picture %u seq %ld, %zu/%zu windows, wallpaper %ls, pixel BGR %u,%u,%u", m_label, m_published, m_live->seq, m_behind->Ready(), m_behind->Count(),
                 m_wallpaper.Bitmap() ? L"yes" : L"no", px[0], px[1], px[2]);
         }
         m_gpu.Context()->Unmap(m_staging.get(), 0);
@@ -167,6 +280,10 @@ private:
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
     BackdropSnapshot::LiveHead* m_live;
+    int m_maxW, m_maxH;
+    Source m_source;
+    wchar_t const* m_label;
+    RECT m_strip{};
     std::unique_ptr<BehindWindows> m_behind;
     UINT_PTR m_timer = 0;
     winrt::com_ptr<ID3D11Texture2D> m_texture, m_staging;
@@ -175,7 +292,7 @@ private:
     bool m_open = false, m_dirty = false;
     ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0;
     unsigned m_published = 0;
-    static inline LiveBackdropFeed* s_self = nullptr;
+    static inline std::vector<LiveBackdropFeed*> s_all;
 };
 
 }  // namespace ydesk
