@@ -94,6 +94,23 @@ $text = $text.Replace($find, $find + @'
     }
     if (unplaced) { ydesk::Log(L"YDesk: Win+N window placed after %d frame(s)", unplaced); unplaced = 0; }
 '@)
+# ...and laid out for that size: the frame after it was placed, the card still sat where the 1x1 layout had it (921 px down), and
+# the window went 861 px up, far too high. The card's place is read only once the XAML root has the window's height.
+$find = '    float scale = static_cast<float>(grid.XamlRoot().RasterizationScale());'
+if (-not $text.Contains($find)) { throw 'NotificationsAtTop scale line not found in the generated mod' }
+$text = $text.Replace($find, $find + @'
+
+    {
+        static int unlaid = 0;
+        float laid = static_cast<float>(grid.XamlRoot().Size().Height) * scale;
+        if (std::fabs(laid - height) > 4 || grid.ActualHeight() < 1) {
+            if (unlaid++ < 90) Later([] { if (t_state && t_state->shown) { NotificationsAtTop(); RedrawNow(); Follow(800); } });
+            if (unlaid == 1) ydesk::Log(L"YDesk: Win+N not laid out for its window yet (%.0f of %d px): placed when it is", laid, height);
+            return;
+        }
+        if (unlaid) { ydesk::Log(L"YDesk: Win+N laid out after %d frame(s)", unlaid); unlaid = 0; }
+    }
+'@)
 [IO.File]::WriteAllText($unit, ($text + "`n`n" + [IO.File]::ReadAllText((Join-Path $standalone 'entry.inc.cpp'))))
 
 $mh = Join-Path $root 'native/inject/third_party/minhook'
