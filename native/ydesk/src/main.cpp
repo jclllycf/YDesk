@@ -13,7 +13,6 @@
 #include "native_desktop.h"
 #include "recovery.h"
 #include "toolkit.h"
-#include "glass_osd.h"
 #include "start_panel.h"
 #include "status_bar.h"
 #include "native_panel_skin.h"
@@ -23,6 +22,7 @@
 #include "backdrop_beacon.h"
 #include "backdrop_snapshot.h"
 #include "live_backdrop_feed.h"
+#include "input_glass_loader.h"
 #include "notification_glass.h"
 #include "shell_glass.h"
 #include "control_center_loader.h"
@@ -403,6 +403,10 @@ int RunShell(HINSTANCE instance) {
         // ...and, while Win+N is open, a live picture of what is under it ([skin] notificationlive=0: the still alone).
         std::unique_ptr<ydesk::LiveBackdropFeed> liveBackdrop;
         // The input panels' live picture (the candidate bar: its glass is drawn inside TextInputHost, which cannot capture the screen).
+        // The glass in Windows' own input panels (candidate bar, voice typing): kept loaded in TextInputHost, restarted with it ([skin] inputglassnative=0: off).
+        std::unique_ptr<ydesk::InputGlassLoader> inputGlassLoader;
+        if (!ydesk::SafeModeActive() && GetPrivateProfileIntW(L"skin", L"inputglassnative", 1, ydesk::SettingsPath().c_str()))
+            inputGlassLoader = std::make_unique<ydesk::InputGlassLoader>();
         std::unique_ptr<ydesk::LiveFile> inputLiveFile;
         std::unique_ptr<ydesk::LiveBackdropFeed> inputBackdrop;
         std::unique_ptr<ydesk::TypingRecorder> typingRecorder = std::make_unique<ydesk::TypingRecorder>();  // (only with panel-frames.on)
@@ -567,11 +571,7 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
-        // Volume and brightness indicator, in the Dock's glass (glass_osd.h): after any change of the system volume
-        // (this wheel, the keyboard keys, a panel slider) and of the built-in screen's brightness.
-        ydesk::GlassOsd levelOsd(gpu, wallpaper, instance);
-        levelOsd.WatchBrightness();
-        if (statusBar) statusBar->onVolumeChanged = [&](int percent, bool muted) { levelOsd.Show(ydesk::GlassOsd::Kind::Volume, percent, muted); };
+        // Hardware-key indicators belong to Windows. The Dock wheel still changes the system volume.
         dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
         dock.onWinKey = [&](unsigned key) {
             unsigned shift = key & 0x10000u; key &= 0xFFFFu;

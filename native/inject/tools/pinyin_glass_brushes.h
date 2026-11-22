@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
@@ -13,23 +14,35 @@ namespace animation = media::Animation;
 // value, theme resource and bindings stay in place when the animation stops.
 class BackgroundPair {
 public:
-    bool Start(xaml::FrameworkElement const& outer, controls::Grid const& inner) {
-        if (m_storyboard) return true;
-        if (!OuterBackground(outer).try_as<media::AcrylicBrush>() || !inner.Background().try_as<media::SolidColorBrush>())
-            return false;
+    // Every target's Background (a Border, a Panel or a Control) is an acrylic or a solid brush; all of them are cleared together.
+    static media::Brush BackgroundOf(xaml::DependencyObject const& element) {
+        if (auto border = element.try_as<controls::Border>()) return border.Background();
+        if (auto panel = element.try_as<controls::Panel>()) return panel.Background();
+        if (auto control = element.try_as<controls::Control>()) return control.Background();
+        return nullptr;
+    }
 
+    bool Start(std::vector<xaml::FrameworkElement> const& targets) {
+        if (m_storyboard) return true;
+        if (targets.empty()) return false;
+        for (auto const& target : targets) {
+            auto brush = BackgroundOf(target);
+            if (!brush || (!brush.try_as<media::AcrylicBrush>() && !brush.try_as<media::SolidColorBrush>())) return false;
+        }
         m_clear = media::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0});
         animation::Storyboard storyboard;
-        Append(storyboard, outer);
-        Append(storyboard, inner);
+        for (auto const& target : targets) Append(storyboard, target);
         m_storyboard = storyboard;
         storyboard.Begin();
         storyboard.SeekAlignedToLastTick(std::chrono::milliseconds(0));  // (the cleared backgrounds apply in this very frame)
         return true;
     }
 
-    bool Applied(xaml::FrameworkElement const& outer, controls::Grid const& inner) const {
-        return m_storyboard && OuterBackground(outer) == m_clear && inner.Background() == m_clear;
+    bool Applied(std::vector<xaml::FrameworkElement> const& targets) const {
+        if (!m_storyboard) return false;
+        for (auto const& target : targets)
+            if (BackgroundOf(target) != m_clear) return false;
+        return true;
     }
 
     void Stop() {
@@ -42,12 +55,6 @@ public:
     bool Active() const { return m_storyboard != nullptr; }
 
 private:
-    static media::Brush OuterBackground(xaml::FrameworkElement const& element) {
-        if (auto border = element.try_as<controls::Border>()) return border.Background();
-        if (auto grid = element.try_as<controls::Grid>()) return grid.Background();
-        return nullptr;
-    }
-
     void Append(animation::Storyboard const& storyboard, xaml::DependencyObject const& element) {
         animation::ObjectAnimationUsingKeyFrames track;
         animation::DiscreteObjectKeyFrame key;

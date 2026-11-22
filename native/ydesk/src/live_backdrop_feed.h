@@ -354,7 +354,25 @@ private:
             if (!recording && active) {
                 count = 0;
                 startedAt = now;
-                log = _wfopen((m_frames + L"\\frames.txt").c_str(), L"w");
+                // One folder per appearance of the panel, the last twelve kept (s00 .. s11); the newest is named in latest.txt.
+                wchar_t folder[MAX_PATH]{};
+                swprintf(folder, MAX_PATH, L"%ls\\s%02d", m_frames.c_str(), m_session++ % 12);
+                m_current = folder;
+                CreateDirectoryW(m_current.c_str(), nullptr);
+                {
+                    WIN32_FIND_DATAW found{};
+                    if (HANDLE find = FindFirstFileW((m_current + L"\\*").c_str(), &found); find != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((m_current + L"\\" + found.cFileName).c_str());
+                        } while (FindNextFileW(find, &found));
+                        FindClose(find);
+                    }
+                }
+                if (FILE* latest = _wfopen((m_frames + L"\\latest.txt").c_str(), L"w")) {
+                    fwprintf(latest, L"%ls\n", m_current.c_str());
+                    fclose(latest);
+                }
+                log = _wfopen((m_current + L"\\frames.txt").c_str(), L"w");
                 recording = log != nullptr;
             }
             if (recording && (now - lastSeen > 1500 || count >= 900)) {
@@ -386,7 +404,7 @@ private:
                         for (int i = 0; i < sw * sh; i += 7) sum += (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3.0;
                         fwprintf(log, L"%d %llu %ld,%ld,%ld,%ld %.1f %s\n", count, now - startedAt, card.left, card.top, card.right, card.bottom, sum / ((sw * sh + 6) / 7), active ? L"on" : L"gap");
                         wchar_t name[MAX_PATH]{};
-                        swprintf(name, MAX_PATH, L"%ls\\t%03d.bmp", m_frames.c_str(), count);
+                        swprintf(name, MAX_PATH, L"%ls\\t%03d.bmp", m_current.c_str(), count);
                         if (FILE* f = _wfopen(name, L"wb")) {
                             DWORD size = static_cast<DWORD>(sw) * sh * 4;
                             BITMAPFILEHEADER fh{0x4D42, static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + size), 0, 0,
@@ -408,7 +426,8 @@ private:
         if (log) fclose(log);
     }
 
-    std::wstring m_dir, m_frames;
+    std::wstring m_dir, m_frames, m_current;
+    int m_session = 0;
     std::thread m_thread;
     std::atomic_bool m_stop{false};
 };

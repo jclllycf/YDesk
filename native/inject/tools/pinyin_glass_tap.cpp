@@ -85,12 +85,45 @@ struct Pair {
     xaml::FrameworkElement outer{nullptr};
     controls::Grid inner{nullptr};
     bool expressive = false;
+    bool dictation = false;                      // Win+H's voice typing panel (DictationControlPage)
+    std::vector<xaml::FrameworkElement> clear;   // its backgrounds, all cleared together
 };
+
+// The backgrounds a pair clears: the candidate panel's two, or all of the voice typing panel's.
+std::vector<xaml::FrameworkElement> Targets(Pair const& pair) {
+    if (pair.dictation) return pair.clear;
+    return {pair.outer, pair.inner};
+}
 
 Pair Match(xaml::DependencyObject const& node) {
     auto inner = node.try_as<controls::Grid>();
     if (!inner) return {};
     auto name = inner.Name();
+    if (name == L"DictationPanelControlParent") {
+        // Win+H: the page holds one panel (FloatyPanel, an acrylic Border) whose controls sit in FloatyLayoutThemeBackground and a veil;
+        // the floating tip controls around it carry acrylic of their own. All of those backgrounds go, the glass takes the panel's place.
+        auto page = media::VisualTreeHelper::GetParent(inner);
+        if (!page || !std::wstring_view(winrt::get_class_name(page)).ends_with(L".DictationControlPage")) return {};
+        Pair found;
+        std::vector<xaml::DependencyObject> pending{inner};
+        for (unsigned budget = 140; budget && !pending.empty(); --budget) {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (auto element = current.try_as<xaml::FrameworkElement>()) {
+                if (element.Visibility() != xaml::Visibility::Visible) continue;
+                auto brush = ydesk::pinyin::BackgroundPair::BackgroundOf(element);
+                if (element.Name() == L"FloatyPanel" && element.try_as<controls::Border>()) found.outer = element;
+                if (brush && (brush.try_as<media::AcrylicBrush>() || (element.Name() == L"FloatyLayoutThemeBackground" && brush.try_as<media::SolidColorBrush>())))
+                    found.clear.push_back(element);
+            }
+            for (int i = media::VisualTreeHelper::GetChildrenCount(current); i > 0; --i)
+                pending.push_back(media::VisualTreeHelper::GetChild(current, i - 1));
+        }
+        if (!found.outer || found.clear.empty()) return {};
+        found.inner = inner;
+        found.dictation = true;
+        return found;
+    }
     if (name == L"SuggestionUIContainerGrid") {
         auto outer = media::VisualTreeHelper::GetParent(inner).try_as<controls::Grid>();
         if (!outer || outer.Name() != L"SuggestionUIGrid") return {};
@@ -498,10 +531,10 @@ struct Session {
         }
         if (failedSequence == published.sequence) return;
         if (!backgrounds.Active()) {
-            if (backgrounds.Start(pair.outer, pair.inner)) applyingAt = now;
+            if (backgrounds.Start(Targets(pair))) applyingAt = now;
             else failedSequence = published.sequence;
         } else {
-            if (backgrounds.Applied(pair.outer, pair.inner)) {
+            if (backgrounds.Applied(Targets(pair))) {
                 if (protocol::Value(candidate, protocol::kPinyinApplied) != published.sequence &&
                     protocol::Put(candidate, protocol::kPinyinApplied, published.sequence))
                     ydesk::Log(L"Input glass: backgrounds handed off for %ls",
@@ -509,7 +542,7 @@ struct Session {
             } else if (now - applyingAt >= 70) {
                 // Cleared again in place (the panel put a brush back): not restored, so the native look never shows.
                 backgrounds.Stop();
-                if (backgrounds.Start(pair.outer, pair.inner)) applyingAt = now;
+                if (backgrounds.Start(Targets(pair))) applyingAt = now;
                 else { Restore(); failedSequence = published.sequence; readyAt = 0; }
             }
         }
