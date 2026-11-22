@@ -680,6 +680,10 @@ public:
         wchar_t cls[80]{};
         if ((!live && !protocol::PinyinFrame(next->candidate, GetCurrentProcessId())) || !next->receiverPid ||
             !GetClassNameW(next->receiver, cls, ARRAYSIZE(cls)) || wcscmp(cls, protocol::kPinyinReceiverClass)) return E_ACCESSDENIED;
+        // The glass shader is compiled once per process, about a second: done now, off the view threads, so that the first panel made later
+        // (Win+H, on its first use) is not left waiting for it.
+        static std::once_flag warmed;
+        std::call_once(warmed, [] { std::thread([] { try { (void)ydesk::GlassFieldShader(); } catch (...) {} }).detach(); });
         ConfigureLog();
         {
             std::lock_guard lock(m_mutex);
@@ -788,7 +792,7 @@ private:
         search->tracking = true;
         ydesk::Log(L"Pinyin host: observing a XAML root on thread %lu", GetCurrentThreadId());
         xaml::DispatcherTimer timer;
-        timer.Interval(std::chrono::milliseconds(180));
+        timer.Interval(std::chrono::milliseconds(30));
         auto token = std::make_shared<winrt::event_token>();
         *token = timer.Tick([search, token](auto const& sender, auto const&) {
             auto session = search->session.lock();

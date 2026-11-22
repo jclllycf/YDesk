@@ -15,6 +15,8 @@ namespace hosting = xaml::Hosting;
 // file in this host's own temp folder, mapped here. Layout: BackdropSnapshot::LiveHead (64 bytes), then rows of `stride` bytes (BGRA).
 class LiveBackdrop {
 public:
+    explicit LiveBackdrop(bool hardware = false) : m_hardware(hardware) {}
+    ~LiveBackdrop() { if (m_head) UnmapViewOfFile(m_head); }
     struct Head { uint32_t magic; volatile LONG seq; int32_t x, y, w, h; uint32_t tick; uint32_t stride; uint32_t reserved[8]; };
 
     // Newest whole picture, if it changed since `seen` (the seq of the last one taken): its pixels are copied out.
@@ -43,9 +45,10 @@ private:
         GetEnvironmentVariableW(L"LOCALAPPDATA", profile, MAX_PATH);
         std::wstring paths[2] = {std::wstring(temp) + L"ydesk-input-live.raw",
                                  std::wstring(profile) + L"\\Packages\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\AC\\Temp\\ydesk-input-live.raw"};
+        if (m_hardware) paths[0] = std::wstring(temp) + L"ydesk-hardware-live.raw";
         HANDLE file = INVALID_HANDLE_VALUE;
         DWORD errors[2]{};
-        for (int i = 0; i < 2 && file == INVALID_HANDLE_VALUE; ++i) {
+        for (int i = 0; i < (m_hardware ? 1 : 2) && file == INVALID_HANDLE_VALUE; ++i) {
             file = CreateFileW(paths[i].c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (file == INVALID_HANDLE_VALUE) errors[i] = GetLastError();
         }
@@ -66,6 +69,7 @@ private:
         return m_head;
     }
     Head const* m_head = nullptr;
+    bool m_hardware = false;
     bool m_failed = false;
     ULONGLONG m_triedAt = 0;
 };
@@ -75,6 +79,8 @@ private:
 // time the glass is laid out, and cleared when it goes. YDesk reads it, draws what is under that rectangle into the live picture.
 class PictureRequest {
 public:
+    explicit PictureRequest(bool hardware = false) : m_hardware(hardware) {}
+    ~PictureRequest() { if (m_want) UnmapViewOfFile(m_want); }
     struct Want { uint32_t magic; volatile LONG seq; uint32_t tick; int32_t active; int32_t left, top, right, bottom; uint64_t frame; };
     void Ask(RECT screen, HWND frame) {
         if (!Map()) return;
@@ -98,7 +104,7 @@ private:
         if (m_failed) return false;
         wchar_t temp[MAX_PATH]{};
         GetTempPathW(MAX_PATH, temp);
-        std::wstring path = std::wstring(temp) + L"ydesk-input-want.raw";
+        std::wstring path = std::wstring(temp) + (m_hardware ? L"ydesk-hardware-want.raw" : L"ydesk-input-want.raw");
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) { m_failed = true; Log(L"Input glass: cannot create the picture request file %ls (%lu)", path.c_str(), GetLastError()); return false; }
         HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
@@ -112,11 +118,13 @@ private:
         return true;
     }
     Want* m_want = nullptr;
+    bool m_hardware = false;
     bool m_failed = false;
 };
 
 class InHostGlass {
 public:
+    explicit InHostGlass(bool hardware = false) : m_live(hardware), m_request(hardware), m_hardware(hardware) {}
     ~InHostGlass() { Detach(); Withdraw(); }
 
     // The picture request is withdrawn when the glass is done (the panel is gone), not when it moves to new nodes.
@@ -184,6 +192,10 @@ public:
         }
         RECT within{};
         bool covered = m_havePicture && IntersectRect(&within, &need, &m_place) && EqualRect(&within, &need);
+        if (m_hardware && !covered) {
+            m_root.IsVisible(false);
+            return false;
+        }
 
         auto now = GetTickCount64();
         bool geometry = !EqualRect(&m_outer, &outer) || !EqualRect(&m_inner, &inner);
@@ -219,6 +231,10 @@ public:
             glassReady = m_glass->HasDrawnFrame() && m_glass->Engine() == GlassEngine::Field;
         }
         m_root.IsVisible(true);
+        if (m_hardware && !glassReady) {
+            m_root.IsVisible(false);
+            return false;
+        }
         // (the plain panel also stands in under any part of the glass the picture does not reach yet)
         if (glassReady && !covered) { m_fill.IsVisible(true); }
         if (!glassReady) {
@@ -316,8 +332,10 @@ private:
             m_gpu.reset();
         }
         if (!m_gpu) {
+            ULONGLONG began = GetTickCount64();
             m_gpu = std::make_unique<Gpu>(compositor);
             m_wallpaper = std::make_unique<WallpaperSource>(*m_gpu);
+            Log(L"Input glass: graphics device made in %llu ms", GetTickCount64() - began);
         }
         m_scale = scale;
         m_root = compositor.CreateContainerVisual();
@@ -331,8 +349,9 @@ private:
         m_root.Children().InsertAtBottom(m_fill);
         m_fillAt = 0;
         m_glass.reset();
+        ULONGLONG madeAt = GetTickCount64();
         Remake(scale, radiusDips);
-        Log(L"Pinyin host: attached native background layer");
+        Log(L"Pinyin host: attached native background layer (glass made in %llu ms)", GetTickCount64() - madeAt);
     }
 
     controls::Grid m_layer{nullptr};
@@ -351,6 +370,7 @@ private:
     RECT m_outer{}, m_inner{}, m_place{};
     float m_scale = 0, m_radius = 0, m_depth = 0;
     bool m_havePicture = false;
+    bool m_hardware = false;
     bool m_textDark = false;  // (the YDesk look: dimmed jelly, white words; set only if the words could not be made white)
     uint32_t m_attachedAt = 0;
     ULONGLONG m_frameAt = 0;
