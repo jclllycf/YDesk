@@ -8,6 +8,7 @@
 using Init_t = HRESULT(WINAPI*)(PCWSTR, DWORD, PCWSTR, PCWSTR, CLSID, PCWSTR);
 static const CLSID CLSID_YdXamlTap = {0x9d7e1b10, 0x3c4a, 0x4e55, {0x8a, 0x61, 0x59, 0x44, 0x65, 0x73, 0x6b, 0x01}};
 static const CLSID CLSID_YDeskShellGlass = {0xe9ae4c3a, 0x6592, 0x48d6, {0x9b,0x84,0xf1,0xc9,0x88,0x17,0xf0,0x50}};
+static const CLSID CLSID_YDeskTrayGlass = {0x9afbf144, 0x3d7f, 0x423d, {0x80,0xd9,0x12,0x52,0x95,0x11,0x67,0x2b}};
 static const CLSID CLSID_YDeskNotification = {0x033e41c5, 0x77ac, 0x41e1, {0x8a,0xbe,0x1a,0x52,0xdc,0x07,0x58,0x31}};
 static bool ShellGlassTarget(DWORD pid, bool tray, bool notification) {
     DWORD targetSession = 0, ownSession = 0;
@@ -140,14 +141,57 @@ static int InjectControlCenter(DWORD pid) {
     return result;
 }
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3 && argc != 4) { wprintf(L"usage: xamldump <pid> <tap dll | --shell-glass | --notification-glass | --tray-glass>\n"); return 2; }
+    if (argc != 3 && argc != 4) { wprintf(L"usage: xamldump <pid> <tap dll | --shell-glass | --notification-glass | --tray-glass | --tray-glass-rescan | --tray-glass-preview> [view count or index]\n"); return 2; }
     DWORD pid = wcstoul(argv[1], nullptr, 10);
     if (!wcscmp(argv[2], L"--control-center")) return LoadControlCenter(pid);
     if (!wcscmp(argv[2], L"--inject-control-center")) return InjectControlCenter(pid);
-    bool tray = !wcscmp(argv[2], L"--tray-glass");
+    bool trayRescan = !wcscmp(argv[2], L"--tray-glass-rescan");
+    bool trayPreview = !wcscmp(argv[2], L"--tray-glass-preview");
+    bool tray = trayRescan || trayPreview || !wcscmp(argv[2], L"--tray-glass");
     bool notification = !wcscmp(argv[2], L"--notification-glass");
     bool shellGlass = tray || notification || !wcscmp(argv[2], L"--shell-glass");
     if (shellGlass && !ShellGlassTarget(pid, tray, notification)) { wprintf(L"Rejected unsupported shell target.\n"); return 2; }
+    if (trayRescan || trayPreview) {
+        // The installed tray adapter already owns the first view. Watch later
+        // views, which can be created only when the hardware indicator opens.
+        wchar_t* end = nullptr;
+        auto view = argc == 4 ? wcstol(argv[3], &end, 10) : 0;
+        if (!end || *end || view < (trayPreview ? 2 : 1) || view > 63) return 2;
+        wchar_t local[MAX_PATH]{};
+        auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, ARRAYSIZE(local));
+        if (!length || length >= ARRAYSIZE(local)) return 2;
+        auto* name = L"ydesk-shell-glass-tap.dll";
+        std::wstring dll = std::wstring(local) + L"\\Programs\\YDesk\\ShellGlass\\" + name;
+        if (ExistingAdapter(pid, dll, name) != 1) { wprintf(L"The installed tray adapter is not active.\n"); return 3; }
+        auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(apartment)) return 1;
+        int result = 1;
+        if (trayPreview) {
+            // Preview the separate hardware view. Never replace the tray's
+            // first diagnostic connection or the installed DLL on disk.
+            wchar_t executable[MAX_PATH]{};
+            auto size = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+            auto* separator = size && size < ARRAYSIZE(executable) ? wcsrchr(executable, L'\\') : nullptr;
+            if (separator) {
+                std::wstring candidate(executable, separator + 1);
+                candidate += L"ydesk-shell-panels-tap.dll";
+                HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                auto initialize = xaml ? reinterpret_cast<Init_t>(GetProcAddress(xaml, "InitializeXamlDiagnosticsEx")) : nullptr;
+                if (initialize && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    wchar_t endpoint[48]{};
+                    swprintf(endpoint, ARRAYSIZE(endpoint), L"VisualDiagConnection%ld", view);
+                    auto hr = initialize(endpoint, pid, L"", candidate.c_str(), CLSID_YDeskTrayGlass, L"YDeskHardwareOsdPreview");
+                    wprintf(L"%ls -> %08X\n", endpoint, static_cast<unsigned>(hr));
+                    result = FAILED(hr) ? 1 : 0;
+                }
+                if (xaml) FreeLibrary(xaml);
+            }
+        } else {
+            result = AttachAllViews(pid, dll, name, CLSID_YDeskTrayGlass, static_cast<int>(view));
+        }
+        CoUninitialize();
+        return result;
+    }
     auto adapterName = notification ? L"ydesk-notification-panels-tap.dll" : L"ydesk-shell-panels-tap.dll";
     auto clsid = notification ? CLSID_YDeskNotification : shellGlass ? CLSID_YDeskShellGlass : CLSID_YdXamlTap;
     std::wstring dll = argv[2];

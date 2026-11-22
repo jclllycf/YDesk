@@ -21,6 +21,9 @@
 
 #include "../../ydesk/src/shell_glass_protocol.h"
 #include "hardware_osd_style.h"
+#ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+#include <MinHook.h>
+#endif
 
 namespace {
 
@@ -288,7 +291,8 @@ struct Session {
     winrt::com_ptr<IVisualTreeService3> service;
     std::shared_ptr<std::atomic_bool> running = std::make_shared<std::atomic_bool>(true);
     std::mutex subscription;
-    bool advised = false;
+    std::atomic_bool advised = false;
+    bool hardwareOnly = false;
 };
 
 void TraceHardware(wchar_t const* event, wchar_t const* indicator) {
@@ -348,6 +352,204 @@ void WatchHardwareOsd(xaml::Controls::Grid const& root, std::shared_ptr<std::ato
     Trace(L"Found hardware OSD root");
 }
 
+HWND HardwareIsland() {
+    HWND window = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND candidate, LPARAM data) -> BOOL {
+        wchar_t name[64]{};
+        if (!GetClassNameW(candidate, name, ARRAYSIZE(name)) ||
+            wcscmp(name, L"XamlExplorerHostIslandWindow") ||
+            !FindWindowExW(candidate, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) return TRUE;
+        *reinterpret_cast<HWND*>(data) = candidate;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&window));
+    return window;
+}
+
+xaml::Controls::Grid HardwareRootInView(xaml::DependencyObject const& start) {
+    namespace osd = ydesk::hardware_osd;
+    if (!start) return nullptr;
+    std::vector<xaml::DependencyObject> pending{start};
+    for (unsigned budget = 320; budget && !pending.empty(); --budget) {
+        auto node = std::move(pending.back());
+        pending.pop_back();
+        if (auto grid = node.try_as<xaml::Controls::Grid>(); osd::HardwareRoot(grid)) return grid;
+        for (int i = xaml::Media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i)
+            pending.push_back(xaml::Media::VisualTreeHelper::GetChild(node, i - 1));
+    }
+    return nullptr;
+}
+
+#ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+// The public PDB for this exact HardwareConfirmator build identifies the
+// two IConfirmatorHostControl methods. Their first argument is IInspectable.
+// This preview leaves the existing shell diagnostics subscription alone.
+using NativeLevel = HRESULT (STDMETHODCALLTYPE*)(::IInspectable*, int);
+NativeLevel originalVolume = nullptr;
+NativeLevel originalBrightness = nullptr;
+std::mutex nativePreviewMutex;
+std::shared_ptr<std::atomic_bool> nativePreviewRunning;
+
+HRESULT ShowNativeLevel(NativeLevel original, ::IInspectable* native, int level, wchar_t const* indicator) noexcept {
+    auto result = original(native, level);
+    try {
+        std::shared_ptr<std::atomic_bool> running;
+        {
+            std::lock_guard lock(nativePreviewMutex);
+            running = nativePreviewRunning;
+        }
+        if (!running || !running->load() || !native) return result;
+        TraceHardware(L"Native entry", indicator);
+        if (FAILED(result)) return result;
+        foundation::IInspectable value{nullptr};
+        winrt::copy_from_abi(value, native);
+        auto control = value.try_as<xaml::FrameworkElement>();
+        if (!control) { TraceHardware(L"No native XAML control for", indicator); return result; }
+        auto grid = control.FindName(ydesk::hardware_osd::kRoot).try_as<xaml::Controls::Grid>();
+        if (!ydesk::hardware_osd::HardwareRoot(grid)) grid = HardwareRootInView(control);
+        if (grid) WatchHardwareOsd(grid, running);
+        else TraceHardware(L"No native background in", indicator);
+    } catch (...) { Trace(L"native hardware callback failed", static_cast<unsigned long>(winrt::to_hresult())); }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE ShowNativeVolume(::IInspectable* control, int level) noexcept {
+    return ShowNativeLevel(originalVolume, control, level, L"volume");
+}
+
+HRESULT STDMETHODCALLTYPE ShowNativeBrightness(::IInspectable* control, int level) noexcept {
+    return ShowNativeLevel(originalBrightness, control, level, L"brightness");
+}
+
+void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running) {
+    namespace osd = ydesk::hardware_osd;
+    HWND controller = nullptr;
+    for (unsigned waited = 0; running->load() && waited < 40 && !controller; ++waited) {
+        controller = FindWindowW(osd::kTrialWindow, nullptr);
+        if (!controller) Sleep(100);
+    }
+    if (!controller || !running->load()) return;
+    DWORD controllerPid = 0;
+    GetWindowThreadProcessId(controller, &controllerPid);
+    if (!controllerPid) return;
+    HMODULE module = GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll");
+    if (!module) return;
+    wchar_t path[MAX_PATH]{}, system[MAX_PATH]{};
+    if (!GetSystemDirectoryW(system, ARRAYSIZE(system)) || !GetModuleFileNameW(module, path, ARRAYSIZE(path)) ||
+        _wcsicmp(path, (std::wstring(system) + L"\\Windows.Internal.HardwareConfirmator.dll").c_str())) return;
+    auto base = reinterpret_cast<unsigned char*>(module);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x1000) return;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    constexpr unsigned char entry[] = {0x48,0x83,0xec,0x28,0x48,0x8d,0x41,0xe8,0x48,0xf7,0xd9,0x48,
+                                       0x1b,0xc9,0x48,0x23,0xc8,0xe8,0x16,0,0,0};
+    auto volume = base + 0x326e0;
+    auto brightness = base + 0x31c60;
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->FileHeader.TimeDateStamp != 0x78346850 || nt->OptionalHeader.SizeOfImage != 0x9a000 ||
+        memcmp(volume, entry, sizeof(entry)) || memcmp(brightness, entry, sizeof(entry))) {
+        Trace(L"hardware confirmator build not matched");
+        return;
+    }
+
+    {
+        std::lock_guard lock(nativePreviewMutex);
+        if (nativePreviewRunning) return;
+        nativePreviewRunning = running;
+    }
+    auto initialized = MH_Initialize();
+    bool ready = (initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED) &&
+        (originalVolume || MH_CreateHook(volume, reinterpret_cast<void*>(&ShowNativeVolume),
+                                         reinterpret_cast<void**>(&originalVolume)) == MH_OK) &&
+        (originalBrightness || MH_CreateHook(brightness, reinterpret_cast<void*>(&ShowNativeBrightness),
+                                             reinterpret_cast<void**>(&originalBrightness)) == MH_OK) &&
+        MH_QueueEnableHook(volume) == MH_OK && MH_QueueEnableHook(brightness) == MH_OK && MH_ApplyQueued() == MH_OK;
+    Trace(ready ? L"native hardware preview ready" : L"native hardware preview hook failed");
+    auto deadline = GetTickCount64() + 175000;
+    while (ready && running->load() && GetTickCount64() < deadline) {
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(controller, &pid) || pid != controllerPid) break;
+        Sleep(50);
+    }
+    running->store(false);
+    if (originalVolume) MH_QueueDisableHook(volume);
+    if (originalBrightness) MH_QueueDisableHook(brightness);
+    if (originalVolume || originalBrightness) Trace(L"native hardware preview detached", MH_ApplyQueued());
+    std::lock_guard lock(nativePreviewMutex);
+    nativePreviewRunning.reset();
+}
+#endif
+
+xaml::Controls::Grid QueryHardwareRoot(IXamlDiagnostics& diagnostics, HWND window, bool trace) {
+    if (auto view = xaml::Window::Current()) {
+        if (auto grid = HardwareRootInView(view.Content())) return grid;
+    }
+    winrt::com_ptr<::IInspectable> layer;
+    auto layerResult = diagnostics.GetUiLayer(layer.put());
+    if (trace) Trace(L"hardware island diagnostic layer", static_cast<unsigned long>(layerResult));
+    if (SUCCEEDED(layerResult) && layer) {
+        foundation::IInspectable value{nullptr};
+        winrt::copy_from_abi(value, layer.get());
+        if (auto node = value.try_as<xaml::UIElement>()) {
+            if (auto root = node.XamlRoot()) {
+                if (auto grid = HardwareRootInView(root.Content())) return grid;
+            }
+        }
+    }
+    RECT client{};
+    if (!GetClientRect(window, &client) || IsRectEmpty(&client)) return nullptr;
+    unsigned count = 0;
+    InstanceHandle* handles = nullptr;
+    auto result = diagnostics.HitTest(client, &count, &handles);
+    std::unique_ptr<InstanceHandle, decltype(&CoTaskMemFree)> storage(handles, CoTaskMemFree);
+    if (trace) Trace(L"hardware island diagnostic hit test", FAILED(result) ? static_cast<unsigned long>(result) : count);
+    if (FAILED(result) || !handles) return nullptr;
+    for (unsigned i = 0; i < std::min(count, 128u); ++i) {
+        winrt::com_ptr<::IInspectable> raw;
+        if (FAILED(diagnostics.GetIInspectableFromHandle(handles[i], raw.put())) || !raw) continue;
+        foundation::IInspectable value{nullptr};
+        winrt::copy_from_abi(value, raw.get());
+        if (auto root = ydesk::hardware_osd::FindRoot(value.try_as<xaml::DependencyObject>())) return root;
+    }
+    return nullptr;
+}
+
+void ObserveHardwareIsland(std::shared_ptr<Session> const& session) {
+    // SetSite runs on the selected island thread. The diagnostic site's
+    // GetDispatcher can return the taskbar's shared dispatcher instead.
+    xaml::DispatcherTimer timer;
+    timer.Interval(std::chrono::milliseconds{110});
+    auto token = std::make_shared<winrt::event_token>();
+    *token = timer.Tick([session, token, observed = HWND{}, seen = HWND{}, wasVisible = false, retryAt = ULONGLONG{}]
+                        (auto const& sender, auto const&) mutable {
+        if (!session->running->load()) {
+            if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) {
+                timer.Stop();
+                timer.Tick(*token);
+            }
+            return;
+        }
+        auto trial = FindWindowW(ydesk::hardware_osd::kTrialWindow, nullptr);
+        auto window = protocol::Value(trial, ydesk::hardware_osd::kTrialMode) ? HardwareIsland() : nullptr;
+        if (!window) { observed = nullptr; seen = nullptr; return; }
+        if (window == observed || !session->advised.load()) return;
+        bool visible = IsWindowVisible(window);
+        bool trace = std::exchange(seen, window) != window || wasVisible != visible;
+        wasVisible = visible;
+        auto now = GetTickCount64();
+        if (!trace && now < retryAt) return;
+        retryAt = now + (visible ? 110 : 600);
+        if (trace) Trace(visible ? L"hardware island shown" : L"hardware island hidden");
+        try {
+            if (auto grid = QueryHardwareRoot(*session->diagnostics, window, trace)) {
+                WatchHardwareOsd(grid, session->running);
+                observed = window;
+            }
+        } catch (...) { if (trace) Trace(L"hardware island query failed", static_cast<unsigned long>(winrt::to_hresult())); }
+    });
+    timer.Start();
+    Trace(L"hardware island observer started");
+}
+
 class Tap final : public IObjectWithSite, public IVisualTreeServiceCallback {
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
@@ -373,6 +575,10 @@ public:
                 next->site.copy_from(site);
                 winrt::check_hresult(site->QueryInterface(__uuidof(IXamlDiagnostics), next->diagnostics.put_void()));
                 winrt::check_hresult(site->QueryInterface(__uuidof(IVisualTreeService3), next->service.put_void()));
+                BSTR data = nullptr;
+                if (SUCCEEDED(next->diagnostics->GetInitializationData(&data)) && data)
+                    next->hardwareOnly = !wcscmp(data, L"YDeskHardwareOsdPreview");
+                SysFreeString(data);
             }
             std::shared_ptr<Session> previous;
             {
@@ -380,6 +586,15 @@ public:
                 previous = std::exchange(m_session, next);
             }
             if (previous) previous->running->store(false);
+            if (next && next->hardwareOnly && m_surface == Surface::TrayOverflow) {
+#ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+                std::thread([next] { RunNativeHardwarePreview(next->running); }).detach();
+                return S_OK;
+#else
+                try { ObserveHardwareIsland(next); }
+                catch (...) { Trace(L"hardware island dispatcher unavailable", static_cast<unsigned long>(winrt::to_hresult())); }
+#endif
+            }
             winrt::com_ptr<Tap> self;
             self.copy_from(this);
             // The subscription itself can dispatch to XAML's UI threads. Return
@@ -453,10 +668,14 @@ public:
             winrt::copy_from_abi(projected, value.get());
             if (hardware) {
                 if (auto node = projected.try_as<xaml::DependencyObject>()) {
-                    if (auto root = ydesk::hardware_osd::FindRoot(node))
+                    // XAML can report the root before its host and slider
+                    // templates are loaded. The watcher checks identity again
+                    // before it acknowledges or changes any properties.
+                    if (auto root = ydesk::hardware_osd::FindNamedRoot(node))
                         WatchHardwareOsd(root, session->running);
                 }
             }
+            if (session->hardwareOnly) return S_OK;
             auto element = projected.try_as<xaml::FrameworkElement>();
             if (!element) return S_OK;
             bool isCard = IsCard(m_surface, element.Name());

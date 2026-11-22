@@ -116,7 +116,7 @@ int wmain(int argc, wchar_t** argv) try {
     auto deadline = live ? 0 : GetTickCount64() + 110000;
     int connected = Attach(hostPid, candidate, window, deadline, path.c_str(), inside, 0);
     if (!connected && !live) return 1;
-    auto scanAt = GetTickCount64() + 2500;
+    auto scanAt = GetTickCount64() + 250;
     UINT_PTR observedSequence = 0;
     while (WaitForSingleObject(host, 0) == WAIT_TIMEOUT && WaitForSingleObject(stopRequest, 0) == WAIT_TIMEOUT &&
            (live || (IsWindow(candidate) && GetTickCount64() < deadline))) {
@@ -128,7 +128,7 @@ int wmain(int argc, wchar_t** argv) try {
         auto observedCandidate = live ? reinterpret_cast<HWND>(protocol::Value(window, protocol::kPinyinCandidateOwner)) : candidate;
         if (live && GetTickCount64() >= scanAt) {  // (also while the candidate bar is observed: Win+H's view is made on its first use, later)
             connected = Attach(hostPid, candidate, window, deadline, path.c_str(), inside, connected);
-            scanAt = GetTickCount64() + 2500;
+            scanAt = GetTickCount64() + 250;  // (a view made on first use, as Win+H's: found within a quarter second)
         }
         auto applied = protocol::Value(observedCandidate, protocol::kPinyinApplied);
         if (applied != observedSequence) {

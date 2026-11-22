@@ -402,7 +402,7 @@ private:
                     if (bmp && bits) {
                         HGDIOBJ old = SelectObject(dc, bmp);
                         SetStretchBltMode(dc, HALFTONE);
-                        StretchBlt(dc, 0, 0, sw, sh, screen, r.left, r.top, w, h, SRCCOPY | CAPTUREBLT);
+                        StretchBlt(dc, 0, 0, sw, sh, screen, r.left, r.top, w, h, SRCCOPY);  // (no CAPTUREBLT: it made the mouse pointer flicker)
                         GdiFlush();
                         SelectObject(dc, old);
                         double sum = 0;

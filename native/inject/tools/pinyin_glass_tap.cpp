@@ -10,6 +10,7 @@
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 
 #include <atomic>
 #include <cmath>
@@ -339,6 +340,8 @@ struct Session {
     // window, so the glass cannot be drawn for it; its acrylic becomes the dark translucent panel colour (corners are its own), its words
     // white, its button left as it is (light, with dark words).
     media::Brush tipBrushHolder{nullptr};
+    media::Animation::Storyboard tipTail{nullptr};  // the tip's small triangle (TailPolygon) takes the same colour
+    winrt::weak_ref<xaml::DependencyObject> tipTailNode;
     ydesk::pinyin::BackgroundPair tipBackgrounds;
     winrt::weak_ref<xaml::FrameworkElement> tipRoot;
 
@@ -371,11 +374,42 @@ struct Session {
         }
         if (!root) {
             if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
+        if (tipTail) { try { tipTail.Stop(); } catch (...) {} tipTail = nullptr; tipTailNode = {}; }
+            if (tipTail) { try { tipTail.Stop(); } catch (...) {} tipTail = nullptr; tipTailNode = {}; }
             return;
         }
         if (tipBackgrounds.Active() && (tipRoot.get() != root || !tipBackgrounds.Applied({root}))) tipBackgrounds.Stop();
         if (!tipBackgrounds.Active()) {
-            if (tipBackgrounds.Start({root}, winrt::Windows::UI::Color{0xD2, 0x58, 0x58, 0x58})) tipRoot = winrt::make_weak(root);
+            if (tipBackgrounds.Start({root}, winrt::Windows::UI::Color{0xB4, 0x7C, 0x7C, 0x7C})) tipRoot = winrt::make_weak(root);
+        }
+        // The triangle under the tip: a Polygon named TailPolygon, filled white by the template; its Fill is taken over by an animation.
+        {
+            xaml::DependencyObject tail{nullptr};
+            std::vector<xaml::DependencyObject> pending{container ? container : root};
+            for (unsigned budget = 80; budget && !pending.empty() && !tail; --budget) {
+                auto node = std::move(pending.back());
+                pending.pop_back();
+                if (auto shape = node.try_as<xaml::Shapes::Polygon>(); shape && shape.Name() == L"TailPolygon") { tail = shape; break; }
+                for (int i = media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i) pending.push_back(media::VisualTreeHelper::GetChild(node, i - 1));
+            }
+            if (tail && (!tipTail || tipTailNode.get() != tail)) {
+                try {
+                    if (tipTail) tipTail.Stop();
+                    media::Animation::ObjectAnimationUsingKeyFrames track;
+                    media::Animation::DiscreteObjectKeyFrame key;
+                    key.KeyTime(media::Animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
+                    key.Value(media::SolidColorBrush(winrt::Windows::UI::Color{0xB4, 0x7C, 0x7C, 0x7C}));
+                    track.KeyFrames().Append(key);
+                    media::Animation::Storyboard::SetTarget(track, tail);
+                    media::Animation::Storyboard::SetTargetProperty(track, L"Fill");
+                    media::Animation::Storyboard board;
+                    board.Children().Append(track);
+                    board.Begin();
+                    board.SeekAlignedToLastTick(std::chrono::milliseconds(0));
+                    tipTail = board;
+                    tipTailNode = winrt::make_weak(tail);
+                } catch (...) {}
+            }
         }
         WhitenScope(container ? container : root, true);
     }

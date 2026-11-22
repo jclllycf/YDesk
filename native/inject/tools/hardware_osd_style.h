@@ -22,36 +22,33 @@ inline bool HardwareRoot(controls::Grid const& grid) {
     if (!grid || grid.Name() != kRoot) return false;
     bool canvas = false;
     auto parent = media::VisualTreeHelper::GetParent(grid);
-    for (unsigned depth = 0; parent && depth < 6; ++depth) {
+    for (unsigned depth = 0; parent && depth < 10; ++depth) {
+        if (winrt::get_class_name(parent) == L"HWConfirmatorUI.ConfirmatorHostControl") return true;
         if (auto element = parent.try_as<xaml::FrameworkElement>())
             canvas |= element.Name() == L"ConfirmatorFrameCanvas" && !!element.try_as<controls::Canvas>();
-        if (canvas && winrt::get_class_name(parent) == L"HWConfirmatorUI.ConfirmatorHostControl") return true;
         parent = media::VisualTreeHelper::GetParent(parent);
     }
     if (!canvas) return false;
     // Some XAML islands expose the host as its base UserControl. A named
     // canvas and both native level sliders still identify the same template.
-    bool volume = false, brightness = false;
-    for (auto const& child : grid.Children()) {
-        auto item = child.try_as<controls::Grid>();
-        if (!item) continue;
-        if (item.Name() == L"VolumeConfirmator")
-            volume = !!item.FindName(L"volumeSlider").try_as<controls::Slider>();
-        if (item.Name() == L"BrightnessConfirmator")
-            brightness = !!item.FindName(L"brightnessSlider").try_as<controls::Slider>();
-    }
-    return volume && brightness;
+    auto volume = grid.FindName(L"VolumeConfirmator").try_as<controls::Grid>();
+    auto brightness = grid.FindName(L"BrightnessConfirmator").try_as<controls::Grid>();
+    return volume && brightness && volume.FindName(L"volumeSlider").try_as<controls::Slider>() &&
+           brightness.FindName(L"brightnessSlider").try_as<controls::Slider>();
 }
 
-inline controls::Grid FindRoot(xaml::DependencyObject node) {
-    // Diagnostics can report the slider or its template before it reports
-    // the named root. Resolve identity from the actual XAML objects.
+inline controls::Grid FindNamedRoot(xaml::DependencyObject node) {
     for (unsigned depth = 0; node && depth < 18; ++depth) {
         auto grid = node.try_as<controls::Grid>();
-        if (HardwareRoot(grid)) return grid;
+        if (grid && grid.Name() == kRoot) return grid;
         node = media::VisualTreeHelper::GetParent(node);
     }
     return nullptr;
+}
+
+inline controls::Grid FindRoot(xaml::DependencyObject const& node) {
+    auto root = FindNamedRoot(node);
+    return HardwareRoot(root) ? root : nullptr;
 }
 
 inline wchar_t const* VisibleIndicator(controls::Grid const& grid) {
@@ -92,12 +89,12 @@ inline media::Brush BodyBrush(media::Brush const& original, bool light) {
         acrylic.AlwaysUseFallback(nativeAcrylic.AlwaysUseFallback());
         acrylic.TintColor(light ? winrt::Windows::UI::Color{255, 236, 242, 255}
                                 : winrt::Windows::UI::Color{255, 20, 23, 31});
-        acrylic.TintOpacity(light ? 0.13 : 0.24);
-        acrylic.TintLuminosityOpacity(light ? 0.22 : 0.31);
+        acrylic.TintOpacity(light ? 0.08 : 0.17);
+        acrylic.TintLuminosityOpacity(light ? 0.12 : 0.20);
         return acrylic;
     }
-    return light ? Gradient({0x80,246,249,255}, {0x68,224,230,241})
-                 : Gradient({0x92,35,39,49}, {0x7c,17,19,26});
+    return light ? Gradient({0x48,246,249,255}, {0x30,224,230,241})
+                 : Gradient({0x64,35,39,49}, {0x48,17,19,26});
 }
 
 inline void Override(animation::Storyboard const& storyboard, controls::Grid const& grid, wchar_t const* property,
@@ -173,6 +170,7 @@ struct Style {
         Override(next, grid, L"CornerRadius", winrt::box_value(xaml::CornerRadius{radius,radius,radius,radius}));
         storyboard = next;
         next.Begin();
+        next.SeekAlignedToLastTick(std::chrono::milliseconds{0});
     }
 };
 
