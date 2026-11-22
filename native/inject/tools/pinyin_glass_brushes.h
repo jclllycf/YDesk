@@ -22,14 +22,14 @@ public:
         return nullptr;
     }
 
-    bool Start(std::vector<xaml::FrameworkElement> const& targets) {
+    bool Start(std::vector<xaml::FrameworkElement> const& targets, winrt::Windows::UI::Color colour = {0, 0, 0, 0}) {
         if (m_storyboard) return true;
         if (targets.empty()) return false;
         for (auto const& target : targets) {
             auto brush = BackgroundOf(target);
             if (!brush || (!brush.try_as<media::AcrylicBrush>() && !brush.try_as<media::SolidColorBrush>())) return false;
         }
-        m_clear = media::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0});
+        m_clear = media::SolidColorBrush(colour);
         animation::Storyboard storyboard;
         for (auto const& target : targets) Append(storyboard, target);
         m_storyboard = storyboard;

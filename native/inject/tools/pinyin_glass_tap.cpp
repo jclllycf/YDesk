@@ -331,11 +331,63 @@ struct Session {
         nextWhiten = now;  // (every pass: new text must not show in its own dark colour even for a frame)
         auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>();
         if (!scope) return;
+        WhitenScope(scope, false);
+        StyleTip();
+    }
+
+    // The tip beside the voice typing bar (and the candidate panel's own): a Microsoft TeachingTip in a popup of its own, outside the bar's
+    // window, so the glass cannot be drawn for it; its acrylic becomes the dark translucent panel colour (corners are its own), its words
+    // white, its button left as it is (light, with dark words).
+    media::Brush tipBrushHolder{nullptr};
+    ydesk::pinyin::BackgroundPair tipBackgrounds;
+    winrt::weak_ref<xaml::FrameworkElement> tipRoot;
+
+    void StyleTip() {
+        xaml::FrameworkElement root{nullptr}, container{nullptr};
+        for (auto const& weak : roots) {
+            auto view = weak.get();
+            if (!view) continue;
+            auto xamlRoot = view.XamlRoot();
+            if (!xamlRoot) continue;
+            for (auto const& popup : media::VisualTreeHelper::GetOpenPopupsForXamlRoot(xamlRoot)) {
+                auto child = popup.Child();
+                if (!child) continue;
+                std::vector<xaml::DependencyObject> pending{child};
+                for (unsigned budget = 120; budget && !pending.empty() && !root; --budget) {
+                    auto node = std::move(pending.back());
+                    pending.pop_back();
+                    if (auto grid = node.try_as<controls::Grid>(); grid && grid.Name() == L"ContentRootGrid" && grid.Visibility() == xaml::Visibility::Visible) {
+                        auto brush = grid.Background();
+                        if (brush && (brush.try_as<media::AcrylicBrush>() || brush.try_as<media::SolidColorBrush>())) {
+                            root = grid;
+                            container = media::VisualTreeHelper::GetParent(grid).try_as<xaml::FrameworkElement>();
+                            break;
+                        }
+                    }
+                    for (int i = media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i) pending.push_back(media::VisualTreeHelper::GetChild(node, i - 1));
+                }
+            }
+            if (root) break;
+        }
+        if (!root) {
+            if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
+            return;
+        }
+        if (tipBackgrounds.Active() && (tipRoot.get() != root || !tipBackgrounds.Applied({root}))) tipBackgrounds.Stop();
+        if (!tipBackgrounds.Active()) {
+            if (tipBackgrounds.Start({root}, winrt::Windows::UI::Color{0xD2, 0x58, 0x58, 0x58})) tipRoot = winrt::make_weak(root);
+        }
+        WhitenScope(container ? container : root, true);
+    }
+
+    // White for every text and icon under `scope` (a Button's own words are left, when asked: they sit on a light button).
+    void WhitenScope(xaml::FrameworkElement const& scope, bool skipButtons) {
         if (!white) white = media::SolidColorBrush(winrt::Windows::UI::Color{0xF2, 255, 255, 255});
         std::vector<xaml::DependencyObject> pending{scope};
         for (unsigned budget = 360; budget && !pending.empty(); --budget) {
             auto node = std::move(pending.back());
             pending.pop_back();
+            if (skipButtons && node.try_as<controls::Button>()) continue;
             if (auto text = node.try_as<controls::TextBlock>()) {
                 if (text.Foreground() != white) Colour(node, text.Foreground() != white, false, [&] { text.Foreground(white); return text.Foreground() == white; });
             } else if (auto icon = node.try_as<controls::FontIcon>()) {
@@ -402,6 +454,7 @@ struct Session {
     }
 
     void Restore() {
+        if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
         if (backgrounds.Active() || !whitened.empty()) ydesk::Log(L"Input glass: native look restored");
         if (backgrounds.Active()) RemovePropW(candidate, protocol::kPinyinApplied);
         backgrounds.Stop();
