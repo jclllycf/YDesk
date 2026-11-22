@@ -181,6 +181,16 @@ Pair FindInView(xaml::UIElement const& root, unsigned& remaining) {
 // Report background-bearing XAML nodes for the other input panels without
 // reading editable content, UIA names, or clipboard data.
 void InspectInputPanel(xaml::UIElement const& root) {
+    // With %TEMP%ydesk-input-dump.on present, every visible element of the view is listed (a panel whose tree is not known yet: the tip
+    // beside Win+H); otherwise only the known input pages, as before.
+    static bool dumpAll = false;
+    static ULONGLONG checkedAt = 0;
+    if (GetTickCount64() - checkedAt > 1000) {
+        checkedAt = GetTickCount64();
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, temp);
+        dumpAll = GetFileAttributesW((std::wstring(temp) + L"ydesk-input-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
     struct Item { xaml::DependencyObject node; unsigned depth; bool panel; };
     std::vector<Item> pending{{root, 0, false}};
     if (auto xamlRoot = root.XamlRoot()) {
@@ -200,7 +210,7 @@ void InspectInputPanel(xaml::UIElement const& root) {
                          className.ends_with(L".ExpressiveSuggestionUIPage") ||
                          className.ends_with(L".SuggestionUIContainer") ||
                          className.ends_with(L".DictationControlPage");
-            item.panel |= entry;
+            item.panel |= entry || dumpAll;
             if (item.panel && view.ActualWidth() > 6 && view.ActualHeight() > 6) {
                 media::Brush brush{nullptr};
                 if (auto border = view.try_as<controls::Border>()) brush = border.Background();
@@ -215,7 +225,7 @@ void InspectInputPanel(xaml::UIElement const& root) {
                     swprintf(line, ARRAYSIZE(line), L"  %u %ls [%ls] %.0fx%.0f %ls alpha=%u\n", item.depth, type.c_str(),
                              name.c_str(), view.ActualWidth(), view.ActualHeight(),
                              brush ? winrt::get_class_name(brush).c_str() : L"", alpha);
-                    if (report.size() + wcslen(line) < 2800) report += line;
+                    if (report.size() + wcslen(line) < (dumpAll ? 14000u : 2800u)) report += line;
                 }
             }
         }
@@ -317,33 +327,6 @@ struct Session {
 
     void Whiten(Pair const& pair) {
         auto now = GetTickCount64();
-        static ULONGLONG nextDump = 0;
-        if (now >= nextDump && pair.outer) {
-            nextDump = now + 2500;
-            if (auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>()) {
-                std::vector<std::pair<xaml::DependencyObject, std::wstring>> pending{{scope, L""}};
-                int shown = 0;
-                for (unsigned budget = 360; budget && !pending.empty() && shown < 40; --budget) {
-                    auto [node, path] = pending.back();
-                    pending.pop_back();
-                    auto fe = node.try_as<xaml::FrameworkElement>();
-                    std::wstring name = fe ? std::wstring(fe.Name()) : L"";
-                    std::wstring here = path + L"/" + (name.empty() ? L"_" : name);
-                    if (auto text = node.try_as<controls::TextBlock>()) {
-                        if (text.ActualWidth() > 4) {
-                            auto brush = text.Foreground().try_as<media::SolidColorBrush>();
-                            auto c = brush ? brush.Color() : winrt::Windows::UI::Color{};
-                            ydesk::Log(L"Input glass: text %ls fg=%02X%02X%02X%02X %ls op=%.2f", here.c_str(), c.A, c.R, c.G, c.B, text.Foreground() == white ? L"WHITE" : L"other", text.Opacity());
-                            ++shown;
-                        }
-                    } else if (!fe) {
-                    } else if (auto ctl = node.try_as<controls::ContentPresenter>()) {
-                        ydesk::Log(L"Input glass: presenter %ls", here.c_str());
-                    }
-                    for (int i = media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i) pending.push_back({media::VisualTreeHelper::GetChild(node, i - 1), here});
-                }
-            }
-        }
         if (now < nextWhiten || !pair.outer) return;
         nextWhiten = now;  // (every pass: new text must not show in its own dark colour even for a frame)
         auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>();

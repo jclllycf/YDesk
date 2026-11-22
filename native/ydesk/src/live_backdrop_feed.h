@@ -212,7 +212,12 @@ private:
             m_behind->Update(panel, strip, 6, true);
         }
         if (now - m_lastPublish >= 500) m_dirty = true;  // (a heartbeat: a reader that has just attached finds a current picture, not an old one)
-        if (!m_dirty || m_behind->Ready() < m_behind->Count()) return;
+        // A picture waits for the windows behind to have a frame of their own, but only so long: a window that cannot be captured (or is slow to
+        // start) must not leave the glass without any picture (the plain panel stood in, flat grey, for as long as such a window was behind).
+        bool ready = m_behind->Ready() >= m_behind->Count();
+        if (!ready) { if (!m_waitSince) m_waitSince = now; }
+        else m_waitSince = 0;
+        if (!m_dirty || (!ready && now - m_waitSince < 120)) return;
         if (!Target(w, h)) return;
         auto* dc = m_gpu.Dc();
         // (the shared context keeps whatever scale and offset its last user set: plain screen pixels here, put back after)
@@ -261,6 +266,7 @@ private:
         }
         m_gpu.Context()->Unmap(m_staging.get(), 0);
         m_dirty = false;
+        m_waitSince = 0;
         m_lastPublish = now;
         if (!m_published++) m_firstAt = now;
     }
@@ -304,7 +310,7 @@ private:
     winrt::com_ptr<ID2D1Bitmap1> m_target;
     int m_w = 0, m_h = 0;
     bool m_open = false, m_dirty = false;
-    ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0, m_lastPublish = 0;
+    ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0, m_lastPublish = 0, m_waitSince = 0;
     unsigned m_published = 0;
     static inline std::vector<LiveBackdropFeed*> s_all;
 };

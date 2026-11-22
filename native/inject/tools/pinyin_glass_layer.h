@@ -178,6 +178,10 @@ public:
         // Covered: the picture lies under the whole panel (a margin of a few pixels for the shadow and the bent edge).
         RECT need = outer;
         InflateRect(&need, 4, 4);
+        {  // (what lies off the screen needs no picture: a panel at the screen's edge was never "covered")
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST), &mi)) IntersectRect(&need, &need, &mi.rcMonitor);
+        }
         RECT within{};
         bool covered = m_havePicture && IntersectRect(&within, &need, &m_place) && EqualRect(&within, &need);
 
