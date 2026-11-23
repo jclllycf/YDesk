@@ -308,6 +308,30 @@ struct Session {
     ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
     UINT_PTR failedSequence = 0;
     HRESULT lastError = S_OK;
+    HWND styledFrame = nullptr;  // the panel's framed window, while its own border and shadow are off
+
+    // The panel sits in a framed window (ApplicationFrameWindow) whose DWM border and shadow follow the window's small square-ish corner:
+    // outside the glass's larger corner they show as a box with shadows. With the glass on, the frame draws neither (put back after).
+    void StyleFrame(HWND frame) {
+        if (!frame || frame == styledFrame) return;
+        UnstyleFrame();
+        DWORD none = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+        DWORD policy = 1;         // DWMNCRP_DISABLED: no non-client drawing, so no frame shadow
+        HRESULT border = DwmSetWindowAttribute(frame, 34 /*DWMWA_BORDER_COLOR*/, &none, sizeof(none));
+        HRESULT shadow = DwmSetWindowAttribute(frame, 2 /*DWMWA_NCRENDERING_POLICY*/, &policy, sizeof(policy));
+        ydesk::Log(L"Input glass: frame %p border off %08X, shadow off %08X", frame, static_cast<unsigned>(border), static_cast<unsigned>(shadow));
+        styledFrame = frame;
+    }
+    void UnstyleFrame() {
+        if (!styledFrame) return;
+        if (IsWindow(styledFrame)) {
+            DWORD normal = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
+            DWORD policy = 0;           // DWMNCRP_USEWINDOWSTYLE
+            DwmSetWindowAttribute(styledFrame, 34, &normal, sizeof(normal));
+            DwmSetWindowAttribute(styledFrame, 2, &policy, sizeof(policy));
+        }
+        styledFrame = nullptr;
+    }
     bool renderInside = false;
     bool timerStarted = false;
     std::atomic_bool reportedMissingFrame = false;
@@ -488,6 +512,7 @@ struct Session {
     }
 
     void Restore() {
+        UnstyleFrame();
         if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
         if (backgrounds.Active() || !whitened.empty()) ydesk::Log(L"Input glass: native look restored");
         if (backgrounds.Active()) RemovePropW(candidate, protocol::kPinyinApplied);
@@ -588,7 +613,7 @@ struct Session {
             bool instant = readyAt && now - readyAt < 400;
             ready = layer->Draw(parent, outer, pair.expressive ? outer : inside,
                                 static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, radius, instant);
-            if (ready) Whiten(pair);
+            if (ready) { Whiten(pair); StyleFrame(frame); }
         } else {
             ready = protocol::Presented(receiver, candidate, published.sequence, true);
         }
