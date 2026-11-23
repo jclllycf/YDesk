@@ -581,10 +581,10 @@ struct Session {
             OffsetRect(&outer, client.left, client.top);
             OffsetRect(&inside, client.left, client.top);
             auto parent = pair.expressive ? pair.outer.as<controls::Grid>() : pair.inner;
-            float radius = 12.0f;
-            if (auto border = pair.outer.try_as<controls::Border>()) radius = static_cast<float>(border.CornerRadius().TopLeft);
-            else if (auto grid = pair.outer.try_as<controls::Grid>()) radius = static_cast<float>(grid.CornerRadius().TopLeft);
-            if (radius < 4.0f || radius > 40.0f) radius = 12.0f;
+            // The one YDesk corner (Start, the menus and the status panels are 30 dips): a tall panel takes 30; the candidate bar, 37 dips
+            // high, the most a bar can show of it without turning into a pill (16). In between, in proportion to the height.
+            float heightDips = static_cast<float>(outer.bottom - outer.top) / static_cast<float>(pair.inner.XamlRoot().RasterizationScale());
+            float radius = std::clamp(heightDips * 0.43f, 16.0f, 30.0f);
             bool instant = readyAt && now - readyAt < 400;
             ready = layer->Draw(parent, outer, pair.expressive ? outer : inside,
                                 static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, radius, instant);

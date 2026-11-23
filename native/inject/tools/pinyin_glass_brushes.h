@@ -31,7 +31,20 @@ public:
         }
         m_clear = media::SolidColorBrush(colour);
         animation::Storyboard storyboard;
-        for (auto const& target : targets) Append(storyboard, target);
+        for (auto const& target : targets) {
+            Append(storyboard, target);
+            // The native panel's own hairline (a light stroke at its small corner radius) would show outside the larger corners of the glass.
+            if (target.try_as<controls::Border>() || target.try_as<controls::Grid>()) {
+                animation::ObjectAnimationUsingKeyFrames stroke;
+                animation::DiscreteObjectKeyFrame none;
+                none.KeyTime(animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
+                none.Value(media::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0}));
+                stroke.KeyFrames().Append(none);
+                animation::Storyboard::SetTarget(stroke, target);
+                animation::Storyboard::SetTargetProperty(stroke, L"BorderBrush");
+                storyboard.Children().Append(stroke);
+            }
+        }
         m_storyboard = storyboard;
         storyboard.Begin();
         storyboard.SeekAlignedToLastTick(std::chrono::milliseconds(0));  // (the cleared backgrounds apply in this very frame)
