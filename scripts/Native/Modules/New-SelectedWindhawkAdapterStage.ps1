@@ -11,8 +11,9 @@ $bundle=Get-WorkspaceModuleOutput $BundleDirectory
 $out=Get-WorkspaceModuleOutput $OutputDirectory
 if(Test-Path -LiteralPath $out){throw 'Adapter stage must be new'}
 $snapshot=Get-Content -LiteralPath (Join-Path $bundle 'bundle.json') -Raw|ConvertFrom-Json
-$modules=@($snapshot.modules|Where-Object provider -eq 'Windhawk')
-if($modules.Count -ne 6){throw 'Expected the six previously audited requested/active modules'}
+$catalog=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'runtime-catalog.json') -Raw | ConvertFrom-Json
+$modules=@($snapshot.modules | Where-Object { $_.provider -eq 'Windhawk' -and $_.id -notin $catalog.windhawk.retired })
+if(!$modules.Count){throw 'No remaining adapters found in the audited bundle'}
 $known=@{};foreach($file in $snapshot.files){$known[$file.path]=$file}
 New-Item -ItemType Directory -Path $out|Out-Null
 $records=[Collections.Generic.List[object]]::new()
@@ -64,7 +65,7 @@ foreach($record in $records|Where-Object {$_.path -like 'runtime/x64/*' -and $_.
 $features=@(foreach($module in $modules){
     [pscustomobject]@{id=$module.id;runtime=('runtime/x64/'+[IO.Path]::GetFileName($module.entry));source=('source/mods/'+[IO.Path]::GetFileName($module.source));
         defaultEnabled=$false;optional=$true;settingsOwner='YDesk';
-        category=$(if($module.id -in 'chrome-wheel-scroll-tabs','explorer-details-better-file-sizes'){'productivity'}else{'existing-compatibility'});
+        category='existing-compatibility';
         runtimeOwner='bundled-upstream-engine';integrationState='pending-relocation-and-control-validation';enableAllowed=$false}
 })
 $manifest=[ordered]@{schema=1;purpose='Selected optional YDesk adapter preparation';architecture='x64';engineVersion='1.7.3';

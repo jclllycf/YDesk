@@ -34,7 +34,8 @@ void YDeskModInit();  // (Win+N at the top: glass.cpp)
 const Theme g_themeYDesk = {{
     // No panel behind the controls (macOS 26): the cards and their inner backgrounds are clear.
     ThemeTargetStyles{L"Grid#ControlCenterRegion", {
-        L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
+        L"Background:=<SolidColorBrush Color=\"#B026262A\"/>",
+        L"CornerRadius=26",
         L"BorderThickness=0",
         L"Shadow:="}},
     ThemeTargetStyles{L"Border#RootGridBorder", {
@@ -44,9 +45,13 @@ const Theme g_themeYDesk = {{
         L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
         L"BorderThickness=0"}},
     ThemeTargetStyles{L"ControlCenter.MediaTransportControls#MediaTransportControls > Grid#MediaTransportControlsRegion", {
-        L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
+        L"Background:=<SolidColorBrush Color=\"#B026262A\"/>",
         L"BorderThickness=0",
         L"CornerRadius=26",
+        L"Shadow:="}},
+    ThemeTargetStyles{L"Grid#MediaTransportControlsRegion > Grid#MediaTransportControlsRoot", {
+        L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
+        L"BorderThickness=0",
         L"Shadow:="}},
     ThemeTargetStyles{L"Windows.UI.Xaml.Controls.Grid[AutomationProperties.LocalizedLandmarkType = Footer]", {
         L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
@@ -56,11 +61,11 @@ const Theme g_themeYDesk = {{
         L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
         L"Shadow:="}},
     ThemeTargetStyles{L"QuickActions.ControlCenter.AccessibleWindow#PageWindow > ContentPresenter > Grid#FullScreenPageRoot", {
-        L"Background:=<SolidColorBrush Color=\"#14000000\"/>",  // page glass now has weak ownership and posted teardown
+        L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
         L"CornerRadius=26",
         L"Shadow:="}},
     ThemeTargetStyles{L"Windows.UI.Xaml.Controls.Grid#FullScreenPageRoot", {  // (the same, wherever the page is hosted)
-        L"Background:=<SolidColorBrush Color=\"#14000000\"/>",
+        L"Background:=<SolidColorBrush Color=\"Transparent\"/>",
         L"CornerRadius=26"}},
     ThemeTargetStyles{L"NetworkUX.View.SettingsListViewItem > Windows.UI.Xaml.Controls.Primitives.ListViewItemPresenter#Root", {
         L"CornerRadius=14"}},

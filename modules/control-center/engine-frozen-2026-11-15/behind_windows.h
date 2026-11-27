@@ -21,7 +21,8 @@ namespace ydesk {
 
 class BehindWindows {
 public:
-    explicit BehindWindows(Gpu const& gpu) : m_gpu(gpu) {}
+    explicit BehindWindows(Gpu const& gpu, bool skipNotificationLayers = false)
+        : m_gpu(gpu), m_skipNotificationLayers(skipNotificationLayers) {}
     ~BehindWindows() {
         for (auto& c : m_captures) Close(*c);
     }
@@ -34,11 +35,16 @@ public:
     // the owning UI thread; closing WGC sessions here could block that thread.
     void SetSuspended(bool suspended) { m_suspended = suspended; }
 
+    void SetOpeningSnapshot(winrt::com_ptr<ID2D1Bitmap1> const& bitmap, POINT origin = {}) {
+        m_openingSnapshot = bitmap;
+        m_snapshotOrigin = origin;
+    }
+
     // Finds the windows under `band` (screen px) that are below `above` in
     // z-order, and keeps exactly those captured. `above` null: from the top
     // (a panel in a band above every desktop window, e.g. Windows' Quick
     // Settings, whose own window the window list does not show).
-    void Update(HWND above, RECT band) {
+    void Update(HWND above, RECT band, bool cachedOnly = false) {
         // Never inside itself: starting or closing a capture can wait, and the
         // thread handles messages meanwhile; a second pass would then change
         // the captures under the first.
@@ -55,11 +61,12 @@ public:
         EnumWindows(&BehindWindows::Collect, reinterpret_cast<LPARAM>(&stack));
         auto below = above ? std::find(stack.begin(), stack.end(), above) : stack.begin();
         if (above && below != stack.end()) ++below;
+        else if (above) below = stack.begin();  // the shell's overlay can be outside EnumWindows
         std::vector<std::pair<HWND, RECT>> found;  // front to back
         for (; below != stack.end() && found.size() < kMaxWindows; ++below) {
             HWND h = *below;
             RECT r{}, overlap{};
-            if (!Counts(h) || !GetWindowRect(h, &r) || !IntersectRect(&overlap, &r, &band)) continue;
+            if (!Counts(h, m_skipNotificationLayers) || !GetWindowRect(h, &r) || !IntersectRect(&overlap, &r, &band)) continue;
             DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r));  // without the invisible resize borders
             if (!IntersectRect(&overlap, &r, &band)) continue;
             found.push_back({h, r});
@@ -73,7 +80,10 @@ public:
         for (auto const& [h, r] : found) {
             auto it = std::find_if(m_captures.begin(), m_captures.end(), [&](auto const& c) { return c->hwnd == h; });
             if (it == m_captures.end()) {
-                m_captures.push_back(Open(h, r));
+                auto capture = std::make_unique<Capture>();
+                capture->hwnd = h;
+                capture->id = ++m_nextId;
+                m_captures.push_back(std::move(capture));
                 it = std::prev(m_captures.end());
                 changed = true;
             }
@@ -85,9 +95,15 @@ public:
         }
         if (order != m_order) changed = true;
         m_order = std::move(order);
+        // Publish the draw list before StartCapture can deliver a first frame.
+        // Starting a WGC session can block, so start at most one per refresh.
+        if (!cachedOnly) {
+            auto next = std::ranges::find_if(m_order, [](auto const* capture) { return !capture->attempted; });
+            if (next != m_order.end()) Start(**next);
+        }
         // A window that left the band keeps its capture a little while, so a
         // window sliding in and out (or animating) does not restart it.
-        for (auto it = m_captures.begin(); it != m_captures.end();) {
+        for (auto it = m_captures.begin(); !cachedOnly && it != m_captures.end();) {
             if (now - (*it)->lastSeen > std::chrono::seconds(3)) {
                 Busy closing(L"behind windows: closing a window capture");
                 Close(**it);
@@ -102,6 +118,9 @@ public:
     // For diagnostics: windows under the band now, and how many of them have a picture yet.
     size_t Count() const { return m_order.size(); }
     size_t Ready() const { return static_cast<size_t>(std::count_if(m_order.begin(), m_order.end(), [](Capture const* c) { return c->bitmap != nullptr; })); }
+    bool HasUnstarted() const {
+        return std::any_of(m_order.begin(), m_order.end(), [](auto const* capture) { return !capture->attempted; });
+    }
 
     // Nothing is behind any more (the panel closed): every capture stopped now.
     void Clear() {
@@ -118,11 +137,23 @@ public:
             if (c.bitmap) {
                 dc->DrawBitmap(c.bitmap.get(), dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR,
                                D2D1::RectF(0, 0, static_cast<float>(c.width), static_cast<float>(c.height)));
-            } else if (c.failed) {
-                // Windows refuses to capture some windows (elevated ones): a plain light pane.
+            } else {
+                // A visible window still covers the wallpaper while its first frame is pending.
                 winrt::com_ptr<ID2D1SolidColorBrush> pane;
                 dc->CreateSolidColorBrush(D2D1::ColorF(0.94f, 0.95f, 0.96f, 1.0f), pane.put());
                 dc->FillRectangle(dest, pane.get());
+                if (m_openingSnapshot) {
+                    auto size = m_openingSnapshot->GetPixelSize();
+                    RECT bounds{m_snapshotOrigin.x, m_snapshotOrigin.y,
+                                m_snapshotOrigin.x + static_cast<LONG>(size.width), m_snapshotOrigin.y + static_cast<LONG>(size.height)};
+                    RECT clip{};
+                    if (IntersectRect(&clip, &bounds, &c.bounds)) {
+                        dc->DrawBitmap(m_openingSnapshot.get(), D2D1::RectF(clip.left - originX, clip.top - originY,
+                                       clip.right - originX, clip.bottom - originY), 1.0f, D2D1_INTERPOLATION_MODE_LINEAR,
+                                       D2D1::RectF(clip.left - bounds.left, clip.top - bounds.top,
+                                                   clip.right - bounds.left, clip.bottom - bounds.top));
+                    }
+                }
             }
         }
     }
@@ -152,12 +183,12 @@ private:
         winrt::com_ptr<ID2D1Bitmap1> bitmap;
         int width = 0, height = 0;
         winrt::Windows::Graphics::SizeInt32 poolSize{};
-        bool failed = false;
+        bool attempted = false;
     };
 
     // Ordinary visible windows; not the desktop, the (hidden) taskbar, our own
     // windows, click-through overlays, or windows on other virtual desktops.
-    static bool Counts(HWND h) {
+    static bool Counts(HWND h, bool skipNotificationLayers) {
         if (!IsWindowVisible(h) || IsIconic(h)) return false;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
@@ -167,16 +198,22 @@ private:
         if (pid == GetCurrentProcessId()) return false;
         wchar_t cls[64]{};
         GetClassNameW(h, cls, 64);
+        if (skipNotificationLayers && wcscmp(cls, L"YDeskNotificationGlass") == 0) return false;
+        if (skipNotificationLayers && wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+            wchar_t title[64]{};
+            GetWindowTextW(h, title, 64);
+            if (wcscmp(title, L"Notification Center") == 0 || wcscmp(title, L"通知中心") == 0) return false;
+        }
         return wcscmp(cls, L"Progman") != 0 && wcscmp(cls, L"WorkerW") != 0 && wcscmp(cls, L"Shell_TrayWnd") != 0 &&
                wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0;
     }
 
-    std::unique_ptr<Capture> Open(HWND h, RECT r) {
+    void Start(Capture& capture) {
         Busy busy(L"behind windows: starting a window capture");
-        auto c = std::make_unique<Capture>();
-        c->hwnd = h;
-        c->id = ++m_nextId;
-        c->bounds = r;
+        auto* c = &capture;
+        c->attempted = true;
+        HWND h = c->hwnd;
+        RECT r = c->bounds;
         ULONGLONG startedAt = GetTickCount64();
         struct SlowOpen {
             ULONGLONG began;
@@ -213,10 +250,8 @@ private:
             Trace(L"behind: capturing %ls [%d,%d %dx%d]", h, r);
         } catch (winrt::hresult_error const& e) {
             Close(*c);
-            c->failed = true;
             Trace(L"behind: cannot capture %ls [%d,%d %dx%d]", h, r);
         }
-        return c;
     }
 
     // YDESK_TRACE=1: which windows the glass captures, for testing.
@@ -297,6 +332,9 @@ private:
     }
 
     Gpu const& m_gpu;
+    winrt::com_ptr<ID2D1Bitmap1> m_openingSnapshot;
+    POINT m_snapshotOrigin{};
+    bool m_skipNotificationLayers;
     std::vector<std::unique_ptr<Capture>> m_captures;  // everything being captured
     std::vector<Capture*> m_order;                     // those under the band now, front to back
     uint64_t m_nextId = 0;

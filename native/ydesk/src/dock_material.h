@@ -21,6 +21,10 @@ inline LiquidStyle DockShelfStyle() {
     style.lens = 1.4f;
     style.shadowOpacity = 0;
     style.shadowOffset = 0;
+    // Tone down only near-white background highlights. Leave the middle
+    // tones and the glass's own rim light at their original levels.
+    style.highlightKnee = 0.73f;
+    style.highlightSlope = 0.32f;
     if (JellyVolume()) {
         style.depth = 13.5f;       // under bezel / 2 (14): the edge still never folds
         style.lightBand = 7;       // the rim light reaches further in

@@ -1,5 +1,5 @@
 param([string]$OutputDirectory='.local/modules-r18-2026-11-13/host',
-      [string]$CompilerRoot=$(if($env:YDESK_LLVM_MINGW){$env:YDESK_LLVM_MINGW}else{'C:\Program Files\Windhawk\Compiler'}))
+      [string]$CompilerRoot=$(if($env:YDESK_LLVM_MINGW){$env:YDESK_LLVM_MINGW}else{Join-Path $PSScriptRoot '../../../.tools/llvm-mingw'}))
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'PeMetadata.ps1')
 $out=Get-WorkspaceModuleOutput $OutputDirectory

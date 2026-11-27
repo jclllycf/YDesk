@@ -70,6 +70,7 @@ public:
         m_frostLayer = c.CreateContainerVisual();
         m_content.Children().InsertAtTop(m_frostLayer);
         m_hoverPlate = c.CreateSpriteVisual();
+        m_hoverPlate.Brush(SelectionHighlight(c));
         m_hoverShape = c.CreateRoundedRectangleGeometry();
         m_hoverPlate.Clip(c.CreateGeometricClip(m_hoverShape));
         m_hoverPlate.Opacity(0);
@@ -143,7 +144,6 @@ public:
         m_glass->Redraw();
         m_halo = look.halo;
         m_frost->SetAmount(Px(look.frost));
-        m_hoverPlate.Brush(light ? TopLit(m_gpu.Compositor(), 0x3DFFFFFF, 0x1FFFFFFF) : TopLit(m_gpu.Compositor(), 0x33FFFFFF, 0x1AFFFFFF));
         if (m_rim.visual) m_rim.Place(margin, margin, m_w, m_h, Px(kRadius));
         float rimIn = 0;
         m_veil.Offset({margin + rimIn, margin + rimIn, 0});
@@ -324,7 +324,7 @@ private:
             m_hoverPlate.Offset({b.left + Px(3), b.top + Px(2), 0});
             m_hoverPlate.Size({b.right - b.left - Px(6), b.bottom - b.top - Px(4)});
             m_hoverShape.Size({b.right - b.left - Px(6), b.bottom - b.top - Px(4)});
-            m_hoverShape.CornerRadius({Px(18), Px(18)});
+            m_hoverShape.CornerRadius({Px(16), Px(16)});
         }
         m_hoverPlate.Opacity(m_hover >= 0 ? 1.0f : 0.0f);
         m_content.Offset({0, -m_scroll, 0});

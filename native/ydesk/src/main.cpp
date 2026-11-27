@@ -1,6 +1,7 @@
 // YDesk: the desktop shell layer of Y Windows Desktop Customization.
 // A normal per-user process (no injection, no elevation). Quit with the dock's
 // right-click menu, `ydesk.exe --quit`, or Ctrl+Alt+Shift+Q.
+#include <winsock2.h>
 #include <windows.h>
 #include <DispatcherQueue.h>
 #include <dwmapi.h>
@@ -22,6 +23,7 @@
 #include "backdrop_beacon.h"
 #include "backdrop_snapshot.h"
 #include "live_backdrop_feed.h"
+#include "hardware_osd_glass.h"
 #include "input_glass_loader.h"
 #include "notification_glass.h"
 #include "shell_glass.h"
@@ -409,12 +411,25 @@ int RunShell(HINSTANCE instance) {
             inputGlassLoader = std::make_unique<ydesk::InputGlassLoader>();
         std::unique_ptr<ydesk::LiveFile> inputLiveFile;
         std::unique_ptr<ydesk::LiveBackdropFeed> inputBackdrop;
+        std::unique_ptr<ydesk::LiveFile> candidateLiveFile;
+        std::unique_ptr<ydesk::LiveBackdropFeed> candidateBackdrop;
         std::unique_ptr<ydesk::TypingRecorder> typingRecorder = std::make_unique<ydesk::TypingRecorder>();  // (only with panel-frames.on)
         if (GetPrivateProfileIntW(L"skin", L"inputlive", 1, ydesk::SettingsPath().c_str())) {
-            inputLiveFile = std::make_unique<ydesk::LiveFile>(ydesk::LiveFile::InputHostPath(L"ydesk-input-live.raw"), 1920, 1080);
+            using InputBackdrop = ydesk::LiveBackdropFeed;
+            inputLiveFile = std::make_unique<ydesk::LiveFile>(ydesk::LiveFile::InputHostPath(L"ydesk-input-live.raw"),
+                InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight);
             if (inputLiveFile->Head())
-                inputBackdrop = std::make_unique<ydesk::LiveBackdropFeed>(gpu, wallpaper, inputLiveFile->Head(), 1920, 1080, &ydesk::LiveBackdropFeed::InputPanelSource, false, L"input");
+                inputBackdrop = std::make_unique<InputBackdrop>(gpu, wallpaper, inputLiveFile->Head(),
+                    InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight, &InputBackdrop::InputPanelSource, false, L"input");
+            candidateLiveFile = std::make_unique<ydesk::LiveFile>(ydesk::LiveFile::InputHostPath(L"ydesk-candidate-live.raw"),
+                InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight);
+            if (candidateLiveFile->Head())
+                candidateBackdrop = std::make_unique<InputBackdrop>(gpu, wallpaper, candidateLiveFile->Head(),
+                    InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight, &InputBackdrop::CandidatePanelSource, false, L"candidate");
         }
+        std::optional<ydesk::HardwareOsdGlass> hardwareOsd;
+        if (!ydesk::SafeModeActive() && GetPrivateProfileIntW(L"skin", L"hardwareosd", 1, ydesk::SettingsPath().c_str()))
+            hardwareOsd.emplace(gpu, wallpaper, instance);
         if (backdropSnapshot && GetPrivateProfileIntW(L"skin", L"notificationlive", 1, ydesk::SettingsPath().c_str()))
             liveBackdrop = std::make_unique<ydesk::LiveBackdropFeed>(gpu, wallpaper, backdropSnapshot->Live());
         // YDesk's glass under Win+N's cards (its sandbox cannot draw glass).
@@ -501,10 +516,11 @@ int RunShell(HINSTANCE instance) {
                 if (!settings) {
                     settings = std::make_unique<ydesk::SettingsPanel>(gpu, wallpaper, instance);
                     settings->onChanged = [&](std::wstring const& key) {
+                        if (key.starts_with(L"statusbar.")) { if (statusBar) statusBar->RefreshWidgets(); return; }
                         if (key == L"dock.maximized") dock.ReloadPreferences();
                         if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));  // awake., colorpicker., <catalog module>.
                     };
-                    settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(); };
+                    settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(dock.Hwnd()); };
                     settings->onArrangeTray = [&] {
                         if (statusBar && ydesk::TrayBridgeEnabled()) { settings->Hide(); statusBar->OpenTray(); }
                         else ydesk::ProductivityError(L"Enable the status bar and tray, then restart YDesk before arranging tray icons.",
@@ -527,10 +543,11 @@ int RunShell(HINSTANCE instance) {
         };
         dock.onSettings = showSettings;
         dock.onSettingsChanged = [&](std::wstring const& key) {  // (from YDesk Settings: the file is saved; apply it live)
+            if (key.starts_with(L"statusbar.")) { if (statusBar) statusBar->RefreshWidgets(); return; }
             if (key == L"dock.maximized") dock.ReloadPreferences();
             if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));
         };
-        dock.onEditApps = [&] { apps.ShowForEditing(); };
+        dock.onEditApps = [&] { start.DismissForAppSwitch(); apps.ShowForEditing(dock.Hwnd()); };
         dock.onSyncApps = [&] { apps.SyncNow(); start.Rescan(true); };  // Apps and Desktop catch up with the installed apps
         dock.onArrangeTray = [&] {
             if (statusBar && ydesk::TrayBridgeEnabled()) statusBar->OpenTray();
@@ -554,30 +571,33 @@ int RunShell(HINSTANCE instance) {
                 start.ShowOrFocus();
             };
         }
-        dock.onApps = [&] { start.Hide(L"opening Apps"); apps.Toggle(); };
+        dock.onApps = [&] { start.DismissForAppSwitch(); apps.Toggle(dock.Hwnd()); };
         dock.onBeforeActivate = [&] { apps.DismissForAppSwitch(); start.DismissForAppSwitch(); };
-        apps.onShown = [&] { dock.Raise(); };
         apps.onVisibility = [&](bool open) {
             dock.SetLauncherOpen(open);
             corners.SetLauncherOpen(open);
+            if (statusBar) statusBar->SetLauncherOpen(open);
         };
         dock.onHidden = [&](bool hidden) {
             corners.SetFullscreen(hidden);
             if (menuBar) menuBar->SetFullscreen(hidden);
             if (statusBar) statusBar->SetFullscreen(hidden);
         };
+        dock.onStageChecked = [&] { corners.ForegroundChanged(); };
+        if (statusBar) statusBar->SetFullscreen(!IsWindowVisible(dock.Hwnd()));
         corners.onShown = [&] { dock.Raise(); };
-        if (statusBar) statusBar->onApps = [&] { start.Hide(L"opening Apps"); apps.Toggle(); };
+        if (statusBar) statusBar->onApps = [&] { start.DismissForAppSwitch(); apps.Toggle(statusBar->Hwnd()); };
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
-        // Hardware-key indicators belong to Windows. The Dock wheel still changes the system volume.
-        dock.onVolumeStep = [&](int steps) { if (statusBar) statusBar->StepVolume(steps); };
+        dock.onVolumeStep = [&](int steps) {
+            int remaining = hardwareOsd ? hardwareOsd->StepVolume(steps) : steps;
+            if (remaining && statusBar) statusBar->StepVolume(remaining);
+        };
         dock.onWinKey = [&](unsigned key) {
             unsigned shift = key & 0x10000u; key &= 0xFFFFu;
             if (statusBar && key == 'B') statusBar->OpenTray();
             else if (statusBar && key == VK_SPACE) statusBar->WinSpace(shift != 0);
-            else if (statusBar && key == 'H') statusBar->OpenVoice();
             else if (key == 'V' && ydesk::ProductivityEnabled()) ydesk::LaunchProductivityTool(L"advanced-paste");
             else if (ydesk::OwnStartEnabled() && (key == 'S' || key == 'C')) {
                 ydesk::Log(L"Launcher route: Win+%lc -> YDesk", static_cast<wchar_t>(key));

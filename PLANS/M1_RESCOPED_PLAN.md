@@ -1,5 +1,7 @@
 # M1 重规划：先交付完整、可交互的桌面体验
 
+> 2026-11-20 的 Windhawk 退出范围以 [YDesk 退出 Windhawk 迁移](WINDHAWK_EXIT_2026-11-20.md) 为准。该决定将原先的可选 Windhawk 路线改为独立实现与逐项退役。
+
 > 2026-11-06 更新：以下为保留的 11-01 历史计划，其“尚未实现”和原先 C#/WinUI 首选不代表当前状态。新的产品方向、现有原生 C++ 实现与分阶段工作包以 [统一产品方案](YDESK_UNIFIED_PRODUCT_PLAN_2026-11-06.md)、[最新范围决定](../SCOPE_DECISION_2026-11-06.md) 和 [CURRENT_STATE](../CURRENT_STATE.md) 为准。
 
 日期：2026-11-01（America/Los_Angeles）  

@@ -1,9 +1,8 @@
 // YDesk Runtime Manager v1: the one place that owns tool modules.
 //  - Module registry with states (off/starting/running/paused/failed) and failure isolation.
 //  - HotkeyRouter: every module chord has exactly one owner. Chords without the Windows key use
-//    RegisterHotKey; chords with it cannot be registered at all on this system (measured: error 1409
-//    for every Win+key chord with PowerToys uninstalled), so a SINGLE narrow low-level hook on the
-//    router thread serves all of them and exists only while such a chord is active.
+//    RegisterHotKey; Windows-key chords and context-limited chords use one low-level hook on the
+//    router thread. Context-limited chords leave the key stream untouched in other applications.
 //  - Resource accounting for child processes (working set / private bytes / CPU time).
 //  - Nothing here runs on the UI thread; modules are called from the router thread or a pool thread.
 // Modules never register hotkeys or hooks themselves.
@@ -11,7 +10,9 @@
 #include <windows.h>
 #include <psapi.h>
 #include "foreground_assist.h"
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -83,6 +84,7 @@ struct ChordInfo { ChordSpec chord; ChordStatus status{ChordStatus::None}; std::
 
 class HotkeyRouter {
 public:
+    using Condition = bool (*)();
     using Trigger = std::function<void(std::wstring const& moduleId)>;
     explicit HotkeyRouter(Trigger trigger) : m_trigger(std::move(trigger)) {
         m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -97,7 +99,9 @@ public:
         if (m_ready) CloseHandle(m_ready);
     }
     // One owner per chord. A second module asking for the same chord gets Conflict and the owner id.
-    ChordInfo Claim(std::wstring const& module, ChordSpec chord) { return Call(kClaim, module, chord); }
+    ChordInfo Claim(std::wstring const& module, ChordSpec chord, Condition condition = nullptr) {
+        return Call(kClaim, module, chord, condition);
+    }
     void Release(std::wstring const& module) { Call(kRelease, module, {}); }
     void Suspend(std::wstring const& module) { Call(kSuspend, module, {}); }   // the module's own process handles the chord
     void Resume(std::wstring const& module) { Call(kResume, module, {}); }
@@ -108,36 +112,55 @@ public:
 
 private:
     enum Op { kClaim = 1, kRelease, kSuspend, kResume, kInfo, kHookQuery };
-    struct Request { Op op; std::wstring module; ChordSpec chord; ChordInfo result; };
-    struct Entry { std::wstring module; ChordSpec chord; ChordStatus status; DWORD error; bool viaHook; int id; };
+    struct Request { Op op; std::wstring module; ChordSpec chord; ChordInfo result; Condition condition; };
+    struct Entry {
+        std::wstring module;
+        ChordSpec chord;
+        ChordStatus status;
+        DWORD error;
+        bool viaHook;
+        int id;
+        Condition condition;
+    };
     static constexpr UINT kRequest = WM_APP + 1, kFire = WM_APP + 2;
     static constexpr UINT_PTR kTimer = 7;
     static inline HotkeyRouter* s_self = nullptr;
 
-    ChordInfo Call(Op op, std::wstring const& module, ChordSpec chord) {
+    ChordInfo Call(Op op, std::wstring const& module, ChordSpec chord, Condition condition = nullptr) {
         if (!m_window) return {};
-        Request request{op, module, chord, {}};
+        Request request{op, module, chord, {}, condition};
         SendMessageW(m_window, kRequest, 0, reinterpret_cast<LPARAM>(&request));
         return request.result;
     }
     static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
     static LRESULT CALLBACK Hook(int code, WPARAM wp, LPARAM lp) {
         auto* self = s_self;
-        if (code == HC_ACTION && self && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+        if (code == HC_ACTION && self) {
             auto const* key = reinterpret_cast<KBDLLHOOKSTRUCT const*>(lp);
+            bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+            auto vk = key->vkCode;
+            if (vk < self->m_scopedDown.size() && self->m_scopedDown[vk]) {
+                if (!down) {
+                    self->m_scopedDown[vk] = false;
+                    self->SyncHook();
+                }
+                return 1;
+            }
+            if (!down) return CallNextHookEx(nullptr, code, wp, lp);
             UINT mods = ((Down(VK_LWIN) || Down(VK_RWIN)) ? MOD_WIN : 0) | (Down(VK_CONTROL) ? MOD_CONTROL : 0) | (Down(VK_MENU) ? MOD_ALT : 0) | (Down(VK_SHIFT) ? MOD_SHIFT : 0);
-            for (size_t i = 0; i < self->m_entries.size(); ++i) {
-                auto const& e = self->m_entries[i];
+            for (auto const& e : self->m_entries) {
                 if (e.viaHook && e.status == ChordStatus::Owned && e.chord.key == key->vkCode && e.chord.modifiers == mods) {
-                    PostMessageW(self->m_window, kFire, i, 0);
-                    return 1;  // swallow: Windows must not also open its own handler for the chord
+                    if (e.condition && !e.condition()) continue;
+                    if (!PostMessageW(self->m_window, kFire, e.id, 0)) break;
+                    if (e.condition && vk < self->m_scopedDown.size()) self->m_scopedDown[vk] = true;
+                    return 1;
                 }
             }
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
     void SyncHook() {
-        bool need = false;
+        bool need = std::ranges::any_of(m_scopedDown, [](bool down) { return down; });
         for (auto const& e : m_entries) need = need || (e.viaHook && e.status == ChordStatus::Owned);
         if (need && !m_hook) { s_self = this; m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0); }
         if (!need && m_hook) { UnhookWindowsHookEx(m_hook); m_hook = nullptr; }
@@ -152,7 +175,7 @@ private:
             ChordInfo info{r.chord, ChordStatus::None, r.module, 0, false};
             if (!r.chord.Valid()) { SyncHook(); r.result = info; return; }
             for (auto const& e : m_entries) if (e.chord == r.chord) { info.status = ChordStatus::Conflict; info.owner = e.module; SyncHook(); r.result = info; return; }
-            Entry entry{r.module, r.chord, ChordStatus::Owned, 0, (r.chord.modifiers & MOD_WIN) != 0, m_nextId++};
+            Entry entry{r.module, r.chord, ChordStatus::Owned, 0, r.condition || (r.chord.modifiers & MOD_WIN) != 0, m_nextId++, r.condition};
             if (!entry.viaHook && !RegisterHotKey(m_window, entry.id, r.chord.modifiers | MOD_NOREPEAT, r.chord.key)) { entry.status = ChordStatus::Unavailable; entry.error = GetLastError(); }
             m_entries.push_back(entry); SyncHook();
             info.status = entry.status; info.error = entry.error; info.viaHook = entry.viaHook; r.result = info; return;
@@ -180,11 +203,14 @@ private:
         case WM_HOTKEY:
             for (auto const& e : self->m_entries) if (!e.viaHook && e.id == static_cast<int>(wp) && e.status == ChordStatus::Owned) { self->Fire(e.module); break; }
             return 0;
-        case kFire: if (wp < self->m_entries.size()) self->Fire(self->m_entries[wp].module); return 0;
+        case kFire:
+            for (auto const& e : self->m_entries)
+                if (e.viaHook && e.id == static_cast<int>(wp) && e.status == ChordStatus::Owned) { self->Fire(e.module); break; }
+            return 0;
         case WM_TIMER: if (self->m_tick) self->m_tick(); return 0;
         case WM_CLOSE:
             for (auto& e : self->m_entries) self->Unregister(e);
-            self->m_entries.clear(); self->SyncHook(); KillTimer(hwnd, kTimer); DestroyWindow(hwnd); return 0;
+            self->m_entries.clear(); self->m_scopedDown.fill(false); self->SyncHook(); KillTimer(hwnd, kTimer); DestroyWindow(hwnd); return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
         }
         return DefWindowProcW(hwnd, message, wp, lp);
@@ -210,6 +236,7 @@ private:
     HANDLE m_ready{};
     std::atomic<HWND> m_window{};
     HHOOK m_hook{};
+    std::array<bool, 256> m_scopedDown{};
     std::vector<Entry> m_entries;  // touched only on the router thread
     int m_nextId{100};
 };
@@ -240,6 +267,7 @@ public:
     virtual std::wstring Id() const = 0;
     virtual std::wstring Title() const = 0;
     virtual std::wstring DefaultChord() const { return L""; }
+    virtual HotkeyRouter::Condition ChordCondition() const { return nullptr; }
     // A module may own several chords (slots). Slot "" is the primary chord (settings key "hotkey");
     // other slots use "hotkey.<slot>". Slots may be discovered when the module is enabled.
     virtual std::vector<std::wstring> Slots() const { return {L""}; }
@@ -372,7 +400,7 @@ private:
             auto current = slot.chords.find(name);
             if (current != slot.chords.end() && current->second.chord == chord && current->second.status != ChordStatus::None) { next[name] = current->second; continue; }
             if (!chord.Valid()) { m_router.Release(key); next[name] = {}; }
-            else next[name] = m_router.Claim(key, chord);
+            else next[name] = m_router.Claim(key, chord, slot.module->ChordCondition());
         }
         slot.chords = next;
         slot.chord = next.count(L"") ? next[L""] : (next.empty() ? ChordInfo{} : next.begin()->second);

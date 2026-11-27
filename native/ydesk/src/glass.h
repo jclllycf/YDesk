@@ -27,6 +27,11 @@ inline winrt::Windows::UI::Composition::CompositionLinearGradientBrush TopLit(wi
     return brush;
 }
 
+// The selection fill from Start's pinned app tiles.
+inline auto SelectionHighlight(winrt::Windows::UI::Composition::Compositor const& c) {
+    return TopLit(c, 0x29FFFFFF, 0x12FFFFFF);
+}
+
 struct GlassStyle {
     float blur = 30;          // dips
     float saturation = 1.8f;
@@ -108,6 +113,7 @@ public:
     }
 
     wuc::ContainerVisual Visual() const { return m_root; }
+    void SetTint(unsigned argb) { m_tint.Brush().as<wuc::CompositionColorBrush>().Color(Argb(argb)); }
     // Children placed here sit on the glass, clipped to its shape.
     wuc::VisualCollection Content() const { return m_panel.Children(); }
 

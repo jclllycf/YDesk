@@ -22,11 +22,15 @@
 namespace ydesk {
 
 inline std::wstring AppSyncPath() {
+#ifdef YDESK_PREVIEW
+    return (std::filesystem::path(LogPath()).parent_path() / L"app-sync.txt").wstring();
+#else
     PWSTR local = nullptr;
     std::wstring path;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) path = std::wstring(local) + L"\\YDesk\\app-sync.txt";
     CoTaskMemFree(local);
     return path;
+#endif
 }
 
 inline bool AppSyncEnabled() { return GetPrivateProfileIntW(L"desktop", L"syncnew", 1, SettingsPath().c_str()) != 0; }

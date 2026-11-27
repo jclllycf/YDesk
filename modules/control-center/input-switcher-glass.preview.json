@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "description": "Isolated Win+Space preview. Pair this root rule with the running YDesk input-glass renderer. The normal profile retains its existing backdrop.",
+  "modules": [
+    {
+      "id": "windows-11-taskbar-styler",
+      "controlStyles": [
+        {
+          "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid",
+          "styles": [
+            "Background:=<SolidColorBrush Color=\"Transparent\"/>",
+            "BorderThickness=0"
+          ]
+        }
+      ],
+      "webContentStyles": []
+    }
+  ]
+}

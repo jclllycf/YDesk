@@ -21,24 +21,14 @@ inline bool RuntimeFile(std::wstring const& file) {
     DWORD a = GetFileAttributesW(file.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
-// Mainline (R18 behaviour, 2026-11-15): the bundled-runtime experiment (R21)
-// was rolled back. Leftover Runtimes\ folders beside the exe must never
-// redirect productivity tools away from the user's installed PowerToys or
-// Windhawk, so bundled runtimes are only honoured with an explicit opt-in:
-// [runtime] bundled=1 in settings.ini (off by default; not a shipped feature).
+// Keep the bundled PowerToys location opt-in so old runtime folders never
+// redirect the user's tools unexpectedly.
 inline bool BundledRuntimeOptIn() { return GetPrivateProfileIntW(L"runtime", L"bundled", 0, SettingsPath().c_str()) == 1; }
 inline std::wstring BundledPowerToysDirectory() {
     if (!BundledRuntimeOptIn()) return L"";
     auto root = RuntimeProductDirectory();
     auto path = root + L"Runtimes\\PowerToys\\";
     return RuntimeFile(root + L"runtime-layout.json") && RuntimeFile(path + L"PowerToys.exe") ? path : L"";
-}
-inline std::wstring BundledAdapterDirectory() {
-    if (!BundledRuntimeOptIn()) return L"";
-    auto root = RuntimeProductDirectory();
-    auto path = root + L"Runtimes\\Windhawk\\";
-    return RuntimeFile(root + L"runtime-layout.json") && RuntimeFile(path + L"windhawk.exe") &&
-        GetPrivateProfileIntW(L"Storage", L"Portable", 0, (path + L"windhawk.ini").c_str()) == 1 ? path : L"";
 }
 struct RuntimeProcess {
     DWORD pid{};
@@ -213,102 +203,15 @@ inline DWORD StopPowerToysAt(std::wstring const& directory) {
     }
     return StopLatePowerChildren(directory);
 }
-inline constexpr wchar_t const* kIntegratedAdapterIds[] = {
-    L"chrome-wheel-scroll-tabs", L"explorer-details-better-file-sizes", L"local@ydesk-control-center",
-    L"taskbar-on-top", L"windows-11-start-menu-styler", L"windows-11-taskbar-styler"
-};
-inline bool KnownIntegratedAdapter(std::wstring const& id) {
-    for (auto name : kIntegratedAdapterIds) if (id == name) return true;
-    return false;
-}
-inline bool ExternalAdapterControllerRunning() {
-    auto own = BundledAdapterDirectory();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return true; // Unknown ownership is not safe to duplicate.
-    PROCESSENTRY32W entry{sizeof(entry)}; bool external = false;
-    if (Process32FirstW(snapshot, &entry)) do {
-        if (_wcsicmp(entry.szExeFile, L"windhawk.exe")) continue;
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
-        wchar_t image[32768]{}; DWORD length = 32768;
-        external = !process || !QueryFullProcessImageNameW(process, 0, image, &length) || !RuntimePathInside(image, own);
-        if (process) CloseHandle(process);
-        if (external) break;
-    } while (Process32NextW(snapshot, &entry));
-    CloseHandle(snapshot); return external;
-}
-inline int IntegratedAdapterState(std::wstring const& id) {
-    if (!KnownIntegratedAdapter(id)) return -1;
-    auto root = BundledAdapterDirectory(); if (root.empty()) return -1;
-    auto path = root + L"Data\\Engine\\Mods\\" + id + L".ini";
-    if (!RuntimeFile(path)) return -1;
-    return !GetPrivateProfileIntW(L"Mod", L"Disabled", 1, path.c_str());
-}
-inline DWORD SetIntegratedAdapter(std::wstring const& id, bool enabled) {
-    if (IntegratedAdapterState(id) < 0) return ERROR_FILE_NOT_FOUND;
-    if (enabled && ExternalAdapterControllerRunning()) return ERROR_ALREADY_EXISTS;
-    auto root = BundledAdapterDirectory();
-    auto ini = root + L"Data\\Engine\\Mods\\" + id + L".ini";
-    wchar_t oldDisabled[16]{}, oldStamp[64]{};
-    GetPrivateProfileStringW(L"Mod", L"Disabled", L"1", oldDisabled, 16, ini.c_str());
-    GetPrivateProfileStringW(L"Mod", L"SettingsChangeTime", L"", oldStamp, 64, ini.c_str());
-    if (!WritePrivateProfileStringW(L"Mod", L"Disabled", enabled ? L"0" : L"1", ini.c_str())) return GetLastError();
-    FILETIME ft{}; GetSystemTimeAsFileTime(&ft); ULARGE_INTEGER now{}; now.LowPart = ft.dwLowDateTime; now.HighPart = ft.dwHighDateTime;
-    auto stamp = std::to_wstring(now.QuadPart / 10000000ull - 11644473600ull);
-    if (!WritePrivateProfileStringW(L"Mod", L"SettingsChangeTime", stamp.c_str(), ini.c_str())) {
-        DWORD error = GetLastError();
-        WritePrivateProfileStringW(L"Mod", L"Disabled", oldDisabled, ini.c_str());
-        WritePrivateProfileStringW(L"Mod", L"SettingsChangeTime", oldStamp[0] ? oldStamp : nullptr, ini.c_str());
-        return error;
-    }
-    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
-    return 0;
-}
 inline DWORD RunIntegratedRuntime(std::wstring const& action, std::wstring const& externalPowerToys = L"") {
     RuntimeGate gate; if (!gate.owned) return ERROR_TIMEOUT;
-    auto pt = BundledPowerToysDirectory(), wh = BundledAdapterDirectory();
+    auto pt = BundledPowerToysDirectory();
     if (action == L"stop-external-power") return externalPowerToys.empty() ? 0 : StopPowerToysAt(externalPowerToys);
-    if (action == L"start-all") {
-        DWORD power = RunIntegratedRuntime(L"start-power", externalPowerToys);
-        bool active = false;
-        for (auto id : kIntegratedAdapterIds) active = active || IntegratedAdapterState(id) == 1;
-        DWORD adapters = active ? RunIntegratedRuntime(L"start-adapters", externalPowerToys) : 0;
-        return power ? power : adapters;
-    }
-    if (action == L"stop-all") {
-        DWORD adapters = wh.empty() ? 0 : RunIntegratedRuntime(L"stop-adapters", externalPowerToys);
-        DWORD power = pt.empty() ? 0 : RunIntegratedRuntime(L"stop-power", externalPowerToys);
-        return power ? power : adapters;
-    }
+    if (action == L"start-all") return RunIntegratedRuntime(L"start-power", externalPowerToys);
+    if (action == L"stop-all") return pt.empty() ? 0 : RunIntegratedRuntime(L"stop-power", externalPowerToys);
     if (action == L"stop-power") return pt.empty() ? ERROR_FILE_NOT_FOUND : StopPowerToysAt(pt);
-    if (action == L"stop-adapters") {
-        if (wh.empty()) return ERROR_FILE_NOT_FOUND;
-        // Upstream portable -exit addresses a shared window class. Never send
-        // it unless the actual daemon belongs to this product directory.
-        if (RuntimeProcesses(wh + L"windhawk.exe", true).empty()) return 0;
-        if (ExternalAdapterControllerRunning()) return ERROR_ALREADY_EXISTS;
-        return RuntimeLaunch(wh + L"windhawk.exe", L"-exit -wait -timeout 15000", true, 18000);
-    }
-    if (action == L"start-adapters") {
-        if (wh.empty()) return ERROR_FILE_NOT_FOUND;
-        if (ExternalAdapterControllerRunning()) return ERROR_ALREADY_EXISTS;
-        if (!RuntimeProcesses(wh + L"windhawk.exe", true).empty()) return 0;
-        DWORD error = RuntimeLaunch(wh + L"windhawk.exe", L"-tray-only");
-        if (error) return error;
-        Sleep(1000);
-        return RuntimeProcesses(wh + L"windhawk.exe", true).empty() ? ERROR_PROCESS_ABORTED : 0;
-    }
-    bool enable = action.starts_with(L"enable:");
-    if (enable || action.starts_with(L"disable:")) {
-        auto id = action.substr(enable ? 7 : 8);
-        int previous = IntegratedAdapterState(id);
-        DWORD result = SetIntegratedAdapter(id, enable);
-        if (result || !enable) return result;
-        // Recursive named mutex ownership is supported, keeping the entire
-        // preference + launch transaction serialized with stop/start actions.
-        result = RunIntegratedRuntime(L"start-adapters", externalPowerToys);
-        if (result) SetIntegratedAdapter(id, previous == 1);
-        return result;
-    }
+    if (action == L"start-adapters" || action == L"stop-adapters" ||
+        action.starts_with(L"enable:") || action.starts_with(L"disable:")) return ERROR_NOT_SUPPORTED;
     if (action == L"start-power" || action == L"takeover-power") {
         if (pt.empty()) return ERROR_FILE_NOT_FOUND;
         if (action == L"takeover-power" && !externalPowerToys.empty() && _wcsicmp(pt.c_str(), externalPowerToys.c_str())) {

@@ -22,6 +22,7 @@ class VoiceTyping final : public StatusPanel {
 public:
     VoiceTyping(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance)
         : StatusPanel(gpu, wallpaper, instance, L"YDeskVoiceTyping", 360) {
+        MakeClear();
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
         wchar_t language[32]{};
         GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, 32, SettingsPath().c_str());

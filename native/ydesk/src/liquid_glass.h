@@ -85,6 +85,7 @@ inline wchar_t const* EngineName(GlassEngine e) {
 
 struct LiquidStyle {
     GlassRole role = GlassRole::Compact;
+    bool transparentBody = false;  // use the desktop compositor for the centre
     float radius = 26;          // dips
     float lens = 1.0f;          // the glass field's bent band and its depth, as a share of the role's own (the dock and the bar: 1.4, "折射感再增加一些", 2026-11-06)
     float bezel = 28;           // dips: width of the bent band along the edge
@@ -122,6 +123,8 @@ struct LiquidStyle {
     float opposite = 0.85f;     // the far edge's light, as a share of the lit edge's
     float scatter = 0.5f;       // dips: blur in the edge, growing towards the rim (none in the clear middle)
     float dispersion = 0.035f;  // red bends this share less and blue more ([glass] rainbow, percent, scales it; 0: none)
+    float highlightKnee = 0.0f; // field transmission above this value is compressed
+    float highlightSlope = 1.0f;
 };
 
 // [glass] rainbow: percent of each surface's colour fringe (default 100, 0 off).
@@ -357,9 +360,11 @@ public:
 
     // The material lab draws with RenderTo only: no composition surface.
     void SetOffscreen(bool offscreen) { m_offscreen = offscreen; }
+    bool HasDrawnFrame() const { return m_hasDrawnFrame; }
 
     // Draws the shelf again, e.g. for a new wallpaper frame.
     void Redraw() {
+        m_hasDrawnFrame = false;
         if (m_offscreen) return;
         PerfScope perf(L"LiquidGlass::Redraw (all surfaces)");
         if (m_field) {
@@ -396,6 +401,7 @@ public:
         dc->Clear(D2D1::ColorF(0, 0, 0, 0));
         PaintClassic(dc.get(), static_cast<float>(offset.x), static_cast<float>(offset.y), live);
         HRESULT hr = drawing->EndDraw();
+        m_hasDrawnFrame = SUCCEEDED(hr);
         if (FAILED(hr) && !m_reportedFailure) {
             Log(L"Liquid glass: drawing failed %08X", static_cast<unsigned>(hr));
             m_reportedFailure = true;
@@ -423,20 +429,24 @@ private:
     // shader's `origin`. Drawn for where the glass is on screen right now.
     winrt::com_ptr<ID2D1CommandList> FieldScene() {
         ID2D1Bitmap1* wall = m_wallpaper.Bitmap();
-        if (!wall) return nullptr;
+        if (!wall && !m_style.transparentBody) return nullptr;
         auto* sdc = m_gpu.Dc();
         winrt::com_ptr<ID2D1CommandList> scene;
         if (FAILED(sdc->CreateCommandList(scene.put()))) return nullptr;
-        POINT wo = m_wallpaper.Origin();
-        auto size = wall->GetPixelSize();
-        float s = m_viewScale > 0 ? m_viewScale : 1.0f;
-        float fx = m_x - std::floor(m_x), fy = m_y - std::floor(m_y);
         sdc->SetTarget(scene.get());
         sdc->BeginDraw();
-        sdc->SetTransform(D2D1::Matrix3x2F::Translation(-m_viewX, -m_viewY) * D2D1::Matrix3x2F::Scale(1 / s, 1 / s) * D2D1::Matrix3x2F::Translation(fx, fy));
-        sdc->DrawBitmap(wall, D2D1::RectF(static_cast<float>(wo.x), static_cast<float>(wo.y), static_cast<float>(wo.x + size.width), static_cast<float>(wo.y + size.height)),
-                        1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr);
-        if (m_behind && !m_wallpaperOnly) m_behind->Draw(sdc, 0, 0);
+        if (m_style.transparentBody) {
+            sdc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        } else {
+            POINT wo = m_wallpaper.Origin();
+            auto size = wall->GetPixelSize();
+            float s = m_viewScale > 0 ? m_viewScale : 1.0f;
+            float fx = m_x - std::floor(m_x), fy = m_y - std::floor(m_y);
+            sdc->SetTransform(D2D1::Matrix3x2F::Translation(-m_viewX, -m_viewY) * D2D1::Matrix3x2F::Scale(1 / s, 1 / s) * D2D1::Matrix3x2F::Translation(fx, fy));
+            sdc->DrawBitmap(wall, D2D1::RectF(static_cast<float>(wo.x), static_cast<float>(wo.y), static_cast<float>(wo.x + size.width), static_cast<float>(wo.y + size.height)),
+                            1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr);
+            if (m_behind && !m_wallpaperOnly) m_behind->Draw(sdc, 0, 0);
+        }
         HRESULT hr = sdc->EndDraw();
         sdc->SetTarget(nullptr);
         if (FAILED(hr) || FAILED(scene->Close())) return nullptr;
@@ -497,6 +507,9 @@ private:
         c.origin[0] = fx;
         c.origin[1] = fy;
         c.origin[2] = readable ? 0.0f : Px(3.5f);  // ...and its light on a thin rim, the body clear (light over the whole band read as fog)
+        c.origin[3] = m_style.transparentBody && m_view == 0 ? 1.0f : 0.0f;
+        c.highlight[0] = m_style.highlightKnee;
+        c.highlight[1] = m_style.highlightSlope;
         if (m_view == 4) {
             // Identity (lab registration test): what is behind, untouched.
             c.lens[0] = c.lens[2] = c.lens[3] = 0;
@@ -505,6 +518,7 @@ private:
             c.tone[0] = 0;
             c.tone[1] = 1;
             c.shade[0] = 0;
+            c.highlight[0] = 0;
             c.misc[0] = 1;
         }
         return c;
@@ -619,7 +633,8 @@ private:
             drawn = true;
         }
         HRESULT hr = drawing->EndDraw();
-        if (FAILED(hr) || !drawn) {
+        m_hasDrawnFrame = SUCCEEDED(hr) && drawn;
+        if (!m_hasDrawnFrame) {
             // The field cannot draw here: the classic glass from now on.
             Log(L"Liquid glass: the glass field failed (%08X), classic glass instead", static_cast<unsigned>(hr));
             m_field = m_fieldSoft = nullptr;
@@ -1148,6 +1163,7 @@ private:
     winrt::com_ptr<ID2D1Effect> m_field, m_fieldSoft;  // the glass field and the soft copy of the scene it mixes in
     int m_view = 0;
     bool m_offscreen = false;
+    bool m_hasDrawnFrame = false;
     wuc::SpriteVisual m_visual{nullptr};
     wuc::CompositionDrawingSurface m_surface{nullptr};
     int m_surfaceW = 0, m_surfaceH = 0;

@@ -141,19 +141,21 @@ inline UiStrings const& Ui() {
 struct LauncherStrings {
     wchar_t const *desktopApps, *installedApps, *newFolder, *renameFolder, *dissolveFolder,
         *moveOut, *moveInto, *moveEarlier, *moveLater, *renameHint, *saveFailed, *pin, *unpin, *files, *edit, *done, *editHint,
-        *sizeShape, *square, *wide, *tall, *large;
+        *sizeShape, *square, *wide, *tall, *large, *sortApps, *nameAscending, *nameDescending, *newest, *oldest, *iconPlates;
 };
 inline LauncherStrings const& LauncherText() {
     static LauncherStrings en{L"Desktop", L"All Apps", L"New collection", L"Rename collection", L"Dissolve collection",
         L"Move to launcher", L"Move into collection", L"Move earlier", L"Move later", L"Collection name (Enter to save, Esc to cancel)",
         L"Could not save this layout. Please try again.", L"Pin to Dock", L"Unpin from Dock", L"Files", L"Edit", L"Done",
-        L"Drag to move. Click a collection to resize or reshape it. Scroll to change pages.",
-        L"Size & shape", L"Square · 1 × 1", L"Wide · 2 × 1", L"Tall · 1 × 2", L"Large · 2 × 2"};
+        L"Shift-click to select apps. Drag to move them together.",
+        L"Size & shape", L"Square · 1 × 1", L"Wide · 2 × 1", L"Tall · 1 × 2", L"Large · 2 × 2",
+        L"Sort", L"Name A–Z", L"Name Z–A", L"Date added · newest", L"Date added · oldest", L"Dock-style icon frames"};
     static LauncherStrings zh{L"桌面应用", L"全部软件", L"新建收纳盒", L"重命名收纳盒", L"解散收纳盒",
         L"移出到启动台", L"移入收纳盒", L"向前移动", L"向后移动", L"收纳盒名称（回车保存，Esc 取消）",
         L"布局保存失败，请重试。", L"固定到程序坞", L"从程序坞取消固定", L"Files", L"编辑", L"完成",
-        L"拖动移动；点击收纳盒调整大小和形状；滚轮可翻页。",
-        L"大小与形状", L"方形 · 1 × 1", L"横向 · 2 × 1", L"纵向 · 1 × 2", L"大方形 · 2 × 2"};
+        L"按住 Shift 点击可多选应用，拖动可一起移动。",
+        L"大小与形状", L"方形 · 1 × 1", L"横向 · 2 × 1", L"纵向 · 1 × 2", L"大方形 · 2 × 2",
+        L"排序", L"名称升序", L"名称降序", L"添加时间 · 最新优先", L"添加时间 · 最早优先", L"Dock 样式图标外框"};
     wchar_t language[32]{};
     GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, 32, SettingsPath().c_str());
     return !_wcsicmp(language, L"zh-CN") ? zh : en;

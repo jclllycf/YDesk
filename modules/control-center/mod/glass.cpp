@@ -22,6 +22,7 @@
 // Everything is undone in YDeskUninitializeForCurrentThread (mod disabled, settings changed).
 
 #include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
@@ -79,6 +80,7 @@ struct Piece {
     wuc::SpriteVisual tail{nullptr};  // (knobs: the slider's coloured fill, on into the middle of the knob)
     wuc::CompositionRoundedRectangleGeometry shape{nullptr};
     float x = -1, y = -1, w = 0, h = 0;  // screen px, as last laid out
+    RECT windowBounds{};
     bool visible = true;
 };
 
@@ -86,7 +88,7 @@ struct Piece {
 struct Host {
     Kind kind = Kind::Module;
     float radius = 999;  // dips; LiquidGlass draws min(radius, height / 2): capsules and circles
-    bool clearCard = false;  // Win+A's main card: the clear glass behind its frosted controls
+    bool clearCard = false;  // Win+A's main and media cards use the same clear glass.
     winrt::weak_ref<wux::FrameworkElement> panelRef;
     // Windows owns the page. Keeping it alive here postpones DeviceFlows
     // destruction until mod unload (both 02:53 / 03:03 crash stacks: Host::~Host).
@@ -118,6 +120,7 @@ struct ThreadState {
     std::unique_ptr<ydesk::BehindWindows> behind;
     std::vector<std::unique_ptr<Host>> hosts;
     std::vector<winrt::weak_ref<wux::FrameworkElement>> cards;  // what opens (the main card, the media card)
+    std::vector<std::pair<winrt::weak_ref<wux::FrameworkElement>, float>> handoffOpacity;
     std::vector<HWINEVENTHOOK> hooks;
     std::vector<std::pair<winrt::weak_ref<wux::Controls::ScrollViewer>, winrt::event_token>> scrollers;
     wuc::CompositionColorBrush tintBrush{nullptr};
@@ -132,7 +135,12 @@ struct ThreadState {
     Host* hoverHost = nullptr;                                 // the tile under the pointer
     bool themePending = false;                                 // (the wallpaper's colour still to be taken)
     bool noCapture = false;                                    // (the sandbox refused the screen capture: no glass)
+    bool wallpaperPending = false;
     bool ydeskGlass = false;                                   // (Win+N: YDesk draws the glass under the cards)
+    HWND notificationWindow = nullptr;
+    RECT notificationAnchorSample{};
+    bool notificationPositioned = false;
+    std::wstring lastCardText;
     std::vector<std::function<void()>> later;                  // (Later: work for the next tick)
     bool mac = false;                                          // the macOS style (MacLook), else YDesk's
     bool light = false;                                        // a light backdrop
@@ -163,22 +171,46 @@ ThreadState& State() {
 }
 
 // Quick Settings' own window (on this thread): where its XAML is on screen.
+constexpr wchar_t kNotificationLayoutEpoch[] = L"YDesk.NotificationLayoutEpoch";
+constexpr wchar_t kNotificationSurface[] = L"YDesk.NotificationSurface";
+constexpr wchar_t kNotificationGlassEpoch[] = L"YDesk.NotificationGlassEpoch";
+constexpr wchar_t kNotificationGlassOwner[] = L"YDesk.NotificationGlassOwner";
+bool NotificationBounds(HWND window, RECT& bounds) {
+    return window && GetWindowRect(window, &bounds) &&
+        bounds.right - bounds.left >= 160 && bounds.bottom - bounds.top >= 120;
+}
+
 HWND QuickSettingsWindow() {
-    HWND found = nullptr;
+    if (t_state && t_state->notificationWindow && IsWindow(t_state->notificationWindow))
+        return t_state->notificationWindow;
+    struct Windows { HWND panel = nullptr, foreground = GetForegroundWindow(); } found;
     EnumThreadWindows(
         GetCurrentThreadId(),
         [](HWND h, LPARAM p) -> BOOL {
+            auto& found = *reinterpret_cast<Windows*>(p);
             wchar_t cls[32]{};
-            if (GetClassNameW(h, cls, 32) &&
-                (!wcscmp(cls, L"ControlCenterWindow") ||
-                 (g_target == Target::ShellExperienceHost && !wcscmp(cls, L"Windows.UI.Core.CoreWindow")))) {
-                *reinterpret_cast<HWND*>(p) = h;
+            if (!GetClassNameW(h, cls, 32)) return TRUE;
+            if (g_target != Target::ShellExperienceHost) {
+                if (wcscmp(cls, L"ControlCenterWindow")) return TRUE;
+                found.panel = h;
                 return FALSE;
             }
+            if (wcscmp(cls, L"Windows.UI.Core.CoreWindow")) return TRUE;
+            wchar_t title[64]{};
+            GetWindowTextW(h, title, 64);
+            if (IsWindowVisible(h) && (!wcscmp(title, L"Notification Center") || !wcscmp(title, L"通知中心"))) {
+                found.panel = h;
+                return FALSE;
+            }
+            // The cold boot window initially has the host's generic title.
+            // Only consider it on the notification XAML thread while it has focus.
+            RECT bounds{};
+            if (h == found.foreground && NotificationBounds(h, bounds) &&
+                !wcscmp(title, L"Windows Shell Experience Host")) found.panel = h;
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&found));
-    return found;
+    return found.panel;
 }
 // Windows' tile buttons (ControlCenter.PaginatedToggleButton is not a ToggleButton).
 bool IsTileButton(winrt::Windows::Foundation::IInspectable const& o) {
@@ -239,7 +271,7 @@ bool Place(Host& host) {
     HWND window = QuickSettingsWindow();
     if (!root || !window) return false;
     RECT wr{};
-    GetWindowRect(window, &wr);
+    if (g_target == Target::ShellExperienceHost ? !NotificationBounds(window, wr) : !GetWindowRect(window, &wr)) return false;
     float s = static_cast<float>(root.RasterizationScale()), m = kMarginDips * s;
     auto lp = Locate(host.layer);
     float hx = wr.left + lp.pos.x * s, hy = wr.top + lp.pos.y * s;  // the layer's top-left, screen px
@@ -270,8 +302,7 @@ bool Place(Host& host) {
         ydesk::LiquidStyle style;  // the dock's clear glass (Win+A's main card behind the controls)
         // Win+A (user 12:25, after comparing with Win+N's frosted cards): the controls (tiles, slider
         // rows, footer pills) on the frosted panel glass, and the main card behind them as clear as the
-        // tiles were: "wifi这些按钮做成现在背景的感觉，而背景的通透感应该和现在的按钮一样". The media
-        // card and the pages keep the frosted panel glass.
+        // tiles were. The media card shares the main card's material.
         bool frosted = host.kind == Kind::Tile || (host.kind == Kind::Module && !host.clearCard);
         if (frosted) {
             style = ydesk::PanelStyle(host.radius);
@@ -298,6 +329,8 @@ bool Place(Host& host) {
             style.shadowOpacity = 0.16f;
         }
         piece->glass = std::make_unique<ydesk::LiquidGlass>(*State().gpu, *State().wallpaper, State().behind.get(), style, s);
+        // Notification pieces supply layout here; their visible glass is drawn by YDesk.
+        if (g_target == Target::ShellExperienceHost) piece->glass->SetOffscreen(true);
         auto const& look = frosted ? State().moduleLook : State().tileLook;
         piece->glass->SetAdaptive(look.lo, look.hi, look.shadow);
         piece->glass->SetDepth(look.depth);
@@ -329,6 +362,7 @@ bool Place(Host& host) {
     bool moved = false;
     for (size_t i = 0; i < boxes.size(); i++) {
         auto& p = *host.pieces[i];
+        p.windowBounds = wr;
         auto const& lt = boxes[i].at;
         float w = boxes[i].w * s, h = boxes[i].h * s;
         float x = wr.left + lt.pos.x * s, y = wr.top + lt.pos.y * s;
@@ -411,6 +445,16 @@ void RedrawNow() {
     for (auto& h : s->hosts)
         for (auto& p : h->pieces)
             if (p->visible && p->glass) p->glass->Redraw();
+    if (g_target == Target::ShellHost && s->wallpaper && s->wallpaper->Bitmap()) {
+        for (auto& h : s->hosts) {
+            auto panel = h->panelRef.get();
+            if (!panel || (panel.Name() != L"ControlCenterRegion" && panel.Name() != L"MediaTransportControlsRegion")) continue;
+            if (auto grid = panel.try_as<wux::Controls::Grid>(); grid && grid.Background()) {
+                if (auto brush = grid.Background().try_as<wux::Media::SolidColorBrush>(); brush && brush.Color().A == 0xB0)
+                    brush.Color({0x32, 0x20, 0x25, 0x2E});
+            }
+        }
+    }
 }
 // Asked by every new wallpaper or window frame: done at the next tick, at most ~30 times a second.
 void RedrawSoon() {
@@ -484,37 +528,110 @@ void ApplyOpening() {
 void Settled();
 void Relook();
 void QuickSettingsAtAnchor();
+bool NotificationsAtTop();
 void UpdateNotificationReadiness();
 
 bool NotificationGlassReady() {
     HWND glass = FindWindowW(L"YDeskNotificationGlass", nullptr);
     if (!glass || !IsWindowVisible(glass)) return false;
+    auto& s = State();
+    if (!s.notificationWindow || GetPropW(glass, kNotificationGlassOwner) != s.notificationWindow ||
+        GetPropW(glass, kNotificationGlassEpoch) != reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(s.shownAt))) return false;
     auto ready = static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(GetPropW(glass,L"YDesk.NotificationGlassReadyAt")));
-    return ready && ready >= State().shownAt && GetTickCount64()-ready < 500;
+    return ready && ready >= s.shownAt && GetTickCount64()-ready < 500;
+}
+
+bool OppositePanelHasFocus() {
+    HWND foreground = GetForegroundWindow();
+    wchar_t cls[64]{};
+    if (!foreground || !GetClassNameW(foreground, cls, 64)) return false;
+    if (g_target == Target::ShellExperienceHost) return wcscmp(cls, L"ControlCenterWindow") == 0;
+    if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0) return false;
+    wchar_t title[64]{};
+    GetWindowTextW(foreground, title, 64);
+    return GetPropW(foreground, kNotificationLayoutEpoch) ||
+        wcscmp(title, L"Notification Center") == 0 || wcscmp(title, L"通知中心") == 0;
+}
+
+void RestoreHandoffOpacity(ThreadState& state) {
+    for (auto const& [ref, opacity] : state.handoffOpacity) {
+        try {
+            if (auto element = ref.get()) {
+                auto visual = ElementCompositionPreview::GetElementVisual(element);
+                if (visual.Opacity() == 0) visual.Opacity(opacity);
+            }
+        } catch (...) {}
+    }
+    state.handoffOpacity.clear();
+}
+
+void SyncPanelHandoff() {
+    auto* s = t_state;
+    if (!s || !s->shown) return;
+    const bool notifications = g_target == Target::ShellExperienceHost;
+    const HWND externalGlass = notifications ? FindWindowW(L"YDeskNotificationGlass", nullptr) : nullptr;
+    if (notifications && !externalGlass) {
+        // The glass is a child of these cards. Their Windows exit transition moves both together.
+        RestoreHandoffOpacity(*s);
+        return;
+    }
+    bool waitingForGlass = externalGlass && !s->ydeskGlass && GetTickCount64() - s->shownAt < 120;
+    if (!waitingForGlass && !OppositePanelHasFocus()) {
+        RestoreHandoffOpacity(*s);
+        return;
+    }
+    auto suppress = [&](wux::FrameworkElement const& element) {
+        if (!element) return;
+        if (std::ranges::any_of(s->handoffOpacity, [&](auto const& saved) { return saved.first.get() == element; })) return;
+        auto visual = ElementCompositionPreview::GetElementVisual(element);
+        s->handoffOpacity.emplace_back(winrt::make_weak(element), visual.Opacity());
+        visual.Opacity(0);
+    };
+    for (auto const& card : s->cards) suppress(card.get());
+    if (g_target == Target::ShellHost) {
+        for (auto const& host : s->hosts) {
+            auto panel = host->panelRef.get();
+            if (panel && panel.Name() == L"FullScreenPageRoot") suppress(panel);
+        }
+    }
 }
 
 // Win+N: where its two cards are on screen, for YDesk, which draws its glass under them (this
-// sandbox cannot draw it: no capture). "<x> <y> <w> <h> <radius>" per card in screen px, or "hidden".
+// sandbox cannot draw it: no capture). Card rectangles and the window geometry sampled with them.
 // Written to this process's temp folder, which YDesk can read (native/ydesk/src/notification_glass.h).
 void WriteCards(bool shown) {
     auto* s = t_state;
     if (!s || g_target != Target::ShellExperienceHost) return;
-    static std::wstring lastText;
     std::wstring text;
-    if (shown)
+    HWND window = s->notificationWindow;
+    RECT bounds{};
+    if (!shown && window) RemovePropW(window, kNotificationLayoutEpoch);
+    if (shown && s->notificationPositioned && NotificationBounds(window, bounds))
         for (auto& h : s->hosts) {
             auto panel = h->panelRef.get();
             if (!panel || (panel.Name() != L"NotificationCenterGrid" && panel.Name() != L"CalendarCenterGrid")) continue;
             for (auto& p : h->pieces) {
                 if (!p->visible || p->w < 8 || p->h < 8) continue;
                 float scale = panel.XamlRoot() ? static_cast<float>(panel.XamlRoot().RasterizationScale()) : 1.0f;
+                // Layout may be from the geometry immediately before the shell moved.
+                // Wait for the next Place before publishing a mismatched sample.
+                if (!EqualRect(&p->windowBounds, &bounds)) continue;
                 wchar_t line[96];
-                swprintf(line, 96, L"%.0f %.0f %.0f %.0f %.0f\n", p->x, p->y, p->w, p->h, h->radius * scale);
+                swprintf(line, 96, L"%.0f %.0f %.0f %.0f %.0f\n",
+                         p->x, p->y, p->w, p->h, h->radius * scale);
                 text += line;
             }
         }
-    if (text.empty()) text = L"hidden\n";
-    if (text == lastText) return;
+    if (shown && text.empty()) return;
+    if (!shown) text = L"hidden\n";
+    else {
+        if (!SetPropW(window, kNotificationLayoutEpoch, reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(s->shownAt)))) return;
+        wchar_t origin[128]{};
+        swprintf(origin, 128, L"@ %llu %ld %ld\n! %ld %ld %llu\n", static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(window)),
+                 bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, s->shownAt);
+        text += origin;
+    }
+    if (text == s->lastCardText) return;
     wchar_t temp[MAX_PATH]{};
     if (!GetTempPathW(MAX_PATH, temp)) return;
     std::wstring path = std::wstring(temp) + L"ydesk-cards.txt", tmp = path + L".tmp";
@@ -522,11 +639,24 @@ void WriteCards(bool shown) {
         fputws(text.c_str(), f);
         fclose(f);
         if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            lastText = text; // failed writes must be retried, including a final hide
+            s->lastCardText = text; // failed writes must be retried, including a final hide
             if (HWND glass = FindWindowW(L"YDeskNotificationGlass", nullptr))
                 PostMessageW(glass, WM_APP + 0x63, 0, 0);
         }
     }
+}
+
+RECT GlassBand(ThreadState const& state) {
+    RECT band{};
+    for (auto const& host : state.hosts)
+        for (auto const& piece : host->pieces) {
+            if (!piece->visible) continue;
+            RECT pieceBounds{static_cast<LONG>(piece->x), static_cast<LONG>(piece->y),
+                             static_cast<LONG>(piece->x + piece->w), static_cast<LONG>(piece->y + piece->h)};
+            UnionRect(&band, &band, &pieceBounds);
+        }
+    if (!IsRectEmpty(&band)) InflateRect(&band, 8, 8);
+    return band;
 }
 
 void Tick() {
@@ -547,37 +677,34 @@ void Tick() {
     ULONGLONG now = GetTickCount64();
     float dt = std::clamp((now - s->lastTick) / 1000.0f, 1.0f / 240.0f, 0.05f);
     s->lastTick = now;
+    bool notifications = g_target == Target::ShellExperienceHost;
     bool following = now < s->followUntil;
-    if (following && g_target != Target::ShellExperienceHost) QuickSettingsAtAnchor();
+    if (following) {
+        if (!notifications) QuickSettingsAtAnchor();
+        else if (!s->notificationPositioned) s->notificationPositioned = NotificationsAtTop();
+    }
     if (following)
         for (auto& h : s->hosts) Place(*h);
-    if (following) WriteCards(s->shown);
-    if (s->shown && g_target == Target::ShellExperienceHost) UpdateNotificationReadiness();
+    if (s->shown && notifications) UpdateNotificationReadiness();
+    SyncPanelHandoff();
+    bool animated = s->opening;
     if (s->opening) {
         s->open.Step(dt);
         ApplyOpening();
         if (s->open.Settled()) s->opening = false;
     }
+    if (following || animated) WriteCards(s->shown);
     // Another app's window came, went or moved behind: what is behind found again (its picture
     // comes with its first frame, which redraws the glass).
-    if (s->behindDirty && s->shown && now - s->behindAt >= 150) {
+    if (s->shown && !s->opening && s->behind && (s->behindDirty || s->behind->HasUnstarted()) && now - s->behindAt >= 120) {
         s->behindDirty = false;
         s->behindAt = now;
-        RECT all{};
-        bool any = false;
-        for (auto& h : s->hosts)
-            for (auto& p : h->pieces) {
-                if (!p->visible) continue;
-                RECT r{static_cast<LONG>(p->x), static_cast<LONG>(p->y), static_cast<LONG>(p->x + p->w), static_cast<LONG>(p->y + p->h)};
-                if (!any) all = r;
-                else UnionRect(&all, &all, &r);
-                any = true;
-            }
-        if (any && s->behind) {
-            s->behind->Update(nullptr, {all.left - 8, all.top - 8, all.right + 8, all.bottom + 8});
+        RECT band = GlassBand(*s);
+        if (!IsRectEmpty(&band)) {
+            s->behind->Update(QuickSettingsWindow(), band);
             s->dirty = true;
             s->relookAt = now + 350;  // (once the window there has drawn itself)
-        }
+        } else s->behindDirty = true;
     }
     if (s->relookAt && now >= s->relookAt) {
         s->relookAt = 0;
@@ -587,6 +714,14 @@ void Tick() {
     if (!following && s->followUntil) {
         s->followUntil = 0;
         Settled();
+    }
+    if (s->shown && !following && !s->opening && s->wallpaperPending) {
+        s->wallpaperPending = false;
+        if (!s->wallpaper->Start()) {
+            s->noCapture = true;
+            ydesk::Log(L"YDesk: wallpaper capture unavailable in Quick Settings");
+        }
+        RedrawSoon();
     }
     if (!s->shown && !s->opening && s->later.empty()) StopTicking();
 }
@@ -816,7 +951,7 @@ void SetPalette(Palette look, Colour accent) {
         float t = std::clamp((s.luminance - 0.20f) / 0.65f, 0.0f, 1.0f);
         t = t * t * (3 - 2 * t);
         auto mix = [&](int a, int b) { return static_cast<uint8_t>(a + (b - a) * t + 0.5f); };
-        bool ready = g_target == Target::ShellExperienceHost ? s.ydeskGlass : !s.noCapture;
+        bool ready = g_target == Target::ShellExperienceHost ? true : !s.noCapture;  // (Win+N: always clear, never Windows' own panel colour while the glass comes up)
         s.palette[kCard] = ready ? Colour{0x01, 0x10, 0x10, 0x10} : Colour{0xE8, mix(0x2E, 0x5C), mix(0x2E, 0x5C), mix(0x34, 0x63)};
     }
     for (int r = 0; r < kRoles; r++) s.roles[Key(s.palette[r])] = r;  // (recognised next time)
@@ -1111,11 +1246,14 @@ void LogPlacement(wchar_t const* when) {
 
 // While it is open, other apps' windows behind it (one opening from it, one closing, moving): the
 // glass shows them as they are now (user, 2026-11-06: "打开别的应用，它的背景还是原来的").
-void CALLBACK OnBehindEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG object, LONG child, DWORD, DWORD) {
+void CALLBACK OnBehindEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object, LONG child, DWORD, DWORD) {
     auto* s = t_state;
     if (!s || !s->shown || object != OBJID_WINDOW || child != CHILDID_SELF || !hwnd) return;
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
-    s->behindDirty = true;
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        try { SyncPanelHandoff(); } catch (...) {}
+    }
+    if (s->behind) s->behindDirty = true;
 }
 void WatchBehind(bool on) {
     auto& s = State();
@@ -1155,6 +1293,7 @@ void ThemeFromFirstFrame() {
     // Also while it is open, as the wallpaper changes (user, 01:30: "切换桌面背景后不能及时更换主题色"):
     // the capture's frames, read at most every 0.7 s, a new colour taken when it differs.
     if (!s || (!s->themePending && !s->shown)) return;
+    if (g_target != Target::ShellExperienceHost && s->shown && (s->opening || GetTickCount64() - s->shownAt < 800)) return;
     static ULONGLONG last = 0;
     ULONGLONG now = GetTickCount64();
     if (!s->themePending && now - last < 700) return;
@@ -1185,8 +1324,20 @@ void ThemeFromFirstFrame() {
 // and Windows aligns the notification and calendar cards to its bottom. They go to its top instead:
 // every bottom-aligned element from the notification card up to the window's root, top-aligned.
 // The chain is logged once (what Windows' layout there is).
-winrt::weak_ref<wux::FrameworkElement> g_notificationGrid;
+thread_local winrt::weak_ref<wux::FrameworkElement> g_notificationGrid;
 long g_workTop = 0, g_workBottom = 0;
+
+RECT QuickSettingsCardBounds(RECT const& wr) {
+    RECT cards{};
+    for (auto& ref : State().cards) if (auto e = ref.get(); e && IsShown(e) && e.XamlRoot()) {
+        auto at = Locate(e); float scale = static_cast<float>(e.XamlRoot().RasterizationScale());
+        RECT r{wr.left + static_cast<LONG>(std::lround(at.pos.x * scale)), wr.top + static_cast<LONG>(std::lround(at.pos.y * scale)),
+               wr.left + static_cast<LONG>(std::lround((at.pos.x + e.ActualWidth()) * scale)),
+               wr.top + static_cast<LONG>(std::lround((at.pos.y + e.ActualHeight()) * scale))};
+        UnionRect(&cards, &cards, &r);
+    }
+    return cards;
+}
 
 void QuickSettingsAtAnchor() {
     HWND bar = FindWindowW(L"YDeskStatusBar", nullptr), w = QuickSettingsWindow();
@@ -1196,16 +1347,8 @@ void QuickSettingsAtAnchor() {
     if (!anchor || MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)) return;
     MONITORINFO mi{sizeof(mi)};
     if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return;
-    RECT cards{}; bool any = false;
-    for (auto& ref : State().cards) if (auto e = ref.get(); e && IsShown(e) && e.XamlRoot()) {
-        auto at = Locate(e); float scale = static_cast<float>(e.XamlRoot().RasterizationScale());
-        RECT r{wr.left + static_cast<LONG>(std::lround(at.pos.x * scale)), wr.top + static_cast<LONG>(std::lround(at.pos.y * scale)),
-               wr.left + static_cast<LONG>(std::lround((at.pos.x + e.ActualWidth()) * scale)),
-               wr.top + static_cast<LONG>(std::lround((at.pos.y + e.ActualHeight()) * scale))};
-        if (any) UnionRect(&cards, &cards, &r); else cards = r;
-        any = true;
-    }
-    if (!any) return;
+    RECT cards = QuickSettingsCardBounds(wr);
+    if (IsRectEmpty(&cards)) return;
     LONG right = std::clamp(static_cast<LONG>(reinterpret_cast<INT_PTR>(anchor)),
                             std::min(mi.rcWork.right, mi.rcWork.left + cards.right - cards.left), mi.rcWork.right);
     LONG top = std::max(br.bottom, mi.rcWork.top) + MulDiv(8, GetDpiForWindow(w), 96);
@@ -1242,34 +1385,45 @@ void NotificationsContentAtTop(wux::FrameworkElement const& grid) {
     logged = true;
 }
 
-void NotificationsAtTop() {
-    NotificationsContentAtTop(nullptr);
-    HWND w = QuickSettingsWindow();
+bool NotificationsAtTop() {
+    auto& s = State();
+    HWND w = s.notificationWindow;
     RECT r{};
-    if (!w || !GetWindowRect(w, &r)) return;
+    if (!NotificationBounds(w, r)) return false;
+    auto grid = g_notificationGrid.get();
+    if (!grid || !grid.XamlRoot() || grid.ActualWidth() <= 1 || grid.ActualHeight() <= 1) return false;
+    auto root = grid.XamlRoot();
+    float scale = static_cast<float>(root.RasterizationScale());
+    LONG width = r.right - r.left, height = r.bottom - r.top;
+    auto rootSize = root.Size();
+    if (!std::isfinite(scale) || scale <= 0 || std::fabs(rootSize.Height * scale - height) > 6) return false;
+    auto location = Locate(grid).pos;
+    if (!std::isfinite(location.x) || !std::isfinite(location.y) || location.y < 0 || location.y >= rootSize.Height) return false;
+    LONG offsetX = std::lround(location.x * scale), offsetY = std::lround(location.y * scale);
+    RECT sample{offsetX, offsetY, offsetX + width, offsetY + height};
+    if (!EqualRect(&sample, &s.notificationAnchorSample)) {
+        s.notificationAnchorSample = sample;
+        return false;
+    }
     wchar_t title[64]{};
     GetWindowTextW(w, title, 64);
     MONITORINFO mi{sizeof(mi)};
-    if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return true;
     UINT dpi = GetDpiForWindow(w);
     // (The sandbox sees the whole screen as its work area: YDesk's reading, ApplyBeacon, has the real one.)
     if (g_workBottom > g_workTop) mi.rcWork.top = g_workTop, mi.rcWork.bottom = g_workBottom;
     else if (mi.rcWork.top == mi.rcMonitor.top) mi.rcWork.top += MulDiv(34, dpi ? dpi : 96, 96);  // (no reading yet: YDesk's bar, 34 dips)
     int top = mi.rcWork.top + MulDiv(12, dpi ? dpi : 96, 96);
-    int width = r.right - r.left, height = r.bottom - r.top, workHeight = mi.rcWork.bottom - mi.rcWork.top;
-    ydesk::Log(L"YDesk: Win+N window '%ls' at [%ld,%ld %dx%d], work area top %ld height %d", title, r.left, r.top, width, height, mi.rcWork.top,
-               workHeight);
+    ydesk::Log(L"YDesk: Win+N stable window '%ls' at [%ld,%ld %ldx%ld]", title, r.left, r.top, width, height);
     // Where Windows laid the first card (the notifications one) out, in screen px: slide the window up
     // so it sits 12 dips under the bar. Only a move (no resize, no re-layout): the part Windows draws
     // moves with the window (10:11: aligning the cards higher instead left them undrawn).
-    auto grid = g_notificationGrid.get();
-    if (!grid || !grid.XamlRoot()) return;
-    float scale = static_cast<float>(grid.XamlRoot().RasterizationScale());
-    int cardTop = r.top + static_cast<int>(std::lround(Locate(grid).pos.y * scale));
+    int cardTop = r.top + offsetY;
     int delta = cardTop - top;
-    if (std::abs(delta) <= 2) return;
-    BOOL moved = SetWindowPos(w, nullptr, r.left, r.top - delta, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    if (std::abs(delta) <= 2) return true;
+    BOOL moved = SetWindowPos(w, nullptr, r.left, top - offsetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     ydesk::Log(L"YDesk: Win+N window slid up %d px (first card %d -> %d): %ls", delta, cardTop, top, moved ? L"ok" : L"refused");
+    return true;  // if Windows refused the move, follow its actual position
 }
 
 // Win+N's sandbox cannot read the screen; YDesk writes how light it is where Win+N opens, and the
@@ -1314,39 +1468,57 @@ void Shown() {
     auto& s = State();
     ULONGLONG now = GetTickCount64();
     if (s.shown) return; // repeated layout/activation notifications must not restart the opening
+    bool notifications = g_target == Target::ShellExperienceHost;
+    HWND window = QuickSettingsWindow();
+    RECT column{};
+    if (notifications) {
+        if (!NotificationBounds(window, column) || !OnScreen(window) || !g_notificationGrid.get()) return;
+        s.notificationWindow = window;
+        SetPropW(window, kNotificationSurface, reinterpret_cast<HANDLE>(1));
+        s.notificationPositioned = false;
+        s.notificationAnchorSample = {};
+    }
     s.shown = true;
     s.shownAt = now;
+    s.behindAt = now;
+    s.behindDirty = !notifications;
+    s.mac = MacLook();
     std::erase_if(s.hosts, [](auto const& h) { return !h->panelRef.get(); });
     std::erase_if(s.cards, [](auto const& c) { return !c.get(); });
     // From the screen where the controls will be (the upper part of Quick Settings' column): Windows
     // has not laid them out yet, and a moment later its own content is on screen.
-    RECT column{};
-    if (HWND window = QuickSettingsWindow()) GetWindowRect(window, &column);
-    column.bottom = column.top + (column.bottom - column.top) * 3 / 5;
-    if (g_target == Target::ShellExperienceHost) {
+    if (notifications) {
         ApplyBeacon();  // (YDesk's reading first: the real work area)
-        NotificationsAtTop();
-    } else QuickSettingsAtAnchor();
-    s.mac = MacLook();
+    } else {
+        QuickSettingsAtAnchor();
+        if (window) GetWindowRect(window, &column);
+        RECT cards = QuickSettingsCardBounds(column);
+        if (!IsRectEmpty(&cards)) {
+            InflateRect(&cards, 8, 8);
+            column = cards;
+        } else {
+            column.bottom = column.top + (column.bottom - column.top) * 3 / 5;
+        }
+    }
     s.hoverLogged = false;
     s.hoverHost = nullptr;
     // The wallpaper's colour for "on" and the sliders (YDesk's style), as the wallpaper is now.
     // (No frame from the wallpaper capture yet, as just after this mod loads: the colour it last
     // had, taken again when the first frame comes, ThemeFromFirstFrame.)
-    bool fromWallpaper = WallpaperTheme(s.theme);
-    if (fromWallpaper) SaveTheme(s.theme);
-    else if (!LoadTheme(s.theme)) s.theme = SystemAccent();
-    s.themePending = true;  // (taken again from the next frame: a paused capture may show the wallpaper before a change)
-    ydesk::Log(L"YDesk: theme colour #%02X%02X%02X (%ls)", s.theme.R, s.theme.G, s.theme.B, fromWallpaper ? L"the wallpaper's" : L"the last one, until the wallpaper's first frame");
-    if (column.right > column.left && s.behind) {
-        SolveLooks(column, false);
-        if (g_target == Target::ShellExperienceHost) ApplyBeacon();
-        s.behind->Update(nullptr, column);
+    if (!notifications) {
+        if (!LoadTheme(s.theme)) s.theme = SystemAccent();
+        s.themePending = true;
+        ydesk::Log(L"YDesk: theme colour #%02X%02X%02X (cached)", s.theme.R, s.theme.G, s.theme.B);
     }
+    if (column.right > column.left && !notifications) SolveLooks(column, false);
     for (auto& h : s.hosts) {
         Place(*h);
         if (h->kind == Kind::Tile) ColourToggles(*h);
         else if (h->kind == Kind::Module) ColourModule(*h);
+    }
+    if (s.behind) {
+        RECT band = GlassBand(s);
+        if (!IsRectEmpty(&band)) s.behind->Update(window, band, true);
     }
     RedrawNow();  // (always: at the same place Layout alone would keep the last picture)
     if (MotionOn()) {
@@ -1355,6 +1527,7 @@ void Shown() {
         s.opening = true;
         ApplyOpening();
     }
+    SyncPanelHandoff();
     Follow(800);
     StartTicking();
     WatchBehind(true);
@@ -1451,7 +1624,10 @@ void FooterReset();
 void Hidden() {
     auto* s = t_state;
     if (!s || !s->shown) return;
+    RestoreHandoffOpacity(*s);
     WriteCards(false);
+    if (s->notificationWindow) RemovePropW(s->notificationWindow, kNotificationSurface);
+    s->notificationWindow = nullptr;
     // The window captures are kept (as YDesk's dock keeps its own); a window that has left is
     // dropped by the next opening's Update.
     WatchBehind(false);
@@ -1486,8 +1662,10 @@ void Hidden() {
 void Settled() {
     auto* s = t_state;
     if (!s || !s->shown) return;
-    WriteCards(true);
-    if (g_target == Target::ShellExperienceHost) NotificationsAtTop();
+    if (g_target == Target::ShellExperienceHost) {
+        for (auto& host : s->hosts) Place(*host);
+        WriteCards(true);
+    }
     // (Diagnostics, once per load: Win+N's two cards' trees, line by line — the empty notifications
     // card and the half-covered clock, 09:26.)
     static bool dumped = false;
@@ -1507,17 +1685,10 @@ void Settled() {
             }
         }
     }
-    RECT all{};
-    bool any = false;
-    for (auto& h : s->hosts)
-        for (auto& p : h->pieces) {
-            if (!p->visible) continue;
-            RECT r{static_cast<LONG>(p->x), static_cast<LONG>(p->y), static_cast<LONG>(p->x + p->w), static_cast<LONG>(p->y + p->h)};
-            if (!any) all = r;
-            else UnionRect(&all, &all, &r);
-            any = true;
-        }
-    if (any && s->behind) s->behind->Update(nullptr, {all.left - 8, all.top - 8, all.right + 8, all.bottom + 8});
+    if (s->behind) {
+        s->behindDirty = true;
+        ThemeFromFirstFrame();
+    }
     RedrawNow();
     LogPlacement(L"settled");
 }
@@ -1531,6 +1702,7 @@ void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG object, LONG c
     DWORD owner=GetWindowThreadProcessId(hwnd,nullptr);
     if(owner != GetCurrentThreadId())return;
     try {
+        if (g_target == Target::ShellExperienceHost && hwnd != QuickSettingsWindow()) return;
         if (OnScreen(hwnd)) Shown();
         else Hidden();
     } catch (...) {
@@ -1544,16 +1716,25 @@ void EnsureShared(wuc::Compositor const& compositor) {
     auto started = GetTickCount64();
     s.gpu = std::make_unique<ydesk::Gpu>(compositor);
     s.wallpaper = std::make_unique<ydesk::WallpaperSource>(*s.gpu);
-    if (!s.wallpaper->Start()) {
+    if (g_target == Target::ShellExperienceHost) {
         s.noCapture = true;
-        ydesk::Log(L"YDesk: no wallpaper capture; the glass shows the windows behind only (cards get the dimmed-glass grey)");
+    } else {
+#ifndef YDESK_CONTROL_CENTER_STANDALONE
+        s.wallpaperPending = true;
+#endif
     }
-    s.behind = std::make_unique<ydesk::BehindWindows>(*s.gpu);
+#ifndef YDESK_CONTROL_CENTER_STANDALONE
+    if (g_target != Target::ShellExperienceHost) {
+        s.behind = std::make_unique<ydesk::BehindWindows>(*s.gpu, true);
+        s.behind->onChange = [] { RedrawSoon(); };
+    }
+#endif
     s.wallpaper->Listen([] {
         RedrawSoon();
+#ifndef YDESK_CONTROL_CENTER_STANDALONE
         ThemeFromFirstFrame();
+#endif
     });
-    s.behind->onChange = [] { RedrawSoon(); };
     s.tintBrush = compositor.CreateColorBrush({30, 255, 255, 255});
     s.glowBrush = compositor.CreateColorBrush({0x1C, 255, 255, 255});
     s.knobBrush = ydesk::TopLit(compositor, 0x30FFFFFF, 0x0AFFFFFF);  // (a knob reads as a button: lit from above)
@@ -1564,6 +1745,9 @@ void EnsureShared(wuc::Compositor const& compositor) {
         if (auto hook = SetWinEventHook(range.first, range.second, nullptr, &OnWindowEvent, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT))
             s.hooks.push_back(hook);
     }
+    if (g_target == Target::ShellExperienceHost)
+        if (auto hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &OnWindowEvent,
+                                        GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT)) s.hooks.push_back(hook);
     // At first XAML creation the shell window still spans an unlaid-out region.
     // Capturing that whole rectangle starts unrelated app captures on the input
     // thread, then Shown immediately throws them away. Capture the actual card
@@ -1572,6 +1756,8 @@ void EnsureShared(wuc::Compositor const& compositor) {
 }
 
 // ---- attaching --------------------------------------------------------------------------------
+
+void ShowLater();
 
 // This mod's layer, first in `panel` (a Grid of Windows'), spanning it, invisible to the pointer;
 // `above`: last instead, over Windows' controls there (the knobs' clear glass).
@@ -1621,6 +1807,7 @@ Host* AddHost(wux::Controls::Panel const& panel, Kind kind,
     // Followed again whenever Windows lays it out anew (a sub-page, the media card coming or going).
     host->layoutToken = fe.LayoutUpdated([](wf::IInspectable const&, wf::IInspectable const&) {
         if (t_state && t_state->shown) Follow(300);
+        else if (g_target == Target::ShellExperienceHost) ShowLater();
     });
     t_step = 9;
     auto* raw = host.get();
@@ -1636,6 +1823,7 @@ Host* AddHost(wux::Controls::Panel const& panel, Kind kind,
 // new controls coloured) just after the controls queued with it are attached.
 bool t_showQueued = false;
 void ShowLater() {
+    if (t_stopping) return;
     if (t_showQueued || !OnScreen(QuickSettingsWindow())) return;
     t_showQueued = true;
     Later([] {
@@ -2018,10 +2206,21 @@ void YDeskOnElementAdded(winrt::Windows::UI::Xaml::FrameworkElement const& eleme
         auto name = element.Name();
         std::wstring kind = type ? type : L"";
         bool wanted = kind == L"ControlCenter.PaginatedToggleButton" || kind == L"QuickActions.AccessibleToggleButton" ||
-                      name == L"ControlCenterRegion" || name == L"MediaTransportControlsRegion" || name == L"SlidersGroup" || name == L"FooterGrid" || name == L"PageContent" ||
+                      name == L"ControlCenterRegion" || name == L"MediaTransportControlsRegion" || name == L"SlidersGroup" || name == L"FooterGrid" ||
+                      name == L"PageContent" || name == L"FullScreenPageRoot" ||
                       name == L"NotificationCenterGrid" || name == L"CalendarCenterGrid";
         if (!wanted) return;
-        Later([weak = winrt::make_weak(element), kind] {
+        auto weak = winrt::make_weak(element);
+#ifdef YDESK_CONTROL_CENTER_STANDALONE
+        if (g_target == Target::ShellHost && name == L"ControlCenterRegion" && element.Dispatcher()) {
+            // The main card establishes the material before the deferred tile and slider work.
+            element.Dispatcher().RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [weak, kind] {
+                if (!t_stopping) if (auto e = weak.get()) AttachNow(e, kind);
+            });
+            return;
+        }
+#endif
+        Later([weak, kind] {
             if (auto e = weak.get()) AttachNow(e, kind);
         });
     } catch (...) {
@@ -2137,6 +2336,14 @@ void ydeskcc::AttachNow(wux::FrameworkElement const& element, std::wstring const
             State().cards.push_back(winrt::make_weak(element));
         if (kind == L"ControlCenter.PaginatedToggleButton" || kind == L"QuickActions.AccessibleToggleButton") {
             AttachTile(element);
+        } else if (name == L"FullScreenPageRoot" && kPageGlass && g_target == Target::ShellHost) {
+            if (auto grid = element.try_as<wux::Controls::Grid>()) {
+                AttachModules(grid, [](wux::FrameworkElement const& p) {
+                    return IsShown(p) ? std::vector<wux::FrameworkElement>{p} : std::vector<wux::FrameworkElement>{};
+                });
+                for (auto& h : State().hosts)
+                    if (h->panelRef.get() == element) h->radius = 26;
+            }
         } else if (name == L"PageContent" && kPageGlass) {
             // A Quick Settings page (Wi-Fi, Bluetooth, Cast = Win+K, Project = Win+P, sound output...):
             // one rounded YDesk glass card behind the whole page, its header included (the page is
@@ -2146,7 +2353,14 @@ void ydeskcc::AttachNow(wux::FrameworkElement const& element, std::wstring const
             wux::DependencyObject up = wux::Media::VisualTreeHelper::GetParent(element);
             while (up && !up.try_as<wux::Controls::Grid>()) up = wux::Media::VisualTreeHelper::GetParent(up);
             if (auto grid = up.try_as<wux::Controls::Grid>()) {
-                AttachModules(grid, [](wux::FrameworkElement const& p) {
+                auto content = winrt::make_weak(element);
+                AttachModules(grid, [content](wux::FrameworkElement const& p) {
+                    if (auto page = content.get()) {
+                        auto dedicated = FindNamed(page, L"FullScreenPageRoot", 12);
+                        if (dedicated && std::ranges::any_of(State().hosts, [&](auto const& h) {
+                                return h->kind == Kind::Module && h->panelRef.get() == dedicated;
+                            })) return std::vector<wux::FrameworkElement>{};
+                    }
                     return IsShown(p) ? std::vector<wux::FrameworkElement>{p} : std::vector<wux::FrameworkElement>{};
                 });
                 for (auto& h : State().hosts)
@@ -2179,7 +2393,10 @@ void ydeskcc::AttachNow(wux::FrameworkElement const& element, std::wstring const
             if (auto grid = element.try_as<wux::Controls::Grid>()) {
                 AttachModules(grid, [](wux::FrameworkElement const& p) { return std::vector<wux::FrameworkElement>{p}; });
                 for (auto& h : State().hosts)
-                    if (h->panelRef.get() == element) h->radius = 26;  // the media card: a rounded module
+                    if (h->panelRef.get() == element) {
+                        h->radius = 26;
+                        h->clearCard = name == L"MediaTransportControlsRegion";
+                    }
             }
             if (name == L"NotificationCenterGrid") NotificationsContentAtTop(element);
         } else if (name == L"SlidersGroup") {
@@ -2243,6 +2460,8 @@ void YDeskUninitializeForCurrentThread() {
         s->liveHooks.clear();
     });
     step(L"ticking", [&] { StopTicking(); });
+    step(L"handoff opacity", [&] { RestoreHandoffOpacity(*s); });
+    step(L"notification layout", [&] { WriteCards(false); });
     step(L"deferred work", [&] { s->later.clear(); t_showQueued = false; });
     step(L"scrollers", [&] {
         for (auto& [ref, token] : s->scrollers)

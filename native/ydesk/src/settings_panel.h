@@ -46,7 +46,6 @@ public:
         }
         EnsureWindow();
         m_previous = GetForegroundWindow() != m_hwnd ? GetForegroundWindow() : m_previous;
-        RefreshProviders();
         try {
             Place();
             m_shown = true;
@@ -63,6 +62,7 @@ public:
         ShowWindow(m_hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(m_hwnd);
         SetFocus(m_hwnd);
+        PostMessageW(m_hwnd, kAttachBackdrop, 0, 0);
     }
     // Another page, in the open window (a second launch to a page).
     void ShowPage(std::wstring page) {
@@ -103,7 +103,7 @@ private:
         bool adjustable = false;
         std::wstring sw;  // a switch: the setting it flips (its knob turns into a lens while held)
     };
-    static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62;
+    static constexpr UINT kRedraw = WM_APP + 61, kReleaseBackdrop = WM_APP + 62, kAttachBackdrop = WM_APP + 63;
     static constexpr float kPad = 14;  // (the soft lift only: the window region below makes everything outside it not part of the window)
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
@@ -117,9 +117,12 @@ private:
     winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr}, m_content{nullptr}, m_body{nullptr};
     wuc::SpriteVisual m_veil{nullptr};
+    wuc::CompositionLinearGradientBrush m_selectionBrush{nullptr};
     wuc::CompositionRoundedRectangleGeometry m_veilShape{nullptr};
     FolderRim m_rim;
     Backdrop m_backdrop;
+    GlassMode m_glassMode = GlassMode::Automatic;
+    bool m_darkInk = false;
     std::vector<Hit> m_hits;
     std::vector<Row> m_rows;
     RECT m_window{};
@@ -134,12 +137,11 @@ private:
     std::wstring m_capturing;  // setting id whose shortcut is being captured
     int m_snapWant = -1; bool m_explorerPending = false;
     bool m_shown = false, m_restartPending = false, m_rendering = false, m_queued = false, m_placing = false;
-    bool m_powerInstalled = false, m_powerRunning = false, m_windhawkRunning = false;
-    std::wstring m_providerSummary;
-    unsigned long long m_powerPrivate = 0, m_adapterPrivate = 0;
-    size_t m_powerProcesses = 0, m_adapterProcesses = 0;
-    int m_wheelState = -1, m_folderState = -1;
-    std::wstring m_error, m_providerNotice;
+    bool m_powerRunning = false;
+    unsigned long long m_powerPrivate = 0;
+    size_t m_powerProcesses = 0;
+    int m_wheelState = -1;
+    std::wstring m_error;
 
     float Px(float n) const { return n * m_scale; }
     float BodyH() const { return m_bodyBottom - m_bodyTop; }
@@ -189,6 +191,7 @@ private:
         struct Reset { bool& value; ~Reset() { value = false; } } reset{m_placing};
         bool wasVisible = IsWindowVisible(m_hwnd) != FALSE;
         if (wasVisible) ShowWindow(m_hwnd, SW_HIDE);
+        m_behind->SetSuspended(true);
         POINT cursor{}; GetCursorPos(&cursor);
         MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi);
         // Put the HWND on the selected monitor before reading its actual DPI.
@@ -229,6 +232,7 @@ private:
         m_root.Children().InsertAtTop(m_glass->Visual());
         auto const& c = m_gpu.Compositor();
         m_veil = c.CreateSpriteVisual();
+        m_selectionBrush = SelectionHighlight(c);
         m_veilShape = c.CreateRoundedRectangleGeometry();
         m_veil.Clip(c.CreateGeometricClip(m_veilShape));
         m_veil.Offset({Px(kPad), Px(kPad), 0});
@@ -245,10 +249,17 @@ private:
         m_root.Children().InsertAtTop(m_content);
         m_frost = std::make_unique<TextFrost>(m_gpu, m_scale);
         m_content.Offset({Px(kPad), Px(kPad), 0});
-        UpdateBackdrop();
+        if (wasVisible) DwmFlush();
+        m_backdrop = ReadBackdrop(PanelScreen());
+        m_lastSample = GetTickCount64();
+        m_samplePending = !m_backdrop.valid;
+        ApplyMaterial(true);
         m_glass->Layout(Px(kPad), Px(kPad), Px(m_width), Px(m_height), {x, y}, static_cast<float>(w), 1,
             x + Px(kPad), y + Px(kPad));
-        if (wasVisible && m_shown) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        if (wasVisible && m_shown) {
+            ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            PostMessageW(m_hwnd, kAttachBackdrop, 0, 0);
+        }
     }
     static constexpr UINT_PTR kBehindTimer = 7, kLiveTimer = 8;
     size_t m_underSig = 0; ULONGLONG m_lastSample = 0; bool m_samplePending = false;
@@ -265,22 +276,28 @@ private:
         return h;
     }
     // Every 250 ms while open: when what is under the panel changed, the captures are collected again (so a window that
-    // was in front and is no longer does not linger in the glass), and how light it is there is read again (at most about
-    // once a second, with the panel itself left out of the reading), so the glass follows light and dark backgrounds.
+    // was in front and is no longer does not linger in the glass). Read it on the next tick with this panel excluded.
     void LiveTick() {
         if (!m_shown || !m_glass || !m_behind || IsIconic(m_hwnd) || m_placing || m_rendering) return;
         size_t sig = UnderSignature(); ULONGLONG now = GetTickCount64();
         if (sig != m_underSig) { m_underSig = sig; m_samplePending = true; RefreshBehind(); }
+        if (m_glassMode != CurrentGlassMode()) {
+            ApplyMaterial(true);
+            m_glass->Redraw();
+            Render();
+        }
+        if (m_glassMode != GlassMode::Automatic) return;
         if (!m_samplePending && now - m_lastSample < 6000) return;
-        if (now - m_lastSample < 1000) return;
+        if (now - m_lastSample < 250) return;
         m_samplePending = false; m_lastSample = now;
         RECT panel = PanelScreen();
-        SetWindowDisplayAffinity(m_hwnd, 0x11 /* WDA_EXCLUDEFROMCAPTURE */);
+        if (!SetWindowDisplayAffinity(m_hwnd, 0x11 /* WDA_EXCLUDEFROMCAPTURE */)) return;
         DwmFlush();
         Backdrop b = ReadBackdrop(panel);
         SetWindowDisplayAffinity(m_hwnd, 0);
         if (!b.valid) return;
-        if (std::fabs(b.mean - m_backdrop.mean) < 0.04f && std::fabs(b.bright - m_backdrop.bright) < 0.04f && std::fabs(b.busy - m_backdrop.busy) < 0.02f) return;
+        if (m_backdrop.valid && std::fabs(b.mean - m_backdrop.mean) < 0.04f &&
+            std::fabs(b.bright - m_backdrop.bright) < 0.04f && std::fabs(b.busy - m_backdrop.busy) < 0.02f) return;
         m_backdrop = b;
         ApplyMaterial();
         m_glass->Redraw();
@@ -295,80 +312,52 @@ private:
     void RefreshBehind() {
         RECT panel = PanelScreen();
         m_behind->Update(m_hwnd, {panel.left - 8, panel.top - 8, panel.right + 8, panel.bottom + 8});
-        m_glass->Redraw();
+        if (!m_queued && PostMessageW(m_hwnd, kRedraw, 0, 0)) m_queued = true;
     }
     RECT PanelScreen() const {
         return {m_window.left + static_cast<LONG>(Px(kPad)), m_window.top + static_cast<LONG>(Px(kPad)),
             m_window.right - static_cast<LONG>(Px(kPad)), m_window.bottom - static_cast<LONG>(Px(kPad))};
     }
-    void ApplyMaterial() {
-        // Same solve, veil and text protection as StartPanel::Show; keep the
-        // sampled look stable until this panel is opened/moved again.
-        auto look = SolveGlass(Glass::Tinted, m_backdrop);
-        // A reading surface: whatever is behind (a busy window, bright wallpaper), the words stay legible. A dark
-        // veil of at least this strength, more frost under the words and a firmer halo.
-        constexpr unsigned kReadingVeil = 0x1E;
-        if ((look.veil >> 24) < kReadingVeil) look.veil = (kReadingVeil << 24) | 0x0C1018;
+    void ApplyMaterial(bool first = false) {
+        m_glassMode = CurrentGlassMode();
+        auto look = SolveGlass(Glass::Tinted, m_backdrop, m_glassMode);
+        float luminance = m_backdrop.valid ? 0.8f * m_backdrop.mean + 0.2f * m_backdrop.bright : 0.0f;
+        float threshold = first ? 0.37f : m_darkInk ? 0.33f : 0.41f;
+        m_darkInk = m_glassMode == GlassMode::Light ||
+                    (m_glassMode == GlassMode::Automatic && luminance >= threshold);
+        if ((look.veil >> 24) >= 0xE6) {
+            if (m_darkInk) look.veil = 0xF4F3F5FA;
+        } else if (m_darkInk) {
+            look.veil = luminance >= 0.37f ? 0x27F3F5FA : 0xA0F3F5FA;
+        } else {
+            look.veil = luminance < 0.37f ? 0x300C1018 : 0xA00C1018;
+        }
         look.frost = std::max(look.frost, 3.5f);
-        look.halo = std::max(look.halo, 0.32f);
+        look.halo = m_darkInk ? 0.0f : std::max(look.halo, 0.32f);
         m_veil.Brush(m_gpu.Compositor().CreateColorBrush(Argb(look.veil)));
         m_glass->SetAdaptive(look.lo, look.hi, look.shadow);
         m_glass->SetDepth(look.depth);
         m_frost->SetAmount(Px(look.frost));
         m_halo = look.halo;
     }
-    void UpdateBackdrop() {
-        RECT panel = PanelScreen();
-        // Read only while the settings window is not on the sampled pixels.
-        DwmFlush();
-        m_backdrop = ReadBackdrop(panel);
-        ApplyMaterial();
-        m_behind->SetSuspended(false);
-        m_behind->Update(m_hwnd, {panel.left - 8, panel.top - 8, panel.right + 8, panel.bottom + 8});
-    }
-    void RefreshProviders() {
-        // The read-only provider summary (provider_status.h): version, running, how many enabled.
-        {
-            bool zh = _wcsnicmp(ToolText(L"en", L"zh"), L"zh", 2) == 0;
-            auto info = ReadProviders();
-            int counts[4]{};
-            for (auto const& tool : kProductivityTools) counts[ToolHealthState(tool, info, nullptr)]++;
-            m_providerSummary = ProviderSummary(info, zh) + L"\n" +
-                (zh ? L"YDesk 工具：" + std::to_wstring(counts[0]) + L" 个就绪，" + std::to_wstring(counts[1]) + L" 个在 PowerToys 中已关闭，" +
-                          std::to_wstring(counts[2] + counts[3]) + L" 个需要先打开其模块"
-                    : L"YDesk tools: " + std::to_wstring(counts[0]) + L" ready, " + std::to_wstring(counts[1]) + L" off in PowerToys, " +
-                          std::to_wstring(counts[2] + counts[3]) + L" waiting for their module");
-        }
+    void RefreshRuntime() {
         auto directory = PowerToysDirectory();
-        m_powerInstalled = !directory.empty(); m_powerRunning = m_powerInstalled && ToolProcessRunning(directory + L"PowerToys.exe");
-        m_wheelState = BrowserWheelState();
-        DWORD disabled{}, size = sizeof(disabled);
-        m_folderState = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Windhawk\\Engine\\Mods\\explorer-details-better-file-sizes",
-            L"Disabled", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &disabled, &size) == ERROR_SUCCESS ? !disabled : -1;
-        if (!BundledAdapterDirectory().empty()) m_folderState = IntegratedAdapterState(L"explorer-details-better-file-sizes");
-        m_powerPrivate = 0; m_adapterPrivate = 0;
-        auto powers = RuntimeProcesses(directory), adapters = RuntimeProcesses(BundledAdapterDirectory());
-        m_powerProcesses = powers.size(); m_adapterProcesses = adapters.size();
+        m_powerRunning = !directory.empty() && ToolProcessRunning(directory + L"PowerToys.exe");
+        m_powerPrivate = 0;
+        auto powers = RuntimeProcesses(directory);
+        m_powerProcesses = powers.size();
         for (auto const& p : powers) m_powerPrivate += p.privateBytes;
-        for (auto const& p : adapters) m_adapterPrivate += p.privateBytes;
-        m_windhawkRunning = false;
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snapshot != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W entry{sizeof(entry)};
-            if (Process32FirstW(snapshot, &entry)) do {
-                if (!_wcsicmp(entry.szExeFile, L"windhawk.exe")) { m_windhawkRunning = true; break; }
-            } while (Process32NextW(snapshot, &entry));
-            CloseHandle(snapshot);
-        }
-        if (!BundledAdapterDirectory().empty()) m_windhawkRunning = !RuntimeProcesses(BundledAdapterDirectory() + L"windhawk.exe", true).empty();
     }
-    wuc::SpriteVisual Plate(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned color) {
+    wuc::SpriteVisual Plate(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, wuc::CompositionBrush const& brush) {
         auto const& c = m_gpu.Compositor(); auto v = c.CreateSpriteVisual();
-        v.Brush(c.CreateColorBrush(Argb(color)));
+        v.Brush(brush);
         auto shape = c.CreateRoundedRectangleGeometry(); shape.Size({Px(w), Px(h)}); shape.CornerRadius({Px(r), Px(r)});
         v.Clip(c.CreateGeometricClip(shape)); v.Offset({Px(x), Px(y), 0}); v.Size({Px(w), Px(h)});
         root.Children().InsertAtTop(v);
         return v;
+    }
+    wuc::SpriteVisual Plate(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned color) {
+        return Plate(root, x, y, w, h, r, m_gpu.Compositor().CreateColorBrush(Argb(color)));
     }
     // The faces: Latin in Segoe UI Variable (Display for titles, Text for body); Chinese in Microsoft YaHei UI, Light for body
     // and Semibold-weight for titles, so both read open and even.
@@ -378,9 +367,12 @@ private:
         if (HasCjk(text)) return strong ? L"Microsoft YaHei UI" : L"Microsoft YaHei UI Light";
         return strong ? L"Segoe UI Variable Display" : L"Segoe UI Variable Text";
     }
+    D2D1_COLOR_F Ink(float alpha, bool white = false) const {
+        return m_darkInk && !white ? D2D1::ColorF(0.09f, 0.10f, 0.13f, alpha) : D2D1::ColorF(1, 1, 1, alpha);
+    }
     void Text(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, float h,
-              float font = 13, float alpha = 1, bool strong = false, wchar_t const* family = L"Segoe UI Variable Text") {
-        family = FaceFor(text, strong, family);
+              float font = 13, float alpha = 1, bool strong = false, bool white = false) {
+        auto family = FaceFor(text, strong, L"Segoe UI Variable Text");
         if (text.empty() || w <= 0 || h <= 0) return;
         int width = static_cast<int>(std::ceil(Px(w))), height = static_cast<int>(std::ceil(Px(h)));
         auto surface = m_gpu.NewSurface(width, height);
@@ -393,7 +385,7 @@ private:
         if (FAILED(m_gpu.DWrite()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(),
             static_cast<float>(width), static_cast<float>(height), layout.put()))) return;
         m_gpu.Paint(surface, [&](ID2D1DeviceContext* dc) {
-            winrt::com_ptr<ID2D1SolidColorBrush> ink; dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, alpha), ink.put());
+            winrt::com_ptr<ID2D1SolidColorBrush> ink; dc->CreateSolidColorBrush(Ink(alpha, white), ink.put());
             dc->DrawTextLayout({0, 0}, layout.get(), ink.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         });
         DWRITE_TEXT_METRICS metrics{}; layout->GetMetrics(&metrics);
@@ -407,7 +399,7 @@ private:
                 std::function<void(int)> action, float hitY, float contentY = -1, bool selected = false, bool enabled = true, bool accent = false) {
         int index = static_cast<int>(m_hits.size());
         Plate(root, x, y, w, 32, 12, !enabled ? 0x12FFFFFF : index == m_focus ? 0x6AFFFFFF : accent ? 0xE03C9DEA : selected ? 0x46FFFFFF : 0x25FFFFFF);
-        Text(root, title, x + 11, y + 7, w - 20, 24, 12.5f, enabled ? 1 : 0.55f, selected);
+        Text(root, title, x + 11, y + 7, w - 20, 24, 12.5f, enabled ? 1 : 0.55f, selected, accent && enabled && index != m_focus);
         if (enabled) m_hits.push_back({{x, hitY, x + w, hitY + 32}, std::move(action), contentY});
     }
     static wchar_t const* PageName(int page) {
@@ -439,13 +431,27 @@ private:
         STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
         if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
     }
+    static void LaunchUpdater() {
+        wchar_t self[MAX_PATH]{}; GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring dir = self; dir.resize(dir.find_last_of(L'\\'));
+        std::wstring setup = dir + L"\\ydesk-setup.exe";
+        if (GetFileAttributesW(setup.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            ProductivityError(L"YDesk Setup & Updater (ydesk-setup.exe) is not installed beside YDesk yet.",
+                              L"当前 YDesk 目录尚未安装更新器（ydesk-setup.exe）。");
+            return;
+        }
+        std::wstring command = L"\"" + setup + L"\" --update";
+        STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+        if (CreateProcessW(setup.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+            AllowSetForegroundWindow(pi.dwProcessId);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
     void Note(std::wstring title, std::wstring detail, float height = 88) {
         m_rows.push_back({RowKind::Note, L"", std::move(title), std::move(detail), nullptr, {}, height});
     }
     std::wstring ProviderStatus(int enabled) const {
-        if (enabled < 0) return ToolText(L"Module not installed", L"未安装模块");
-        return std::wstring(enabled ? ToolText(L"Enabled", L"已启用") : ToolText(L"Disabled", L"已关闭")) + L" · " +
-            (m_windhawkRunning ? ToolText(L"Adapter runtime running", L"适配运行组件正在运行") : ToolText(L"Adapter runtime stopped", L"适配运行组件已停止"));
+        return enabled ? ToolText(L"Enabled", L"已启用") : ToolText(L"Disabled", L"已关闭");
     }
     void Rows() {
         m_rows.clear();
@@ -454,6 +460,11 @@ private:
             Setting(L"ui.language", L"Language", L"语言", L"Changes interface language after restarting YDesk.", L"重启 YDesk 后更换界面语言。");
             Setting(L"start.own", L"YDesk Start menu", L"YDesk 开始菜单", L"Use YDesk's Start experience for the Windows key.", L"使用 YDesk 开始菜单响应 Win 键。");
             Setting(L"desktop.cover", L"Hide Windows taskbar", L"隐藏 Windows 任务栏", L"Use the YDesk Dock while YDesk runs. Restarts YDesk to apply; desktop files stay in place.", L"运行 YDesk 时使用其 Dock，重启 YDesk 后生效。桌面文件保留原位。");
+            Action(ToolText(L"Check & Sync Update", L"检查并同步更新"),
+                   ToolText(L"Open YDesk Setup & Updater to apply an update package or check GitHub Releases in place, keeping your layout, pins and settings.",
+                            L"打开 YDesk 安装与同步更新器，直接应用更新包或同步 GitHub 最新版本，完整保留你的布局、固定项与设置。"),
+                   [this] { if (!ConfirmDraft()) return; LaunchUpdater(); }, 86);
+            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Update", L"更新"));
             Note(ToolText(L"Changes stay under your control", L"设置由你掌握"), ToolText(L"Apply saves only your changed preferences. Options marked Restart take effect after YDesk restarts.", L"应用仅保存你修改的项目。标有“重启”的项目会在重启 YDesk 后生效。"));
             break;
         case 1:
@@ -476,13 +487,15 @@ private:
             });
             Note(ToolText(L"App windows", L"应用窗口"), ToolText(L"Dock keeps window restore size and cycles through an app's windows. Minimize to tray is available on running apps' right-click menus.", L"Dock 保留窗口恢复尺寸，并按顺序切换应用窗口。运行中应用的右键菜单提供“缩小到托盘”。"), 106);
             break;
-            Setting(L"winkeys.space", L"Win+Space in YDesk style", L"Win+Space 使用 YDesk 样式", L"The input method list opens in YDesk glass under the input indicator. Space moves along, Shift+Space goes back, letting go of Windows chooses. Restart YDesk to apply.", L"输入法列表用 YDesk 玻璃样式显示在输入指示下方。空格切换下一个，Shift+空格返回，松开 Windows 键确认。重启 YDesk 后生效。");
-            Setting(L"winkeys.h", L"Win+H in YDesk style", L"Win+H 使用 YDesk 样式", L"Voice typing opens in YDesk glass. Restart YDesk to apply.", L"语音输入用 YDesk 玻璃样式显示。重启 YDesk 后生效。");
         case 3:
             Setting(L"statusbar.enabled", L"Show status bar", L"显示状态栏", L"Show the bar at the top of the screen. When off, nothing is shown there; open Settings from Apps.", L"在屏幕顶部显示状态栏。关闭后顶部不显示任何内容；可从 Apps 打开设置。");
             Setting(L"statusbar.reserve", L"Reserve space for status bar", L"为状态栏预留空间", L"Keep maximized windows below the top bar.", L"让最大化窗口保持在顶部状态栏下方。");
-            Setting(L"statusbar.tray", L"Show tray apps", L"显示托盘应用", L"Keep native application tray functions available in YDesk.", L"在 YDesk 中保留应用原有的托盘功能。");
+            Setting(L"statusbar.tray", L"Enable tray integration", L"启用系统托盘", L"Keep native application tray functions available in YDesk.", L"在 YDesk 中保留应用原有的托盘功能。");
+            Setting(L"winkeys.space", L"Win+Space in YDesk style", L"Win+Space 使用 YDesk 样式", L"The input method list opens in YDesk glass under the input indicator. Space moves along, Shift+Space goes back, letting go of Windows chooses. Restart YDesk to apply.", L"输入法列表用 YDesk 玻璃样式显示在输入指示下方。空格切换下一个，Shift+空格返回，松开 Windows 键确认。重启 YDesk 后生效。");
+            Setting(kNativeVoiceGlassId, L"Win+H in YDesk style", L"Win+H 使用 YDesk 样式", L"Use YDesk glass on the Windows voice typing panel. Changes take effect after saving.", L"为 Windows 原生语音输入面板应用 YDesk 果冻玻璃。保存后生效。");
             Action(ToolText(L"Arrange tray icons", L"整理托盘图标"), ToolText(L"Open the tray grid. Right-click icons to pin or unpin, and drag to reorder.", L"打开托盘网格，右键固定或取消固定图标，拖动调整顺序。"), [this] { if (onArrangeTray) onArrangeTray(); });
+            Header(ToolText(L"Visible items", L"显示项目"));
+            for (auto const& widget : kBarWidgets) Setting(widget.id, widget.en, widget.zh, L"", L"");
             break;
         case 4: BuildTools(); break;
         default: if (m_page >= 100) BuildModulePage(m_page - 100); else BuildTools(); break;
@@ -673,6 +686,7 @@ private:
             ResetModule(L"colorpicker.");
         }
     }    void BuildTools() {
+        m_wheelState = BrowserWheelState();
         Header(ToolText(L"PowerToys features", L"PowerToys 功能"));
         Module(L"awake", ToolText(L"Awake", L"保持唤醒"), 100);
         for (size_t i = 0; i < std::size(kCatalog); ++i) Module(kCatalog[i].id, ToolText(kCatalog[i].en, kCatalog[i].zh), 102 + static_cast<int>(i));
@@ -692,20 +706,20 @@ private:
         Action(L"YDesk Toolkit", ToolText(L"The safety panel that works even if YDesk's own UI is stuck: settings, loaded modules, safe mode, exit. Hotkey Ctrl+Win+Y.", L"即使 YDesk 界面卡住也能用的安全面板：设置、已加载模块、安全模式、退出。快捷键 Ctrl+Win+Y。"), [] { LaunchToolkit(); }, 88);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Open", L"打开"));
         Header(ToolText(L"Other Windows add-ons", L"其他 Windows 附加功能"));
-        Action(ToolText(L"Browser tab wheel", L"浏览器标签栏滚轮"), ProviderStatus(m_wheelState) + L"\n" + (m_providerNotice.empty() ?
-            (BundledAdapterDirectory().empty() ? ToolText(L"Uses the separately installed module.", L"使用独立安装的模块。") : ToolText(L"Included adapter. Complete an action, then refresh status.", L"内置适配。操作完成后刷新状态。")) : m_providerNotice), [this] {
+        Action(ToolText(L"Browser tab wheel", L"浏览器标签栏滚轮"), ProviderStatus(m_wheelState) + L"\n" +
+            ToolText(L"Scroll over tabs in a supported browser to switch tabs.", L"在支持的浏览器标签上滚动即可切换标签页。"), [this] {
             RequestBrowserWheelEnabled(BrowserWheelState() != 1);
-            m_providerNotice = ToolText(L"After any permission prompt, refresh status below.", L"若弹出权限提示，请处理后点击下方“刷新状态”。");
-            RefreshProviders(); Render();
+            Render();
         }, 96);
         m_rows.back().id = L"browser-wheel";
     }
     void BuildRuntime() {
+        RefreshRuntime();
         bool bundled = !BundledPowerToysDirectory().empty();
         Note(ToolText(L"YDesk runtime control", L"YDesk 运行管理"), bundled ?
             ToolText(L"Original feature implementations are bundled. Start, stop and resource readings below use exact program paths.", L"原功能实现已放入 YDesk。以下启停与资源统计按实际程序路径识别。") :
             ToolText(L"Integrated runtime files are not present beside this YDesk executable.", L"当前 YDesk 程序目录还没有接入运行组件。"), 100);
-        Setting(L"runtime.manage", L"Start and stop with YDesk", L"随 YDesk 启停", L"Starts the included productivity runner and enabled adapters; graceful shutdown on YDesk exit. Requires integrated runtime files.", L"启动内置效率组件与已启用适配；退出时正常停止组件。需要程序目录中的运行文件。");
+        Setting(L"runtime.manage", L"Start and stop with YDesk", L"随 YDesk 启停", L"Starts the included productivity runner and stops it when YDesk exits.", L"随 YDesk 启动和退出内置效率组件。");
         auto memory = [](unsigned long long bytes) { return std::to_wstring((bytes + 524288) / 1048576) + L" MB"; };
         Note(ToolText(L"Productivity runtime", L"效率运行组件"), std::wstring(m_powerRunning ? ToolText(L"Running", L"正在运行") : ToolText(L"Stopped", L"已停止")) +
             L" · " + std::to_wstring(m_powerProcesses) + ToolText(L" processes · private memory ", L" 个进程 · 专用内存 ") + memory(m_powerPrivate) +
@@ -718,37 +732,8 @@ private:
             Action(ToolText(L"Stop productivity runtime", L"停止效率运行组件"), ToolText(L"Uses the original runner's exit mechanism; does not terminate processes by name.", L"使用原运行组件的退出机制，不按程序名称强制结束进程。"), [] { LaunchIntegratedAction(L"stop-power"); });
             m_rows.back().id = L"button:" + std::wstring(ToolText(L"Stop", L"停止"));
         }
-        Note(ToolText(L"Optional adapters", L"可选适配"), std::to_wstring(m_adapterProcesses) + ToolText(L" processes · private memory ", L" 个进程 · 专用内存 ") + memory(m_adapterPrivate) +
-            L"\n" + ToolText(L"Browser and Explorer host memory is not included in this process reading.", L"此处的进程统计不包含浏览器和 Explorer 宿主本身的内存。"), 94);
-        if (!BundledAdapterDirectory().empty()) {
-            wchar_t const* namesEn[] = {L"Browser tab wheel", L"Explorer folder sizes", L"Control Center", L"Top taskbar positioning", L"Start menu styling", L"Taskbar styling"};
-            wchar_t const* namesZh[] = {L"标签栏滚轮切换", L"资源管理器文件夹大小", L"控制中心", L"顶部任务栏定位", L"开始菜单样式", L"任务栏样式"};
-            for (size_t i = 0; i < std::size(kIntegratedAdapterIds); ++i) {
-                std::wstring id = kIntegratedAdapterIds[i];
-                int state = IntegratedAdapterState(id);
-                Action(ToolText(namesEn[i], namesZh[i]), ProviderStatus(state), [this, id] {
-                    auto action = std::wstring(IntegratedAdapterState(id) == 1 ? L"disable:" : L"enable:") + id;
-                    LaunchIntegratedAction(action.c_str());
-                    m_providerNotice = ToolText(L"Action submitted. Refresh after completion.", L"操作已提交，完成后刷新状态。");
-                });
-                m_rows.back().id = L"button:" + std::wstring(state == 1 ? ToolText(L"Turn off", L"关闭") : ToolText(L"Turn on", L"启用"));
-            }
-            Action(ToolText(L"Start adapters", L"启动适配组件"), ToolText(L"Runs the portable engine with only the selected module files.", L"运行便携引擎，只携带选中的模块文件。"), [] { LaunchIntegratedAction(L"start-adapters"); });
-            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Start", L"启动"));
-            Action(ToolText(L"Stop adapters", L"停止适配组件"), ToolText(L"Asks the included engine to exit and unload its own modules.", L"让内置引擎正常退出并卸载自己的模块。"), [] { LaunchIntegratedAction(L"stop-adapters"); });
-            m_rows.back().id = L"button:" + std::wstring(ToolText(L"Stop", L"停止"));
-        }
-        Action(ToolText(L"Refresh runtime status", L"刷新运行状态"), ToolText(L"Read current processes and settings. No resident status polling.", L"读取当前进程和设置，不在后台持续轮询。"), [this] { if (!m_model.Dirty()) m_model.Reload(); RefreshProviders(); Render(); });
+        Action(ToolText(L"Refresh runtime status", L"刷新运行状态"), ToolText(L"Read current processes and settings. No resident status polling.", L"读取当前进程和设置，不在后台持续轮询。"), [this] { if (!m_model.Dirty()) m_model.Reload(); Render(); });
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Refresh", L"刷新"));
-    }
-    void OpenWindhawk() {
-        // Launch only the already-installed application, never modify its
-        // preferences from this settings page.
-        wchar_t folder[MAX_PATH]{};
-        if (!SHGetSpecialFolderPathW(nullptr, folder, CSIDL_PROGRAM_FILES, FALSE)) return;
-        std::wstring exe = std::wstring(folder) + L"\\Windhawk\\windhawk.exe";
-        if (!ToolFileExists(exe) || reinterpret_cast<INT_PTR>(ShellExecuteW(m_hwnd, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            ProductivityError(L"Open Windhawk from its installed shortcut to configure this module.", L"请从已安装的 Windhawk 快捷方式打开并配置此模块。");
     }
     std::wstring ValueLabel(std::wstring const& id) const {
         auto value = m_model.Value(id);
@@ -906,10 +891,10 @@ private:
         return (argb & 0xFF000000) | ch(16) | ch(8) | ch(0);
     }
     // A glyph centred in a box (dips): measured, so every icon sits in the middle whatever its own metrics.
-    wuc::SpriteVisual Icon(wuc::ContainerVisual const& root, wchar_t const* glyph, float size, float x, float y, float w, float h, float alpha = 0.96f) {
+    wuc::SpriteVisual Icon(wuc::ContainerVisual const& root, wchar_t const* glyph, float size, float x, float y, float w, float h, float alpha = 0.96f, bool white = false) {
         auto const& c = m_gpu.Compositor();
         auto v = c.CreateSpriteVisual();
-        auto t = m_gpu.MakeText(glyph, Px(size), D2D1::ColorF(1, 1, 1, alpha), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons", 0);
+        auto t = m_gpu.MakeText(glyph, Px(size), Ink(alpha, white), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons", 0);
         if (!t.surface) return v;
         v.Brush(c.CreateSurfaceBrush(t.surface));
         v.Size({t.width, t.height});
@@ -925,7 +910,8 @@ private:
     void Switch(wuc::ContainerVisual const& root, std::wstring const& id, float x, float y, bool on, bool focused, bool hot) {
         auto const& c = m_gpu.Compositor();
         if (focused) Plate(root, x - 4, y - 4, kTrackW + 8, kTrackH + 8, (kTrackH + 8) / 2, 0x40FFFFFF);
-        Plate(root, x, y, kTrackW, kTrackH, kTrackH / 2, on ? kAccent : (hot ? 0x48FFFFFF : 0x38FFFFFF));
+        unsigned off = m_darkInk ? (hot ? 0x4618202D : 0x3418202D) : (hot ? 0x48FFFFFF : 0x38FFFFFF);
+        Plate(root, x, y, kTrackW, kTrackH, kTrackH / 2, on ? kAccent : off);
         float rest = on ? kTravel : 0, kx = x + 2 + rest, ky = y + 2;
         if (m_pressedSwitch == id) {
             // The lens, in a layer of its own so a drag moves it without drawing the page again.
@@ -967,11 +953,12 @@ private:
     void Chip(wuc::ContainerVisual const& root, std::wstring const& text, float x, float y, float w, bool focused, wchar_t const* glyph = nullptr, bool accent = false) {
         bool hot = static_cast<int>(m_hits.size()) == m_hover;
         if (focused) Plate(root, x - 3, y - 3, w + 6, 34, 17, 0x40FFFFFF);
-        Plate(root, x, y, w, 28, 14, accent ? kAccent : hot ? 0x36FFFFFF : kTile);
+        Plate(root, x, y, w, 28, 14, accent ? kAccent : kTile);
+        if (hot && !accent) Plate(root, x, y, w, 28, 14, m_selectionBrush);
         auto ts = Measure(text, 400, 12.5f, accent);
         float glyphW = glyph ? 14.0f : 0.0f, tx = x + (w - ts.width - glyphW) / 2;
-        Text(root, text, tx, y + (28 - ts.height) / 2 - 1, ts.width + 4, ts.height + 2, 12.5f, 0.96f, accent);
-        if (glyph) Icon(root, glyph, 9, tx + ts.width + 1, y, 14, 28, 0.8f);
+        Text(root, text, tx, y + (28 - ts.height) / 2 - 1, ts.width + 4, ts.height + 2, 12.5f, 0.96f, accent, accent);
+        if (glyph) Icon(root, glyph, 9, tx + ts.width + 1, y, 14, 28, 0.8f, accent);
     }
     // Minimize, maximize / restore, close: Windows' buttons, Windows' glyphs, top right as in every app.
     void CaptionButtons() {
@@ -986,9 +973,10 @@ private:
             int index = static_cast<int>(m_hits.size());
             bool hot = index == m_hover || index == m_focus;
             if (hot) {
-                Plate(m_content, x + 2, y0, bw - 4, bh, 10, buttons[i].close ? 0xF0C42B1C : 0x24FFFFFF);
+                if (buttons[i].close) Plate(m_content, x + 2, y0, bw - 4, bh, 10, 0xF0C42B1C);
+                else Plate(m_content, x + 2, y0, bw - 4, bh, 10, m_selectionBrush);
             }
-            Icon(m_content, buttons[i].glyph, 10, x + 2, y0, bw - 4, bh, hot ? 1.0f : 0.85f);
+            Icon(m_content, buttons[i].glyph, 10, x + 2, y0, bw - 4, bh, hot ? 1.0f : 0.85f, hot && buttons[i].close);
             AddHit(x + 2, y0, x + bw - 2, y0 + bh, buttons[i].action);
         }
     }
@@ -1011,8 +999,7 @@ private:
             float y = 92.0f + i * 40;
             bool current = i == navPage;
             int index = static_cast<int>(m_hits.size());
-            if (current) Plate(m_content, 18, y, kSide - 16, 36, 14, 0x30FFFFFF);
-            else if (index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 16, 36, 14, index == m_focus ? 0x26FFFFFF : 0x14FFFFFF);
+            if (current || index == m_focus || index == m_hover) Plate(m_content, 18, y, kSide - 16, 36, 14, m_selectionBrush);
             Icon(m_content, kGlyph[i], 15, 24, y, 28, 36, current ? 0.97f : 0.85f);
             Text(m_content, PageName(i), 58, y + 8, kSide - 64, 22, 13.5f, current ? 0.97f : 0.88f, current);
             AddHit(18, y, kSide + 2, y + 36, [this, i](int) { m_page = i; m_scroll = 0; m_focus = -1; m_error.clear(); Render(); });
@@ -1035,7 +1022,8 @@ private:
         if (m_page >= 100) {
             int index = static_cast<int>(m_hits.size());
             bool hot = index == m_hover || index == m_focus;
-            Plate(m_content, cx, 14, 30, 30, 15, hot ? 0x36FFFFFF : kTile);
+            Plate(m_content, cx, 14, 30, 30, 15, kTile);
+            if (hot) Plate(m_content, cx, 14, 30, 30, 15, m_selectionBrush);
             Icon(m_content, L"\xE76B", 11, cx, 14, 30, 30, 0.95f);
             AddHit(cx, 14, cx + 30, 44, [this](int) { m_page = 4; m_scroll = 0; m_focus = -1; Render(); });
             tx += 42;
@@ -1151,7 +1139,7 @@ private:
                 if (row.id != L"awake") switchFor(row.id + L".enabled", right - kTrackW - 26);
                 int index = static_cast<int>(m_hits.size());
                 if (visible) {
-                    if (index == m_focus || index == m_hover) Plate(m_body, ox + 3, at + 3, cw - 6, s.h - 6, 11, index == m_focus ? 0x1EFFFFFF : 0x10FFFFFF);
+                    if (index == m_focus || index == m_hover) Plate(m_body, ox + 3, at + 3, cw - 6, s.h - 6, 11, m_selectionBrush);
                     Icon(m_body, L"\xE76C", 10, right - 16, mid - 10, 16, 20, 0.6f);
                 }
                 AddHit(cx - 6 + ox, panelY, cx - 6 + ox + cw, panelY + s.h, [action](int) { action(); }, s.y);
@@ -1207,7 +1195,7 @@ private:
         for (auto const& id : changed) {
             if (id == L"glass.mode") {
                 SetGlassMode(CurrentGlassMode());
-                ApplyMaterial();
+                ApplyMaterial(true);
                 m_glass->Redraw();
             }
             if (id == L"fancyzones.restoresize") PatchFancyZonesRestore(m_model.Value(id) != L"0");
@@ -1276,12 +1264,11 @@ private:
         }
         // An app window with its frame hidden: the whole window is the glass's (and Windows still animates it).
         case WM_NCCALCSIZE: if (wp) return 0; break;
-        case WM_ACTIVATE: if (m_shown && m_glass && m_behind && !m_placing) { m_underSig = UnderSignature(); RefreshBehind(); m_samplePending = true; } break;  // focus moved: what is under the panel is looked at again
         case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, wp, -1);  // (no frame to repaint)
         case WM_NCPAINT: return 0;
         case WM_SIZE:
             if (wp == SIZE_MINIMIZED) { if (m_behind) m_behind->SetSuspended(true); }
-            else if (wp == SIZE_RESTORED && m_shown && m_glass && m_behind) { m_behind->SetSuspended(false); GetWindowRect(hwnd, &m_window); LayoutGlass(); RefreshBehind(); }
+            else if (wp == SIZE_RESTORED && m_shown && m_glass && !m_placing) PostMessageW(hwnd, kAttachBackdrop, 0, 0);
             break;
         case WM_MOUSEMOVE: {
             if (!m_pressedSwitch.empty() && m_lens) {  // dragging a held knob along its track
@@ -1379,6 +1366,13 @@ private:
             if (wp == 'S' && GetKeyState(VK_CONTROL) < 0) { Apply(); return 0; }
             break;
         case kRedraw: m_queued = false; if (m_shown && m_glass) m_glass->Redraw(); return 0;
+        case kAttachBackdrop:
+            if (m_shown && !IsIconic(hwnd)) {
+                m_underSig = UnderSignature();
+                m_behind->SetSuspended(false);
+                RefreshBehind();
+            }
+            return 0;
         case kReleaseBackdrop: if (!m_shown && m_behind) m_behind->Clear(); return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);

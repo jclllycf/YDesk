@@ -62,6 +62,7 @@ class LiveBackdropFeed {
 public:
     // Which panel the picture is for, and the screen rectangle it covers: false while there is none on screen.
     using Source = std::function<bool(HWND& anchor, RECT& strip)>;
+    static constexpr int kInputMaxWidth = 1920, kInputMaxHeight = 1080;
 
     // Win+N / Quick Settings: the strip of the screen where they open.
     LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live)
@@ -93,7 +94,14 @@ private:
     // Win+N (it refracts the picture), else Quick Settings (Win+A refracts its own live captures, and reads light or dark from this
     // picture, as every YDesk surface reads what is under it): the right 880 px of the screen they open on.
     static bool NotificationSource(HWND& panel, RECT& strip) {
-        HWND h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
+        HWND foreground = GetForegroundWindow();
+        wchar_t cls[64]{};
+        if (foreground) GetClassNameW(foreground, cls, ARRAYSIZE(cls));
+        HWND h = OnScreen(foreground) &&
+                         (!wcscmp(cls, L"ControlCenterWindow") ||
+                          (!wcscmp(cls, L"Windows.UI.Core.CoreWindow") && GetPropW(foreground, L"YDesk.NotificationSurface")))
+                     ? foreground : nullptr;
+        if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
         if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
         if (!OnScreen(h)) {
             h = FindWindowW(L"ControlCenterWindow", nullptr);
@@ -110,6 +118,7 @@ public:
     // The input panels (the Microsoft Pinyin / Japanese candidate bar and its sibling panels, TextInputHost's framed windows that are
     // on screen): the rectangle they occupy, a margin around it, anchored at the top-most of them.
     // What the input host asks for (pinyin_glass_layer.h PictureRequest): the screen rectangle of its glass and its frame's handle.
+    template<bool Hardware = false, bool Candidate = false>
     static bool ReadInputWant(RECT& card, uint64_t& frame) {
         struct Want { uint32_t magic; volatile LONG seq; uint32_t tick; int32_t active; int32_t left, top, right, bottom; uint64_t frame; };
         static HANDLE map = nullptr;
@@ -118,7 +127,8 @@ public:
             static ULONGLONG tried = 0;
             if (GetTickCount64() - tried < 500) return false;
             tried = GetTickCount64();
-            std::wstring path = LiveFile::InputHostPath(L"ydesk-input-want.raw");
+            std::wstring path = LiveFile::InputHostPath(Hardware ? L"ydesk-hardware-want.raw" :
+                Candidate ? L"ydesk-candidate-want.raw" : L"ydesk-input-want.raw");
             if (path.empty()) return false;
             HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (file == INVALID_HANDLE_VALUE) return false;
@@ -143,22 +153,62 @@ public:
     }
 
     // The input panels: the rectangle of the host's glass, a margin around it, anchored at its frame.
-    static bool InputPanelSource(HWND& anchor, RECT& strip) {
-        RECT r{};
+    static bool HardwarePanelSource(HWND& anchor, RECT& strip) {
+        RECT card{}, bounds{};
         uint64_t frame = 0;
-        if (!ReadInputWant(r, frame)) return false;
-        MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
-        r.left -= 200;  // (wide to the right: the bar grows sideways as candidates are added, and the picture must already cover it)
-        r.right += 1100;
-        r.top -= 48;
-        r.bottom += 48;
-        IntersectRect(&strip, &r, &mi.rcMonitor);
-        anchor = reinterpret_cast<HWND>(static_cast<UINT_PTR>(frame));
-        return !IsRectEmpty(&strip) && IsWindow(anchor);
+        if (!ReadInputWant<true>(card, frame)) return false;
+        HWND panel = reinterpret_cast<HWND>(static_cast<UINT_PTR>(frame));
+        DWORD pid = 0, shellPid = 0;
+        wchar_t name[64]{};
+        GetWindowThreadProcessId(GetShellWindow(), &shellPid);
+        if (!OnScreen(panel) || !GetWindowThreadProcessId(panel, &pid) || !shellPid || shellPid != pid ||
+            !GetClassNameW(panel, name, ARRAYSIZE(name)) || wcscmp(name, L"XamlExplorerHostIslandWindow") ||
+            !GetWindowRect(panel, &bounds)) return false;
+        RECT within{};
+        if (!IntersectRect(&within, &bounds, &card) || !EqualRect(&within, &card)) return false;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromRect(&card, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        InflateRect(&card, 40, 26);
+        anchor = panel;
+        return IntersectRect(&strip, &card, &monitor.rcMonitor);
+    }
+
+    static bool InputPanelSource(HWND& anchor, RECT& strip) {
+        return InputStrip<false>(anchor, strip);
+    }
+
+    static bool CandidatePanelSource(HWND& anchor, RECT& strip) {
+        return InputStrip<true>(anchor, strip);
     }
 
 private:
+    template<bool Candidate>
+    static bool InputStrip(HWND& anchor, RECT& strip) {
+        RECT card{};
+        uint64_t frame = 0;
+        if (!ReadInputWant<false, Candidate>(card, frame)) return false;
+        HWND panel = reinterpret_cast<HWND>(static_cast<UINT_PTR>(frame));
+        if (!IsWindow(panel)) return false;
+        if constexpr (Candidate) {
+            // The adapter already verified its in-process CoreWindow before
+            // supplying this frame. Explorer owns the frame on this build,
+            // and can omit the input view from cross-process enumeration.
+            wchar_t cls[48]{};
+            if (!GetClassNameW(panel, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"ApplicationFrameWindow")) return false;
+        }
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromRect(&card, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+        // Leave room for the candidates to grow. If the padded region is wider
+        // than the feed, trim its padding while keeping the card and its lens edge.
+        RECT padded{card.left - 200, card.top - 48, card.right + 1100, card.bottom + 48};
+        if (!IntersectRect(&strip, &padded, &mi.rcMonitor)) return false;
+        auto lensRight = std::min(card.right + 4, mi.rcMonitor.right);
+        strip.left = std::max(strip.left, lensRight - kInputMaxWidth);
+        strip.right = std::min(strip.right, strip.left + kInputMaxWidth);
+        anchor = panel;
+        return !IsRectEmpty(&strip);
+    }
+
     // TextInputHost.exe in the system's apps folder (the process of the input panels), by the window's process; remembered per pid.
     static bool IsTextInputHost(DWORD pid) {
         static DWORD good = 0, bad = 0;
@@ -206,7 +256,13 @@ private:
         }
         int w = strip.right - strip.left, h = strip.bottom - strip.top;
         if (w <= 0 || h <= 0 || w > m_maxW || h > m_maxH) return;
-        if (!EqualRect(&strip, &m_strip)) { m_strip = strip; m_dirty = true; m_lastFind = 0; }
+        if (panel != m_panel || !EqualRect(&strip, &m_strip)) {
+            m_panel = panel;
+            m_strip = strip;
+            m_dirty = true;
+            m_lastFind = 0;
+            m_waitSince = 0;
+        }
         if (now - m_lastFind >= 150) {  // (the windows below: found again now and then, captured live in between)
             m_lastFind = now;
             m_behind->Update(panel, strip, 6, true);
@@ -258,9 +314,10 @@ private:
         for (int y = 0; y < h; ++y)
             memcpy(to + static_cast<size_t>(y) * m_live->stride, static_cast<uint8_t const*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, static_cast<size_t>(w) * 4);
         m_live->tick = static_cast<uint32_t>(now);
+        m_live->reserved[0] = HandleToULong(panel);
         InterlockedIncrement(&m_live->seq);  // (even: whole)
         if (m_published == 0) {
-            auto const* px = to + static_cast<size_t>(h / 2) * m_live->stride + static_cast<size_t>(w - 30) * 4;
+            auto const* px = to + static_cast<size_t>(h / 2) * m_live->stride + static_cast<size_t>(std::max(0, w - 30)) * 4;
             Log(L"live backdrop (%ls): picture %u seq %ld, %zu/%zu windows, wallpaper %ls, pixel BGR %u,%u,%u", m_label, m_published, m_live->seq, m_behind->Ready(), m_behind->Count(),
                 m_wallpaper.Bitmap() ? L"yes" : L"no", px[0], px[1], px[2]);
         }
@@ -304,6 +361,7 @@ private:
     Source m_source;
     wchar_t const* m_label;
     RECT m_strip{};
+    HWND m_panel = nullptr;
     std::unique_ptr<BehindWindows> m_behind;
     UINT_PTR m_timer = 0;
     winrt::com_ptr<ID3D11Texture2D> m_texture, m_staging;

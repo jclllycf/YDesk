@@ -7,13 +7,19 @@
 
 namespace ydesk {
 
+inline constexpr float kPanelRadius = 30.0f;
+
+inline float PanelRadius(float width, float height) {
+    return std::clamp(std::min(width, height) * 0.5f, 0.0f, kPanelRadius);
+}
+
 inline bool LauncherGlassAllowed() {
     HIGHCONTRASTW contrast{sizeof(contrast)};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
         (contrast.dwFlags & HCF_HIGHCONTRASTON)) return false;
     if (GetSystemMetrics(SM_REMOTESESSION)) return false;
-    SYSTEM_POWER_STATUS power{};
-    if (GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1) return false;
+    // YDesk renders this material itself. Energy Saver can reduce the system's
+    // effects without changing the user's YDesk appearance.
     DWORD enabled = 1, size = sizeof(enabled);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &enabled, &size);
@@ -62,6 +68,14 @@ inline LiquidStyle SurfaceStyle(Material m, float radius) {
     return s;
 }
 inline unsigned SurfaceTint(Material m) { return m == Material::Folder ? 0x401A1A1C : 0x00000000; }  // neutral grey-black, not navy
+
+inline LiquidStyle InputPanelStyle(float radius) {
+    auto style = SurfaceStyle(Material::Dock, radius);
+    style.transparentBody = true;
+    style.saturation = 1.0f;
+    style.shadowOpacity = 0.0f;
+    return style;
+}
 
 // How light what lies under a screen rectangle is (0 black .. 1 white): a
 // tiny halftoned copy of the screen there, taken while the surface itself is
@@ -180,6 +194,10 @@ public:
         m_root.Children().InsertAtTop(m_lens.Visual());
     }
     wuc::ContainerVisual Visual() const { return m_root; }
+    void SetTone(float lo, float hi, float shadow, float depth) {
+        m_lens.SetAdaptive(lo, hi, shadow);
+        m_lens.SetDepth(depth);
+    }
     void Layout(float x, float y, float w, float h, POINT origin, float scale, float screenX, float screenY) {
         m_root.Offset({x, y, 0});
         m_root.Size({w, h});

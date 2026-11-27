@@ -50,11 +50,24 @@ int wmain() {
     choice=cycle.Next(L"test",{b,a},b);assert(!choice.target&&choice.minimize.size()==2);
     for(auto h:choice.minimize) ShowWindow(h,SW_MINIMIZE);Pump();
     choice=cycle.Next(L"test",{b,a},nullptr);assert(choice.target==a);
+    LONG_PTR secondaryStyle=GetWindowLongPtrW(b,GWL_EXSTYLE);
+    SetWindowLongPtrW(b,GWL_EXSTYLE,secondaryStyle|WS_EX_APPWINDOW);
+    assert(cycle.Next(L"taskbar-primary",{a,b},nullptr).target==b);
+    SetWindowLongPtrW(b,GWL_EXSTYLE,secondaryStyle);
     ydesk::RestoreMinimizedWindow(a);Pump();
     assert(cycle.Next(L"single",{a},a).minimize.size()==1);
     puts("PASS window 1 -> window 2 -> all minimized -> window 1; duplicate handles and changing z-order");
     wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);
     auto path=std::filesystem::path(exe).parent_path()/L"fixture-placement.tsv";
+    auto prefPath=path;
+    prefPath += L".maximize";
+    ydesk::AppMaximizePreferences prefs(prefPath);
+    assert(prefs.Set(L"app|fixture.cover", true));
+    assert(prefs.CoversBars(L"app|fixture.cover") && !prefs.CoversBars(L"app|fixture.other"));
+    ydesk::AppMaximizePreferences savedPrefs(prefPath);
+    assert(savedPrefs.CoversBars(L"app|fixture.cover") && savedPrefs.Set(L"app|fixture.cover", false));
+    assert(ydesk::AppMaximizePreferences(prefPath).Empty());
+    puts("PASS per-app maximize covers, default keep and reload");
     ydesk::AppEntry app;app.appId=L"fixture.memory";app.windows={a};
     {
         ydesk::WindowPlacementMemory memory(path);

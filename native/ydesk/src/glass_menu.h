@@ -10,6 +10,7 @@
 #include "behind_windows.h"
 #include "glass.h"
 #include "adaptive_material.h"
+#include "scene_backdrop.h"
 #include "glass_opening.h"
 #include "glass_tip.h"
 #include "launchpad_material.h"
@@ -18,8 +19,10 @@
 #include "menu_context.h"
 #include "text_frost.h"
 
+#include <imm.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <cwctype>
 #include <functional>
 #include <string>
@@ -83,7 +86,8 @@ public:
     static constexpr wchar_t kClassName[] = L"YDeskMenu";
 
     // `material`: the Dock's (its menus, Win+X) or the Apps folders' (menu bar).
-    GlassMenu(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, Material material = Material::Dock, bool wallpaperOnly = false)
+    GlassMenu(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, Material material = Material::Dock, bool wallpaperOnly = false,
+              HWND owner = nullptr)
         : m_gpu(gpu), m_material(material), m_wallpaper(wallpaper), m_instance(instance) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &GlassMenu::StaticProc;
@@ -92,7 +96,7 @@ public:
         wc.lpszClassName = kClassName;
         RegisterClassExW(&wc);
         m_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClassName, L"YDesk Menu", WS_POPUP, 0, 0, 1,
-                                 1, nullptr, nullptr, instance, this);
+                                 1, owner, nullptr, instance, this);
         DWORD corner = 1;  // DWMWCP_DONOTROUND: the glass draws its own shape
         DwmSetWindowAttribute(m_hwnd, 33, &corner, sizeof(corner));
         m_scale = GetDpiForWindow(m_hwnd) / 96.0f;
@@ -122,14 +126,15 @@ public:
         m_frost = std::make_unique<TextFrost>(gpu, m_scale);
         m_frostLayer = c.CreateContainerVisual();
         m_body.Children().InsertAtTop(m_frostLayer);
-        m_pill = c.CreateSpriteVisual();
-        m_pill.Brush(c.CreateColorBrush(Argb(wallpaperOnly ? 0x24FFFFFF : 0x4DFFFFFF)));
+        m_pill = c.CreateShapeVisual();
         m_pillShape = c.CreateRoundedRectangleGeometry();
-        m_pill.Clip(c.CreateGeometricClip(m_pillShape));
+        m_pillInk = c.CreateSpriteShape(m_pillShape);
+        m_pill.Shapes().Append(m_pillInk);
+        m_pillInk.FillBrush(SelectionHighlight(c));
         m_pill.Opacity(0);
         m_body.Children().InsertAtTop(m_pill);
-        // The plate glides from row to row and fades in and out, rather than
-        // jumping: implicit animations on its place, size and opacity.
+        // List feedback stays on the row under the pointer. The grid keeps its
+        // short glide between app icons.
         auto ease = c.CreateCubicBezierEasingFunction({0.22f, 1.0f}, {0.36f, 1.0f});
         m_pillMotion = c.CreateImplicitAnimationCollection();
         auto glide = c.CreateVector3KeyFrameAnimation();
@@ -139,10 +144,11 @@ public:
         m_pillMotion.Insert(L"Offset", glide);
         auto fade = c.CreateScalarKeyFrameAnimation();
         fade.InsertExpressionKeyFrame(1.0f, L"this.FinalValue", ease);
-        fade.Duration(std::chrono::milliseconds(140));
+        fade.Duration(std::chrono::milliseconds(115));
         fade.Target(L"Opacity");
+        m_pillFade = c.CreateImplicitAnimationCollection();
+        m_pillFade.Insert(L"Opacity", fade);
         m_pillMotion.Insert(L"Opacity", fade);
-        m_pill.ImplicitAnimations(m_pillMotion);
         m_rows = c.CreateContainerVisual();
         m_body.Children().InsertAtTop(m_rows);
         wallpaper.Listen([this] { Queue(); });
@@ -153,6 +159,10 @@ public:
 
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
+    void DispatchAccessKey(unsigned key) {
+        if (m_shown && m_accessKeys && GetForegroundWindow() == m_hwnd)
+            SendMessageW(m_hwnd, WM_KEYDOWN, key, 1);
+    }
     bool WallpaperOnly() const { return !m_behind; }
     // The tray grid open now, or closed just now (a click on what opened it closes it first: it
     // must not open again at once, user 11:15: "点一下b出现，点第二下消失").
@@ -185,12 +195,18 @@ public:
 
     // Opens with its bottom edge centred over `anchor` (screen px), kept on
     // the screen (`below`: its top edge under it, for the menu bar).
-    // `keyboard`: the first item is in hand from the start.
-    void ShowAbove(std::vector<MenuItem> items, POINT anchor, std::function<void(int)> onCommand, bool keyboard, bool below = false) {
+    // `selectFirst` is for keyboard pickers that need a target on entry.
+    void ShowAbove(std::vector<MenuItem> items, POINT anchor, std::function<void(int)> onCommand, bool selectFirst, bool below = false) {
         m_columns = m_nextColumns;
         m_nextColumns = 0;
         HideTip();
         m_items = std::move(items);
+        bool accessKeys = std::ranges::any_of(m_items, [](auto const& item) { return item.key != 0; });
+        if (accessKeys != m_accessKeys) {
+            // A command menu has no text field. Keep its letters out of IME composition.
+            ImmAssociateContextEx(m_hwnd, nullptr, accessKeys ? 0 : IACE_DEFAULT);
+            m_accessKeys = accessKeys;
+        }
         m_onCommand = std::move(onCommand);
         m_onContext = nullptr;
         m_onDrag = nullptr;
@@ -216,7 +232,8 @@ public:
         // text shadow (adaptive material, regular glass), read once as it opens.
         KillTimer(m_hwnd, kHideTimer);
         if (IsWindowVisible(m_hwnd)) ShowWindow(m_hwnd, SW_HIDE);
-        m_look = SolveGlass(Glass::Regular, m_behind ? ReadBackdrop({left, top, left + static_cast<LONG>(m_w), top + static_cast<LONG>(m_h)}) : Backdrop{});
+        RECT screen{left, top, left + static_cast<LONG>(m_w), top + static_cast<LONG>(m_h)};
+        m_look = SolveGlass(Glass::Regular, m_behind ? ReadBackdrop(screen) : m_backdropProbe.Read(m_gpu, m_wallpaper, nullptr, screen));
         auto const& look = m_look;
         SetVeil(m_veilBrush, look.veil, false);
         // Wallpaper-only menus retain the original light material. Like Win+X,
@@ -237,13 +254,20 @@ public:
         m_glass->Redraw();
         m_hover = -1;
         m_pillShown = false;
+        m_pill.ImplicitAnimations(nullptr);
+        m_pill.Opacity(0);
+        m_pill.ImplicitAnimations(m_columns > 0 ? m_pillMotion : m_pillFade);
         // The pointer may already be where the menu opens: nothing is in hand
         // until it moves (a stray click must not pick the item under it).
-        m_previous = GetForegroundWindow();
-        GetCursorPos(&m_openedAt);
+        HWND owner = GetWindow(m_hwnd, GW_OWNER);
+        m_previous = owner ? owner : GetForegroundWindow();
+        GetCursorPos(&m_pointerAt);
         m_pointerMoved = false;
-        if (keyboard) Step(1);
-        UpdatePill();
+        m_mouseFocus = false;
+        if (selectFirst) {
+            Step(1);
+            UpdatePill();
+        }
         ShowWindow(m_hwnd, SW_SHOW);
         m_shown = true;
         TakeFocus();
@@ -275,6 +299,11 @@ public:
             ReleaseCapture();
         }
         m_pressed = -1;
+        if (m_tracking) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_CANCEL | TME_LEAVE, m_hwnd, 0};
+            TrackMouseEvent(&track);
+            m_tracking = false;
+        }
         HideTip();
         OutsideClick::Stop(m_hwnd);
         HandBack(m_hwnd, m_previous);
@@ -346,21 +375,27 @@ private:
         for (auto const& item : m_items) {
             Row row;
             row.y = y;
+            std::wstring label = item.text;
+            if (item.key) {
+                label += L" (";
+                label += item.key;
+                label += L')';
+            }
             if (item.kind == MenuItem::Kind::Separator) {
                 row.h = Px(kSeparatorH);
                 row.line = c.CreateSpriteVisual();
                 row.line.Brush(c.CreateColorBrush(Argb(m_light ? 0x1F000000 : 0x26FFFFFF)));
             } else if (item.kind == MenuItem::Kind::Header) {
                 row.h = Px(kHeaderH);
-                row.text = TextVisual(item.text, 11.5f, quiet, DWRITE_FONT_WEIGHT_NORMAL);
+                row.text = TextVisual(label, 11.5f, quiet, DWRITE_FONT_WEIGHT_NORMAL);
             } else {
                 row.h = Px(kRowH);
-                row.text = TextVisual(item.text, kText, item.enabled ? normal : off, DWRITE_FONT_WEIGHT_NORMAL);
+                row.text = TextVisual(label, kText, item.enabled ? normal : off, DWRITE_FONT_WEIGHT_NORMAL);
 
-                if (!item.detail.empty()) row.detail = TextVisual(item.detail, 12, quiet, DWRITE_FONT_WEIGHT_NORMAL);
                 // Segoe Fluent Icons E73E: a check mark.
                 if (item.checked) row.check = TextVisual(L"", 12, normal, DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
             }
+            if (!item.detail.empty()) row.detail = TextVisual(item.detail, 12, quiet, DWRITE_FONT_WEIGHT_NORMAL);
             float need = Px(kTextX) + (row.text ? row.text.Size().x : 0) + (row.detail ? row.detail.Size().x + Px(24) : 0) + Px(18);
             width = std::max(width, need);
             y += row.h;
@@ -392,7 +427,6 @@ private:
             }
         }
         m_veil.Brush(m_veilBrush);
-        m_pill.Brush(TopLit(c, 0x2BFFFFFF, 0x14FFFFFF));
         if (m_rim.visual) m_rim.Place(margin, margin, m_w, m_h, Px(kRadius));
         float rimIn = 0;
         m_veil.Offset({margin + rimIn, margin + rimIn, 0});
@@ -426,7 +460,6 @@ private:
             m_layout.push_back(row);
         }
         m_veil.Brush(m_veilBrush);
-        m_pill.Brush(TopLit(c, 0x2BFFFFFF, 0x14FFFFFF));
         float radius = std::min(Px(kRadius), m_h / 2);
         if (m_rim.visual) m_rim.Place(margin, margin, m_w, m_h, radius);
         m_veil.Offset({margin, margin, 0});
@@ -458,39 +491,25 @@ private:
             return;
         }
         auto const& row = m_layout[m_hover];
-        float margin = Px(kMargin), inset = Px(kPadX), h = row.h - Px(2);
-        if (row.x >= 0) {  // a grid cell: a rounded square under the icon
-            float s = row.w - Px(4);
-            winrt::Windows::Foundation::Numerics::float3 at{margin + row.x + Px(2), margin + row.y + Px(2), 0};
-            if (!m_pillShown) {
-                m_pill.ImplicitAnimations(nullptr);
-                m_pill.Offset(at);
-                m_pill.ImplicitAnimations(m_pillMotion);
-                m_pillShown = true;
-            } else {
-                m_pill.Offset(at);
-            }
-            m_pill.Size({s, s});
-            m_pillShape.Size({s, s});
-            m_pillShape.CornerRadius({Px(10), Px(10)});
-            m_pill.Opacity(1);
-            ShowTip(m_hover);
-            return;
-        }
-        winrt::Windows::Foundation::Numerics::float3 at{margin + inset, margin + row.y + Px(1), 0};
-        if (!m_pillShown) {
-            // Appearing: it fades in where it is wanted, without sliding there.
+        const bool cell = row.x >= 0;
+        const float margin = Px(kMargin), inset = Px(kPadX);
+        const float width = cell ? row.w - Px(4) : m_w - 2 * inset;
+        const float height = row.h - Px(4);
+        const float radius = std::min(Px(16), height * 0.42f);
+        winrt::Windows::Foundation::Numerics::float3 at{margin + (cell ? row.x + Px(2) : inset), margin + row.y + Px(2), 0};
+        if (cell && !m_pillShown) {
             m_pill.ImplicitAnimations(nullptr);
             m_pill.Offset(at);
             m_pill.ImplicitAnimations(m_pillMotion);
-            m_pillShown = true;
         } else {
             m_pill.Offset(at);
         }
-        m_pill.Size({m_w - 2 * inset, h});
-        m_pillShape.Size({m_w - 2 * inset, h});
-        m_pillShape.CornerRadius({h / 2, h / 2});
+        m_pill.Size({width, height});
+        m_pillShape.Size({width, height});
+        m_pillShape.CornerRadius({radius, radius});
+        m_pillShown = true;
         m_pill.Opacity(1);
+        if (cell) ShowTip(m_hover);
     }
 
     // Opens with a little spring, out of the point it belongs to. With the
@@ -563,10 +582,9 @@ private:
     void Step(int direction) {
         int n = static_cast<int>(m_items.size());
         if (!n) return;
-        int i = m_hover;
+        int i = m_hover < 0 && direction < 0 ? 0 : m_hover;
         for (int tries = 0; tries < n; tries++) {
             i = (i + direction + n) % n;
-            if (i < 0) i = n - 1;
             if (Selectable(i)) {
                 m_hover = i;
                 return;
@@ -578,7 +596,7 @@ private:
         if (!Selectable(i)) return;
         int id = m_items[i].id;
         auto onCommand = m_onCommand;
-        m_previous = nullptr;  // what was chosen decides what comes to the front
+        if (!GetWindow(m_hwnd, GW_OWNER)) m_previous = nullptr;
         // Run it while the menu still holds the foreground, so what it opens may
         // come to the front; then close.
         AllowSetForegroundWindow(ASFW_ANY);
@@ -611,6 +629,7 @@ private:
             if (!item.key || static_cast<unsigned>(towupper(item.key)) != vk || SectionOf(i) != m_section) continue;
             if (item.kind == MenuItem::Kind::Header) {
                 m_section = i;
+                m_mouseFocus = false;
                 m_hover = i;
                 Step(1);
                 UpdatePill();
@@ -626,7 +645,10 @@ private:
     // Opened from a key or a click on the dock: take the keyboard (Windows
     // lets the process that had the last input hand focus over).
     void TakeFocus() {
-        if (SetForegroundWindow(m_hwnd)) return;
+        if (SetForegroundWindow(m_hwnd)) {
+            SetFocus(m_hwnd);
+            return;
+        }
         HWND foreground = GetForegroundWindow();
         DWORD theirs = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0, ours = GetCurrentThreadId();
         bool attached = theirs && theirs != ours && AttachThreadInput(ours, theirs, TRUE);
@@ -654,12 +676,12 @@ private:
                 return 0;
             case WM_MOUSEMOVE: {
                 if (!m_shown) return 0;  // fading out
-                if (!m_pointerMoved) {
-                    POINT now{};
-                    GetCursorPos(&now);
-                    if (std::abs(now.x - m_openedAt.x) < 4 && std::abs(now.y - m_openedAt.y) < 4) return 0;
-                    m_pointerMoved = true;
-                }
+                POINT at{};
+                if (!GetCursorPos(&at)) return 0;
+                const LONG threshold = m_pointerMoved ? 1 : 4;
+                if (std::abs(at.x - m_pointerAt.x) < threshold && std::abs(at.y - m_pointerAt.y) < threshold) return 0;
+                m_pointerAt = at;
+                m_pointerMoved = true;
                 if (!m_tracking) {
                     TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, m_hwnd, 0};
                     m_tracking = TrackMouseEvent(&track) != FALSE;
@@ -667,8 +689,6 @@ private:
                 if (m_pressed >= 0 && (wp & MK_LBUTTON) && m_onDrag) {
                     // A grid icon pulled out (to the bar, to keep it there): the caller shows it
                     // following the pointer and decides on the drop.
-                    POINT at{};
-                    GetCursorPos(&at);
                     if (!m_dragging && (std::abs(at.x - m_pressAt.x) > Px(6) || std::abs(at.y - m_pressAt.y) > Px(6))) {
                         m_dragging = true;
                         SetCapture(m_hwnd);
@@ -683,11 +703,9 @@ private:
                 int i = RowAt(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp)));
                 float x = static_cast<float>(GET_X_LPARAM(lp)), margin = Px(kMargin);
                 if (x < margin || x > margin + m_w) i = -1;
-                if (m_columns > 0 && i < 0 && m_hover >= 0) {  // (the grid: off the icons, no name)
-                    m_hover = -1;
-                    UpdatePill();
-                }
-                if (Selectable(i) && i != m_hover) {
+                if (!Selectable(i)) i = -1;
+                m_mouseFocus = true;
+                if (i != m_hover) {
                     m_hover = i;
                     UpdatePill();
                 }
@@ -695,8 +713,11 @@ private:
             }
             case WM_MOUSELEAVE:
                 m_tracking = false;
-                m_hover = -1;
-                UpdatePill();
+                if (m_mouseFocus) {
+                    m_mouseFocus = false;
+                    m_hover = -1;
+                    UpdatePill();
+                }
                 return 0;
             case WM_RBUTTONDOWN:
                 m_downHere = true;
@@ -749,21 +770,30 @@ private:
                 else Choose(RowAt(x, y));
                 return 0;
             }
-            case WM_KEYDOWN:
+            case WM_KEYDOWN: {
                 if (!m_shown) return 0;
                 if (wp == VK_ESCAPE) {
-                    if (m_section >= 0) m_section = -1;  // out of "Shut down or sign out", as Windows' submenu
-                    else Close();
+                    if (m_section >= 0) {
+                        m_section = m_hover = -1;
+                        UpdatePill();
+                    } else Close();
                     return 0;
                 }
                 if (wp == VK_APPS || (wp == VK_F10 && (GetKeyState(VK_SHIFT) & 0x8000))) {
                     Context(m_hover);
                     return 0;
                 }
-                if (((wp >= '0' && wp <= '9') || (wp >= 'A' && wp <= 'Z')) && AccessKey(static_cast<unsigned>(wp))) return 0;
+                if (m_accessKeys && ((wp >= '0' && wp <= '9') || (wp >= 'A' && wp <= 'Z'))) {
+                    // In particular, holding U must not count as U followed by a second U.
+                    if (!(lp & (1L << 30)) && !(GetKeyState(VK_CONTROL) & 0x8000))
+                        AccessKey(static_cast<unsigned>(wp));
+                    return 0;
+                }
                 if (m_columns > 0 && (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN || wp == VK_TAB)) {
                     // In the grid, as in Windows' overflow: across a row, and down/up a column.
                     int n = static_cast<int>(m_items.size()), cols = std::max(1, std::min(m_columns, n));
+                    if (!n) return 0;
+                    m_mouseFocus = false;
                     int step = wp == VK_LEFT ? -1 : wp == VK_RIGHT || wp == VK_TAB ? 1 : wp == VK_UP ? -cols : cols;
                     int to = m_hover < 0 ? 0 : m_hover + step;
                     if (wp == VK_TAB) to = (to + n) % n;
@@ -772,15 +802,18 @@ private:
                     return 0;
                 }
                 if (wp == VK_DOWN || wp == VK_TAB) {
+                    m_mouseFocus = false;
                     Step(1);
                     UpdatePill();
                 }
                 if (wp == VK_UP) {
+                    m_mouseFocus = false;
                     Step(-1);
                     UpdatePill();
                 }
                 if (wp == VK_RETURN || wp == VK_SPACE) Choose(m_hover);
                 return 0;
+            }
             case WM_ACTIVATE:
                 if (LOWORD(wp) == WA_INACTIVE && !m_held) Close();
                 return 0;
@@ -820,9 +853,11 @@ private:
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr}, m_rows{nullptr}, m_frostLayer{nullptr};
     std::unique_ptr<TextFrost> m_frost;
-    wuc::SpriteVisual m_veil{nullptr}, m_pill{nullptr};
+    wuc::SpriteVisual m_veil{nullptr};
+    wuc::ShapeVisual m_pill{nullptr};
+    wuc::CompositionSpriteShape m_pillInk{nullptr};
     wuc::CompositionRoundedRectangleGeometry m_veilShape{nullptr}, m_pillShape{nullptr};
-    wuc::ImplicitAnimationCollection m_pillMotion{nullptr};
+    wuc::ImplicitAnimationCollection m_pillMotion{nullptr}, m_pillFade{nullptr};
     bool m_pillShown = false;
     std::unique_ptr<BehindWindows> m_behind;
     std::unique_ptr<LiquidGlass> m_glass;
@@ -836,6 +871,7 @@ private:
     int m_columns = 0, m_nextColumns = 0;  // a grid (ShowGrid) of so many columns, else 0: a list
     std::unique_ptr<GlassTip> m_tip;  // the grid's names on hover
     GlassLook m_look{};  // as it opened (its names on hover in the same glass)
+    SceneBackdrop m_backdropProbe;
     bool m_held = false;
     std::function<void()> m_onClosed;
     std::function<void(int, int, POINT)> m_onDrag;
@@ -846,6 +882,7 @@ private:
     WallpaperSource& m_wallpaper;
     HINSTANCE m_instance = nullptr;
     int m_section = -1;  // the keyed header whose items answer their letters (Windows' submenu), or -1
+    bool m_accessKeys = false;
     HWND m_previous = nullptr;  // in front before it opened
     HWND m_contextChild = nullptr;
     DWORD m_contextProvider = 0;
@@ -857,7 +894,8 @@ private:
     float m_shadow = 0.22f;  // the text's crisp shadow
     float m_halo = 0.22f;    // the text's soft halo, from the backdrop
     bool m_shown = false, m_light = true, m_queued = false, m_tracking = false, m_pointerMoved = false;
-    POINT m_openedAt{};
+    bool m_mouseFocus = false;
+    POINT m_pointerAt{};
 };
 
 }  // namespace ydesk

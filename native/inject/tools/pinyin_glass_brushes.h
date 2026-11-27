@@ -1,4 +1,5 @@
 #pragma once
+#include <utility>
 #include <vector>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
@@ -9,6 +10,55 @@ namespace xaml = winrt::Windows::UI::Xaml;
 namespace controls = xaml::Controls;
 namespace media = xaml::Media;
 namespace animation = media::Animation;
+
+// Keep the first candidate frame in step with its glass without replacing
+// the native opacity or its binding. The hold ends even if capture fails.
+class CandidateReveal {
+public:
+    void Hold(xaml::FrameworkElement const& target, ULONGLONG now) {
+        if (m_presented) return;
+        if (!m_until) m_until = now + 360;
+        if (now >= m_until) return Show();
+        if (m_storyboard && m_target.get() == target) return;
+        Stop();
+        animation::Storyboard storyboard;
+        animation::DoubleAnimation hold;
+        hold.From(0.0);
+        hold.To(0.0);
+        hold.Duration(xaml::Duration{std::chrono::milliseconds(m_until - now), xaml::DurationType::TimeSpan});
+        hold.FillBehavior(animation::FillBehavior::Stop);
+        hold.EnableDependentAnimation(true);
+        animation::Storyboard::SetTarget(hold, target);
+        animation::Storyboard::SetTargetProperty(hold, L"Opacity");
+        storyboard.Children().Append(hold);
+        storyboard.Begin();
+        storyboard.SeekAlignedToLastTick(std::chrono::milliseconds(0));
+        m_storyboard = storyboard;
+        m_target = winrt::make_weak(target);
+    }
+
+    void Show() {
+        Stop();
+        m_presented = true;
+    }
+
+    void Reset() {
+        Stop();
+        m_presented = false;
+        m_until = 0;
+    }
+
+private:
+    void Stop() {
+        if (m_storyboard) std::exchange(m_storyboard, nullptr).Stop();
+        m_target = {};
+    }
+
+    animation::Storyboard m_storyboard{nullptr};
+    winrt::weak_ref<xaml::FrameworkElement> m_target;
+    ULONGLONG m_until = 0;
+    bool m_presented = false;
+};
 
 // An animation temporarily supplies the property value. The original local
 // value, theme resource and bindings stay in place when the animation stops.
@@ -22,39 +72,38 @@ public:
         return nullptr;
     }
 
-    bool Start(std::vector<xaml::FrameworkElement> const& targets, winrt::Windows::UI::Color colour = {0, 0, 0, 0}) {
+    bool Start(std::vector<xaml::FrameworkElement> const& targets, winrt::Windows::UI::Color colour = {0, 0, 0, 0},
+               xaml::FrameworkElement const& outline = nullptr, double radius = 0, bool colourFirstOnly = false) {
         if (m_storyboard) return true;
         if (targets.empty()) return false;
         for (auto const& target : targets) {
             auto brush = BackgroundOf(target);
-            if (!brush || (!brush.try_as<media::AcrylicBrush>() && !brush.try_as<media::SolidColorBrush>())) return false;
+            if (brush && !brush.try_as<media::AcrylicBrush>() && !brush.try_as<media::SolidColorBrush>()) return false;
         }
         m_clear = media::SolidColorBrush(colour);
+        m_inner = colourFirstOnly ? media::SolidColorBrush(winrt::Windows::UI::Color{}) : nullptr;
         animation::Storyboard storyboard;
-        for (auto const& target : targets) {
-            Append(storyboard, target);
-            // The native panel's own hairline (a light stroke at its small corner radius) would show outside the larger corners of the glass.
-            if (target.try_as<controls::Border>() || target.try_as<controls::Grid>()) {
-                animation::ObjectAnimationUsingKeyFrames stroke;
-                animation::DiscreteObjectKeyFrame none;
-                none.KeyTime(animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
-                none.Value(media::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0}));
-                stroke.KeyFrames().Append(none);
-                animation::Storyboard::SetTarget(stroke, target);
-                animation::Storyboard::SetTargetProperty(stroke, L"BorderBrush");
-                storyboard.Children().Append(stroke);
+        for (size_t i = 0; i < targets.size(); ++i)
+            Append(storyboard, targets[i], L"Background", i > 0 && m_inner ? m_inner : m_clear);
+        if (outline && (outline.try_as<controls::Border>() || outline.try_as<controls::Grid>())) {
+            Append(storyboard, outline, L"CornerRadius", winrt::box_value(xaml::CornerRadius{radius, radius, radius, radius}));
+            auto clear = media::SolidColorBrush(winrt::Windows::UI::Color{});
+            Append(storyboard, outline, L"BorderBrush", clear);
+            for (auto const& target : targets) {
+                if (target != outline && (target.try_as<controls::Border>() || target.try_as<controls::Grid>()))
+                    Append(storyboard, target, L"BorderBrush", clear);
             }
         }
-        m_storyboard = storyboard;
         storyboard.Begin();
         storyboard.SeekAlignedToLastTick(std::chrono::milliseconds(0));  // (the cleared backgrounds apply in this very frame)
+        m_storyboard = storyboard;
         return true;
     }
 
     bool Applied(std::vector<xaml::FrameworkElement> const& targets) const {
         if (!m_storyboard) return false;
-        for (auto const& target : targets)
-            if (BackgroundOf(target) != m_clear) return false;
+        for (size_t i = 0; i < targets.size(); ++i)
+            if (BackgroundOf(targets[i]) != (i > 0 && m_inner ? m_inner : m_clear)) return false;
         return true;
     }
 
@@ -63,23 +112,30 @@ public:
         m_storyboard.Stop();
         m_storyboard = nullptr;
         m_clear = nullptr;
+        m_inner = nullptr;
     }
 
     bool Active() const { return m_storyboard != nullptr; }
 
+    void SetColour(winrt::Windows::UI::Color colour) {
+        if (m_clear && m_clear.Color() != colour) m_clear.Color(colour);
+    }
+
 private:
-    void Append(animation::Storyboard const& storyboard, xaml::DependencyObject const& element) {
+    static void Append(animation::Storyboard const& storyboard, xaml::DependencyObject const& element,
+                       wchar_t const* property, winrt::Windows::Foundation::IInspectable const& value) {
         animation::ObjectAnimationUsingKeyFrames track;
         animation::DiscreteObjectKeyFrame key;
         key.KeyTime(animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
-        key.Value(m_clear);
+        key.Value(value);
         track.KeyFrames().Append(key);
         animation::Storyboard::SetTarget(track, element);
-        animation::Storyboard::SetTargetProperty(track, L"Background");
+        animation::Storyboard::SetTargetProperty(track, property);
         storyboard.Children().Append(track);
     }
 
     media::SolidColorBrush m_clear{nullptr};
+    media::SolidColorBrush m_inner{nullptr};
     animation::Storyboard m_storyboard{nullptr};
 };
 }  // namespace ydesk::pinyin

@@ -22,7 +22,9 @@
 #include "../../ydesk/src/shell_glass_protocol.h"
 #include "hardware_osd_style.h"
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+#include <commctrl.h>
 #include <MinHook.h>
+#include "pinyin_glass_layer.h"
 #endif
 
 namespace {
@@ -303,9 +305,10 @@ void TraceHardware(wchar_t const* event, wchar_t const* indicator) {
 }
 
 HWND HardwareController() {
-    if (auto trial = FindWindowW(ydesk::hardware_osd::kTrialWindow, nullptr)) return trial;
-    auto receiver = FindWindowW(protocol::kReceiverClass, nullptr);
-    return protocol::Value(receiver, ydesk::hardware_osd::kTrialMode) == 2 ? receiver : nullptr;
+    auto trial = FindWindowW(ydesk::hardware_osd::kTrialWindow, nullptr);
+    if (protocol::Value(trial, ydesk::hardware_osd::kTrialMode)) return trial;
+    auto receiver = FindWindowW(protocol::kHardwareReceiverClass, nullptr);
+    return protocol::Value(receiver, ydesk::hardware_osd::kTrialMode) == 3 ? receiver : nullptr;
 }
 
 // The tray and OSD use the same Explorer observer. Keep the preview scoped to
@@ -387,6 +390,252 @@ xaml::Controls::Grid HardwareRootInView(xaml::DependencyObject const& start) {
 }
 
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+bool HardwarePlateBounds(xaml::Controls::Grid const& grid, HWND island, RECT& plate, float& scale) {
+    auto root = grid.XamlRoot();
+    if (!root) return false;
+    scale = static_cast<float>(root.RasterizationScale());
+    if (!std::isfinite(scale) || scale < 0.75f || scale > 8.0f) return false;
+    auto position = grid.TransformToVisual(nullptr).TransformBounds(
+        {0, 0, static_cast<float>(grid.ActualWidth()), static_cast<float>(grid.ActualHeight())});
+    POINT origin{};
+    RECT bounds{};
+    if (!ClientToScreen(island, &origin) || !GetWindowRect(island, &bounds)) return false;
+    if (!std::isfinite(position.X) || !std::isfinite(position.Y) || !std::isfinite(position.Width) ||
+        !std::isfinite(position.Height) || position.Width < 32 || position.Width > 1200 ||
+        position.Height < 16 || position.Height > 160 || std::abs(position.X) > 1500 || std::abs(position.Y) > 400) return false;
+    plate = {origin.x + static_cast<LONG>(std::lround(position.X * scale)),
+             origin.y + static_cast<LONG>(std::lround(position.Y * scale)),
+             origin.x + static_cast<LONG>(std::lround((position.X + position.Width) * scale)),
+             origin.y + static_cast<LONG>(std::lround((position.Y + position.Height) * scale))};
+    RECT overlap{};
+    return IntersectRect(&overlap, &bounds, &plate) && EqualRect(&overlap, &plate);
+}
+
+class HardwareAnchor {
+public:
+    ~HardwareAnchor() { Clear(); }
+
+    bool Place(HWND island, RECT& plate, float scale) {
+        HWND dock = FindWindowW(L"YDeskDock", nullptr);
+        auto monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
+        LONG shelf = static_cast<LONG>(reinterpret_cast<INT_PTR>(GetPropW(dock, L"YDesk.NormalWindowBottom")));
+        if (!dock || !IsWindowVisible(dock) || !shelf || MonitorFromWindow(dock, MONITOR_DEFAULTTONULL) != monitor) {
+            Clear();
+            return true;
+        }
+        RECT window{};
+        MONITORINFO info{sizeof(info)};
+        if (!GetWindowRect(island, &window) || !GetMonitorInfoW(monitor, &info)) return false;
+        LONG dx = info.rcMonitor.left + (info.rcMonitor.right - info.rcMonitor.left) / 2 -
+                  (plate.left + (plate.right - plate.left) / 2);
+        // NormalWindowBottom includes an eight-DIP gap above the full Dock.
+        LONG dy = shelf - static_cast<LONG>(std::lround(8.0f * scale)) - plate.bottom;
+        if (plate.top + dy < info.rcMonitor.top || plate.bottom + dy > info.rcMonitor.bottom) return false;
+        m_position = {window.left + dx, window.top + dy};
+        if (m_island != island) {
+            Clear();
+            if (!SetWindowSubclass(island, OnPosition, Id(), reinterpret_cast<DWORD_PTR>(this))) return false;
+            m_island = island;
+        }
+        if ((dx || dy) && !SetWindowPos(island, nullptr, m_position.x, m_position.y, 0, 0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return false;
+        OffsetRect(&plate, dx, dy);
+        return true;
+    }
+
+    void Clear() {
+        if (auto island = std::exchange(m_island, nullptr)) RemoveWindowSubclass(island, OnPosition, Id());
+    }
+
+private:
+    UINT_PTR Id() const { return reinterpret_cast<UINT_PTR>(this); }
+    static LRESULT CALLBACK OnPosition(HWND island, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+        auto* self = reinterpret_cast<HardwareAnchor*>(data);
+        if (message == WM_NCDESTROY) {
+            RemoveWindowSubclass(island, OnPosition, id);
+            self->m_island = nullptr;
+        }
+        auto result = DefSubclassProc(island, message, wp, lp);
+        if (message == WM_WINDOWPOSCHANGING) {
+            auto* position = reinterpret_cast<WINDOWPOS*>(lp);
+            if (!(position->flags & (SWP_NOMOVE | SWP_HIDEWINDOW))) {
+                position->x = self->m_position.x;
+                position->y = self->m_position.y;
+            }
+        }
+        return result;
+    }
+
+    HWND m_island = nullptr;
+    POINT m_position{};
+};
+
+auto HoldHardwareOpacity(xaml::FrameworkElement const& element) {
+    namespace animation = ydesk::pinyin::animation;
+    animation::Storyboard storyboard;
+    animation::DoubleAnimation hide;
+    hide.To(0.0);
+    hide.Duration(xaml::Duration{std::chrono::milliseconds{0}, xaml::DurationType::TimeSpan});
+    hide.EnableDependentAnimation(true);
+    animation::Storyboard::SetTarget(hide, element);
+    animation::Storyboard::SetTargetProperty(hide, L"Opacity");
+    storyboard.Children().Append(hide);
+    storyboard.Begin();
+    storyboard.SeekAlignedToLastTick(std::chrono::milliseconds{0});
+    return storyboard;
+}
+
+bool WatchHardwareJelly(xaml::Controls::Grid const& grid, std::shared_ptr<std::atomic_bool> const& running,
+                        wchar_t const* requested = nullptr) {
+    namespace osd = ydesk::hardware_osd;
+    static thread_local winrt::weak_ref<xaml::Controls::Grid> prior;
+    static thread_local std::weak_ptr<std::atomic_bool> owner;
+    static thread_local std::function<bool(wchar_t const*)> refresh;
+    if (prior.get() == grid && owner.lock() == running && refresh) {
+        return !requested || refresh(requested);
+    }
+    struct Plate {
+        ydesk::pinyin::InHostGlass glass{true};
+        ydesk::pinyin::BackgroundPair background;
+        ydesk::pinyin::animation::Storyboard reveal{nullptr};
+        HardwareAnchor anchor;
+        ULONGLONG openingUntil = 0, geometrySince = 0;
+        RECT localGeometry{};
+        wchar_t const* expected = nullptr;
+        wchar_t const* reported = nullptr;
+        bool fallback = false;
+        void Hold(xaml::Controls::Grid const& grid) {
+            if (!reveal) reveal = HoldHardwareOpacity(grid);
+        }
+        void Show() {
+            if (reveal) std::exchange(reveal, nullptr).Stop();
+        }
+        void Begin(xaml::Controls::Grid const& grid, wchar_t const* indicator, ULONGLONG now) {
+            if (expected && !wcscmp(expected, indicator)) return;
+            expected = indicator;
+            openingUntil = now + 650;
+            fallback = false;
+            geometrySince = 0;
+            localGeometry = {};
+            Hold(grid);
+        }
+        bool Settled(HWND window, RECT geometry, ULONGLONG now) {
+            RECT outer{};
+            if (!GetWindowRect(window, &outer)) return false;
+            OffsetRect(&geometry, -outer.left, -outer.top);
+            if (!EqualRect(&geometry, &localGeometry)) {
+                localGeometry = geometry;
+                geometrySince = now;
+            }
+            return geometrySince && now - geometrySince >= 48;
+        }
+        void Clear() {
+            Show();
+            anchor.Clear();
+            background.Stop();
+            glass.Detach();
+            glass.Withdraw();
+            reported = nullptr;
+        }
+    };
+    auto plate = std::make_shared<Plate>();
+    xaml::DispatcherTimer timer;
+    timer.Interval(std::chrono::milliseconds{16});
+    auto token = std::make_shared<winrt::event_token>();
+    auto update = [weak = winrt::make_weak(grid), plate, running](wchar_t const* requested) {
+        auto grid = weak.get();
+        auto controller = HardwareController();
+        auto mode = protocol::Value(controller, osd::kTrialMode);
+        bool stopped = !grid || !running->load() || mode != 3;
+        try {
+            if (!stopped && ydesk::LauncherGlassAllowed()) {
+                auto now = GetTickCount64();
+                HWND island = HardwareIsland();
+                bool visible = island && IsWindowVisible(island);
+                auto indicator = visible ? osd::VisibleIndicator(grid) : nullptr;
+                bool darkText = grid.ActualTheme() == xaml::ElementTheme::Light;
+                auto fill = darkText ? winrt::Windows::UI::Color{0x60, 0xF2, 0xF2, 0xF5}
+                                     : winrt::Windows::UI::Color{0x42, 0x26, 0x26, 0x2A};
+                if (requested && (!indicator || wcscmp(indicator, requested) || !plate->reported))
+                    plate->Begin(grid, requested, now);
+                else if (!requested && !plate->expected && indicator && (!plate->reported || wcscmp(plate->reported, indicator)))
+                    plate->Begin(grid, indicator, now);
+                if (plate->background.Active() && !plate->background.Applied({grid})) plate->background.Stop();
+                if (!plate->background.Active()) {
+                    float radius = ydesk::PanelRadius(grid.ActualWidth(), grid.ActualHeight());
+                    plate->background.Start({grid}, fill, grid, radius > 0 ? radius : ydesk::kPanelRadius);
+                }
+                // The native show callback only prepares the tint and reveal.
+                // Positioning, capture requests and graphics stay in the timer.
+                if (requested) return true;
+                RECT rect{};
+                float scale = 0.0f;
+                bool awaiting = plate->expected && now < plate->openingUntil;
+                if (!visible) {
+                    if (awaiting) return true;
+                    plate->Show();
+                    plate->anchor.Clear();
+                    if (plate->glass.Attached()) { plate->glass.Detach(); plate->glass.Withdraw(); }
+                    plate->background.SetColour(fill);
+                    plate->expected = nullptr;
+                    plate->reported = nullptr;
+                    plate->fallback = false;
+                    return true;
+                }
+                if (!indicator || (plate->expected && wcscmp(plate->expected, indicator))) {
+                    if (!awaiting && plate->expected) {
+                        plate->expected = nullptr;
+                        plate->Show();
+                    }
+                    return true;
+                }
+                bool bounds = HardwarePlateBounds(grid, island, rect, scale);
+                bool settled = bounds && plate->Settled(island, rect, now);
+                bool positioned = bounds && plate->anchor.Place(island, rect, scale);
+                if (!positioned || !plate->background.Applied({grid})) {
+                    // Preserve the native indicator if Windows changes its template.
+                    if (!awaiting) plate->Show();
+                    return true;
+                }
+                if (plate->fallback) return true;
+                plate->glass.SetTextDark(darkText);
+                if (!plate->glass.Draw(grid, rect, rect, scale, island)) return true;
+                bool ready = plate->glass.HasLiveFrame();
+                if (awaiting && (!settled || !ready)) return true;
+                if (ready) {
+                    plate->background.SetColour({});
+                } else if (plate->expected) {
+                    // A failed capture keeps one translucent material for this opening.
+                    plate->glass.Detach();
+                    plate->glass.Withdraw();
+                    plate->background.SetColour(fill);
+                    plate->fallback = true;
+                }
+                plate->Show();
+                if (plate->expected || !plate->reported || wcscmp(plate->reported, indicator)) {
+                    TraceHardware(ready ? L"Native jelly applied" : L"Native backdrop unavailable", indicator);
+                    protocol::Put(controller, osd::kTrialSeen, GetCurrentProcessId());
+                    plate->reported = indicator;
+                }
+                plate->expected = nullptr;
+                return true;
+            }
+        } catch (...) { Trace(L"hardware jelly failed", static_cast<unsigned long>(winrt::to_hresult())); }
+        try { plate->Clear(); } catch (...) {}
+        return false;
+    };
+    *token = timer.Tick([update, weak = winrt::make_weak(grid), token](auto const& sender, auto const&) {
+        if (update(nullptr)) return;
+        if (prior.get() == weak.get()) { prior = {}; owner = {}; refresh = {}; }
+        if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) { timer.Stop(); timer.Tick(*token); }
+    });
+    prior = winrt::make_weak(grid);
+    owner = running;
+    refresh = update;
+    timer.Start();
+    return update(requested);
+}
+
 // The public PDB for this exact HardwareConfirmator build identifies the
 // two ConfirmatorHostControl methods. The build's IConfirmatorHostControl
 // thunks identify the displacement from the implementation to IInspectable.
@@ -397,25 +646,79 @@ NativeLevel originalBrightness = nullptr;
 std::mutex nativePreviewMutex;
 std::shared_ptr<std::atomic_bool> nativePreviewRunning;
 
-void ShowNativeLevel(NativeLevel original, void* implementation, int level, wchar_t const* indicator) {
-    original(implementation, level);
+xaml::Controls::Grid FindNativeHardwareGrid(xaml::FrameworkElement const& control) {
+    auto grid = control.FindName(ydesk::hardware_osd::kRoot).try_as<xaml::Controls::Grid>();
+    return ydesk::hardware_osd::HardwareRoot(grid) ? grid : HardwareRootInView(control);
+}
+
+void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
+                               std::shared_ptr<std::atomic_bool> const& running, wchar_t const* indicator) {
+    // Two level notifications can arrive before the first layout. Keep a
+    // single cover for this control, then pass it to the normal grid reveal.
+    static thread_local winrt::weak_ref<xaml::FrameworkElement> held;
+    if (held.get() == control) return;
+    xaml::DispatcherTimer timer;
+    timer.Interval(std::chrono::milliseconds{16});
+    auto token = std::make_shared<winrt::event_token>();
+    auto reveal = HoldHardwareOpacity(control);
+    auto weak = winrt::make_weak(control);
+    auto deadline = GetTickCount64() + 250;
     try {
-        std::shared_ptr<std::atomic_bool> running;
+        *token = timer.Tick([weak, running, indicator, deadline, token, reveal](auto const& sender, auto const&) {
+            auto control = weak.get();
+            try {
+                if (control && running->load() &&
+                    protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) {
+                    if (auto grid = FindNativeHardwareGrid(control); grid && WatchHardwareJelly(grid, running, indicator))
+                        TraceHardware(L"Prepared late template", indicator);
+                    else if (GetTickCount64() < deadline) return;
+                    else TraceHardware(L"Late template timed out", indicator);
+                }
+            } catch (...) { Trace(L"hardware late template preparation failed", static_cast<unsigned long>(winrt::to_hresult())); }
+            if (held.get() == control) held = {};
+            if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) { timer.Stop(); timer.Tick(*token); }
+            reveal.Stop();
+        });
+        timer.Start();
+        held = weak;
+    } catch (...) {
+        reveal.Stop();
+        throw;
+    }
+}
+
+void ShowNativeLevel(NativeLevel original, void* implementation, int level, wchar_t const* indicator) {
+    std::shared_ptr<std::atomic_bool> running;
+    xaml::FrameworkElement control{nullptr};
+    try {
         {
             std::lock_guard lock(nativePreviewMutex);
             running = nativePreviewRunning;
         }
-        if (!running || !running->load() || !implementation) return;
-        TraceHardware(L"Native entry", indicator);
-        auto native = reinterpret_cast<::IInspectable*>(static_cast<unsigned char*>(implementation) + 0x18);
-        foundation::IInspectable value{nullptr};
-        winrt::copy_from_abi(value, native);
-        auto control = value.try_as<xaml::FrameworkElement>();
-        if (!control) { TraceHardware(L"No native XAML control for", indicator); return; }
-        auto grid = control.FindName(ydesk::hardware_osd::kRoot).try_as<xaml::Controls::Grid>();
-        if (!ydesk::hardware_osd::HardwareRoot(grid)) grid = HardwareRootInView(control);
-        if (grid) WatchHardwareOsd(grid, running);
-        else TraceHardware(L"No native background in", indicator);
+        if (running && running->load() && implementation) {
+            TraceHardware(L"Native entry", indicator);
+            auto native = reinterpret_cast<::IInspectable*>(static_cast<unsigned char*>(implementation) + 0x18);
+            foundation::IInspectable value{nullptr};
+            winrt::copy_from_abi(value, native);
+            control = value.try_as<xaml::FrameworkElement>();
+            if (control && protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) {
+                auto grid = FindNativeHardwareGrid(control);
+                if (!grid) {
+                    if (auto templated = control.try_as<xaml::Controls::Control>(); templated && templated.ApplyTemplate())
+                        grid = FindNativeHardwareGrid(control);
+                }
+                if (grid) WatchHardwareJelly(grid, running, indicator);
+                else HoldUntilHardwareTemplate(control, running, indicator);
+            }
+        }
+    } catch (...) { Trace(L"hardware material before show failed", static_cast<unsigned long>(winrt::to_hresult())); }
+    original(implementation, level);
+    try {
+        if (!control || !running || !running->load()) return;
+        auto grid = FindNativeHardwareGrid(control);
+        if (!grid) { TraceHardware(L"No native background in", indicator); return; }
+        if (protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) WatchHardwareJelly(grid, running, indicator);
+        else WatchHardwareOsd(grid, running);
     } catch (...) { Trace(L"native hardware callback failed", static_cast<unsigned long>(winrt::to_hresult())); }
 }
 
@@ -430,15 +733,22 @@ void STDMETHODCALLTYPE ShowNativeBrightness(void* control, int level) {
 void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, bool persistent) {
     namespace osd = ydesk::hardware_osd;
     HWND controller = nullptr;
-    for (unsigned waited = 0; running->load() && waited < 40 && !controller; ++waited) {
-        controller = persistent ? FindWindowW(protocol::kReceiverClass, nullptr) : FindWindowW(osd::kTrialWindow, nullptr);
-        if (!controller) Sleep(100);
+    for (unsigned waited = 0; running->load() && waited < 40; ++waited) {
+        auto window = FindWindowW(persistent ? protocol::kHardwareReceiverClass : osd::kTrialWindow, nullptr);
+        if (protocol::Value(window, osd::kTrialMode)) { controller = window; break; }
+        Sleep(100);
     }
     if (!controller || !running->load() || !protocol::Value(controller, osd::kTrialMode)) return;
     DWORD controllerPid = 0;
     GetWindowThreadProcessId(controller, &controllerPid);
     if (!controllerPid) return;
-    HMODULE module = GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll");
+    HMODULE module = nullptr;
+    for (unsigned waited = 0; running->load() && waited < 125; ++waited) {
+        if (!protocol::Value(controller, osd::kTrialMode)) return;
+        module = GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll");
+        if (module) break;
+        Sleep(8);
+    }
     if (!module) return;
     wchar_t path[MAX_PATH]{}, system[MAX_PATH]{};
     if (!GetSystemDirectoryW(system, ARRAYSIZE(system)) || !GetModuleFileNameW(module, path, ARRAYSIZE(path)) ||
@@ -473,6 +783,7 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
                                              reinterpret_cast<void**>(&originalBrightness)) == MH_OK) &&
         MH_QueueEnableHook(volume) == MH_OK && MH_QueueEnableHook(brightness) == MH_OK && MH_ApplyQueued() == MH_OK;
     Trace(ready ? L"native hardware preview ready" : L"native hardware preview hook failed");
+    if (ready) ydesk::pinyin::WarmFieldShader();
     auto deadline = GetTickCount64() + 175000;
     while (ready && running->load() && (persistent || GetTickCount64() < deadline)) {
         DWORD pid = 0;
@@ -486,6 +797,9 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     if (originalVolume) MH_QueueDisableHook(volume);
     if (originalBrightness) MH_QueueDisableHook(brightness);
     if (originalVolume || originalBrightness) Trace(L"native hardware preview detached", MH_ApplyQueued());
+    DWORD pid = 0;
+    if (persistent && GetWindowThreadProcessId(controller, &pid) && pid == controllerPid)
+        RemovePropW(controller, osd::kTrialSeen);
     std::lock_guard lock(nativePreviewMutex);
     nativePreviewRunning.reset();
 }
@@ -529,7 +843,7 @@ void ObserveHardwareIsland(std::shared_ptr<Session> const& session) {
     // SetSite runs on the selected island thread. The diagnostic site's
     // GetDispatcher can return the taskbar's shared dispatcher instead.
     xaml::DispatcherTimer timer;
-    timer.Interval(std::chrono::milliseconds{110});
+    timer.Interval(std::chrono::milliseconds{32});
     auto token = std::make_shared<winrt::event_token>();
     *token = timer.Tick([session, token, observed = HWND{}, seen = HWND{}, wasVisible = false, retryAt = ULONGLONG{}]
                         (auto const& sender, auto const&) mutable {
@@ -540,7 +854,7 @@ void ObserveHardwareIsland(std::shared_ptr<Session> const& session) {
             }
             return;
         }
-        auto trial = FindWindowW(ydesk::hardware_osd::kTrialWindow, nullptr);
+        auto trial = HardwareController();
         auto window = protocol::Value(trial, ydesk::hardware_osd::kTrialMode) ? HardwareIsland() : nullptr;
         if (!window) { observed = nullptr; seen = nullptr; return; }
         if (window == observed || !session->advised.load()) return;
@@ -549,11 +863,15 @@ void ObserveHardwareIsland(std::shared_ptr<Session> const& session) {
         wasVisible = visible;
         auto now = GetTickCount64();
         if (!trace && now < retryAt) return;
-        retryAt = now + (visible ? 110 : 600);
+        retryAt = now + (visible ? 32 : 600);
         if (trace) Trace(visible ? L"hardware island shown" : L"hardware island hidden");
         try {
             if (auto grid = QueryHardwareRoot(*session->diagnostics, window, trace)) {
-                WatchHardwareOsd(grid, session->running);
+#ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+                if (session->persistentHardware) WatchHardwareJelly(grid, session->running);
+                else
+#endif
+                    WatchHardwareOsd(grid, session->running);
                 observed = window;
             }
         } catch (...) { if (trace) Trace(L"hardware island query failed", static_cast<unsigned long>(winrt::to_hresult())); }
@@ -603,11 +921,10 @@ public:
             if (next && next->hardwareOnly && m_surface == Surface::TrayOverflow) {
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
                 std::thread([next] { RunNativeHardwarePreview(next->running, next->persistentHardware); }).detach();
-                return S_OK;
-#else
+                if (!next->persistentHardware) return S_OK;
+#endif
                 try { ObserveHardwareIsland(next); }
                 catch (...) { Trace(L"hardware island dispatcher unavailable", static_cast<unsigned long>(winrt::to_hresult())); }
-#endif
             }
             winrt::com_ptr<Tap> self;
             self.copy_from(this);
@@ -685,8 +1002,13 @@ public:
                     // XAML can report the root before its host and slider
                     // templates are loaded. The watcher checks identity again
                     // before it acknowledges or changes any properties.
-                    if (auto root = ydesk::hardware_osd::FindNamedRoot(node))
-                        WatchHardwareOsd(root, session->running);
+                    if (auto root = ydesk::hardware_osd::FindNamedRoot(node)) {
+#ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
+                        if (session->persistentHardware) WatchHardwareJelly(root, session->running);
+                        else
+#endif
+                            WatchHardwareOsd(root, session->running);
+                    }
                 }
             }
             if (session->hardwareOnly) return S_OK;

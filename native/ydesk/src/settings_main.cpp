@@ -90,7 +90,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         winrt::Windows::UI::Composition::Compositor compositor;
         ydesk::Gpu gpu(compositor);
         ydesk::WallpaperSource wallpaper(gpu);
-        wallpaper.Start();
+        auto startWallpaper = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
         {
             ydesk::SettingsPanel panel(gpu, wallpaper, instance);
             panel.onChanged = [](std::wstring const& key) { TellYDesk(key); };
@@ -100,6 +100,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             panel.onArrangeTray = [] { if (HWND dock = RunningDock()) PostMessageW(dock, ydesk::kDockArrangeTrayMessage, 0, 0); };
             panel.onHidden = [] { PostQuitMessage(0); };  // closing the window ends the app
             panel.Show(page);
+            startWallpaper.TryEnqueue([&wallpaper] { wallpaper.Start(); });
             MSG msg;
             while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
                 TranslateMessage(&msg);

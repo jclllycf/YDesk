@@ -45,6 +45,24 @@ inline float RelativeLuminance(uint32_t bgra) {
 // WCAG contrast between two relative luminances.
 inline float Contrast(float a, float b) { return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
 
+inline Backdrop AnalyzeBackdrop(void const* pixels, size_t pitch, int n) {
+    std::vector<float> luminance(n * n);
+    double sum = 0;
+    for (int y = 0; y < n; ++y) {
+        auto row = reinterpret_cast<uint32_t const*>(static_cast<unsigned char const*>(pixels) + y * pitch);
+        for (int x = 0; x < n; ++x) sum += luminance[y * n + x] = RelativeLuminance(row[x]);
+    }
+    double detail = 0;
+    for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
+        float value = luminance[y * n + x];
+        if (x + 1 < n) detail += std::fabs(value - luminance[y * n + x + 1]);
+        if (y + 1 < n) detail += std::fabs(value - luminance[(y + 1) * n + x]);
+    }
+    auto percentile = luminance.begin() + (n * n * 9 / 10);
+    std::nth_element(luminance.begin(), percentile, luminance.end());
+    return {static_cast<float>(sum / (n * n)), *percentile, static_cast<float>(detail / (2.0 * n * (n - 1))), true};
+}
+
 // A 64 x 64 halftoned copy of the screen under `r`, taken while the surface
 // is not on it; only these numbers are kept. "Busy" is fine detail: how much
 // neighbouring samples differ (lines of text, pictures), which is what makes
@@ -66,26 +84,7 @@ inline Backdrop ReadBackdrop(RECT r) {
         SetBrushOrgEx(dc, 0, 0, nullptr);
         if (StretchBlt(dc, 0, 0, n, n, screen, r.left, r.top, w, h, SRCCOPY)) {
             GdiFlush();
-            std::vector<float> l(n * n);
-            auto const* px = static_cast<uint32_t const*>(bits);
-            double sum = 0;
-            for (int i = 0; i < n * n; i++) {
-                l[i] = RelativeLuminance(px[i]);
-                sum += l[i];
-            }
-            result.mean = static_cast<float>(sum / (n * n));
-            double detail = 0;
-            for (int y = 0; y < n; y++) {
-                for (int x = 0; x < n; x++) {
-                    float v = l[y * n + x];
-                    if (x + 1 < n) detail += std::fabs(v - l[y * n + x + 1]);
-                    if (y + 1 < n) detail += std::fabs(v - l[(y + 1) * n + x]);
-                }
-            }
-            result.busy = static_cast<float>(detail / (2.0 * n * (n - 1)));
-            std::sort(l.begin(), l.end());
-            result.bright = l[n * n * 9 / 10];
-            result.valid = true;
+            result = AnalyzeBackdrop(bits, n * sizeof(uint32_t), n);
         }
         SelectObject(dc, old);
         DeleteObject(bmp);
@@ -152,9 +151,15 @@ inline bool AdaptiveGlass() {
 // brightest (whites come through as the profile's light grey, strongest text
 // halo). Read each time a surface opens, so a change shows on the next open.
 enum class GlassMode { Automatic = 0, Light = 1, Dark = 2 };
+inline GlassMode DecodeGlassMode(int value) {
+    return value == 1 ? GlassMode::Light : value == 2 ? GlassMode::Dark : GlassMode::Automatic;
+}
 inline GlassMode CurrentGlassMode() {
-    int mode = GetPrivateProfileIntW(L"glass", L"mode", 0, SettingsPath().c_str());
-    return mode == 1 ? GlassMode::Light : mode == 2 ? GlassMode::Dark : GlassMode::Automatic;
+    return DecodeGlassMode(GetPrivateProfileIntW(L"glass", L"mode", 0, SettingsPath().c_str()));
+}
+// The two persistent bars use light glass while panels still adapt in Automatic.
+inline constexpr GlassMode BarGlassMode(GlassMode global) {
+    return global == GlassMode::Automatic ? GlassMode::Light : global;
 }
 // Bumped whenever the glass button changes the mode (always-shown glass, the
 // dock, re-reads it then).
@@ -168,7 +173,7 @@ inline void SetGlassMode(GlassMode mode) {
     swprintf_s(value, L"%d", static_cast<int>(mode));
     WritePrivateProfileStringW(L"glass", L"mode", value, SettingsPath().c_str());
     ++GlassModeEpochRef();
-    if (HWND dock = FindWindowW(L"YDeskDock", nullptr)) PostMessageW(dock, WM_APP + 3, 0, 0);  // Dock::kGlassMessage: redraw in the new look
+    if (HWND dock = FindWindowW(L"YDeskDock", nullptr)) PostMessageW(dock, WM_APP + 3, 1, 0);  // Dock::kGlassMessage: read the new mode
 }
 
 inline float Smooth(float a, float b, float x) {
@@ -177,16 +182,15 @@ inline float Smooth(float a, float b, float x) {
 }
 inline float LinearToSrgb(float c) { return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f; }
 
-inline GlassLook SolveGlass(Glass kind, Backdrop const& b) {
+inline GlassLook SolveGlass(Glass kind, Backdrop const& b, GlassMode mode, bool trace = true) {
     GlassLook look;
-    if (!LauncherGlassAllowed()) {  // reduce transparency, high contrast, battery saver: near-solid
+    if (!LauncherGlassAllowed()) {  // reduced transparency, high contrast or remote session
         look.veil = 0xE6000000 | kVeilRgb;
         look.halo = 0;
         return look;
     }
     auto p = ProfileFor(kind);
     look.frost = p.frost;
-    GlassMode mode = CurrentGlassMode();
     if (mode == GlassMode::Automatic && (!AdaptiveGlass() || !b.valid)) return look;
     float s = mode == GlassMode::Automatic ? GlassStrength() : 1.0f;
     float bright = b.valid ? LinearToSrgb(b.bright) : 0.0f, mean = b.valid ? LinearToSrgb(b.mean) : 0.5f;
@@ -208,10 +212,14 @@ inline GlassLook SolveGlass(Glass kind, Backdrop const& b) {
     // into grey haze: much less of it there (the halo does the work).
     look.frost *= 1 - 0.4f * look.depth;
     static wchar_t const* const kModeNames[] = {L"auto", L"light", L"dark"};
-    Log(L"glass %d (%ls): backdrop bright %.2f mean %.2f detail %.3f -> range %.2f..%.2f, text frost %.1f, halo %.2f, shadow x%.2f, dimmed %.2f",
+    if (trace) Log(L"glass %d (%ls): backdrop bright %.2f mean %.2f detail %.3f -> range %.2f..%.2f, text frost %.1f, halo %.2f, shadow x%.2f, dimmed %.2f",
         static_cast<int>(kind), kModeNames[static_cast<int>(mode)], bright, mean, b.busy, look.lo, look.hi, look.frost, look.halo, look.shadow, look.depth);
     return look;
 }
+inline GlassLook SolveGlass(Glass kind, Backdrop const& b) {
+    return SolveGlass(kind, b, CurrentGlassMode());
+}
+
 // Sets a veil brush's colour, fading to it (small surfaces that follow the
 // backdrop) or at once (a surface that is just opening).
 inline void SetVeil(wuc::CompositionColorBrush const& brush, unsigned argb, bool fade) {

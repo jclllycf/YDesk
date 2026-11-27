@@ -15,6 +15,7 @@
 #include "launchpad_material.h"
 #include "log.h"
 #include "motion.h"
+#include "scene_backdrop.h"
 #include "strings.h"
 
 #include <imm.h>
@@ -26,6 +27,7 @@
 #include <functional>
 #include <mutex>
 #include <memory>
+#include <set>
 #include <thread>
 
 namespace ydesk {
@@ -35,7 +37,6 @@ class Launchpad {
     friend struct DesktopSyncTest;
 public:
     static constexpr wchar_t kClassName[] = L"YDeskApps";
-    std::function<void()> onShown;
 
     Launchpad(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance) : m_gpu(gpu), m_wallpaper(&wallpaper) {
         WNDCLASSEXW wc{sizeof(wc)};
@@ -67,11 +68,14 @@ public:
         m_root.Children().InsertAtTop(m_glass->Visual());
         m_content = c.CreateContainerVisual();
         m_root.Children().InsertAtTop(m_content);
+        m_header = c.CreateContainerVisual();
+        m_content.Children().InsertAtTop(m_header);
         BuildHeader();
         m_folderLayer = c.CreateContainerVisual();
         m_content.Children().InsertAtTop(m_folderLayer);
         m_folderBrush = c.CreateColorBrush(Argb(m_glassEnabled ? LauncherMaterial::tileTint : LauncherMaterial::fallback));
         m_folderHoverBrush = c.CreateColorBrush(Argb(m_glassEnabled ? LauncherMaterial::tileHoverTint : 0xFF344152));
+        m_selectionBrush = SelectionHighlight(c);
         m_gridHost = c.CreateContainerVisual();
         m_gridClip = c.CreateInsetClip();
         m_gridHost.Clip(m_gridClip);
@@ -89,7 +93,7 @@ public:
         });
         m_layout.Load(YDeskDataDir() / L"launcher-layout.tsv");
         if (m_layout.migrated) SaveLayout();
-        m_menu = std::make_unique<GlassMenu>(gpu, wallpaper, instance, Material::Dock, true);
+        m_menu = std::make_unique<GlassMenu>(gpu, wallpaper, instance, Material::Dock, true, m_hwnd);
         StartWorker();
     }
 
@@ -107,6 +111,10 @@ public:
         if (m_iconWorker.joinable()) m_iconWorker.join();
         if (m_rescan.joinable()) m_rescan.join();
         MSG pending{};
+        while (PeekMessageW(&pending, m_hwnd, kCatalogMessage, kCatalogMessage, PM_REMOVE))
+            delete reinterpret_cast<Catalog*>(pending.lParam);
+        while (PeekMessageW(&pending, m_hwnd, kIconMessage, kIconMessage, PM_REMOVE))
+            delete reinterpret_cast<IconResult*>(pending.lParam);
         while (PeekMessageW(&pending, m_hwnd, kDesktopMessage, kDesktopMessage, PM_REMOVE))
             delete reinterpret_cast<std::vector<CatalogItem>*>(pending.lParam);
         while (PeekMessageW(&pending, m_hwnd, kAppsMessage, kAppsMessage, PM_REMOVE))
@@ -120,17 +128,17 @@ public:
     bool Visible() const { return m_shown; }
     bool Animating() const { return m_animating; }
 
-    void Toggle() {
+    void Toggle(HWND anchor = nullptr) {
         if (m_shown) {
             Hide();
         } else {
-            Show();
+            Show(anchor);
         }
     }
 
     // Apps and Desktop catch up with what was installed (the Settings app's "Sync now" asks for this too).
     void SyncNow() { Rescan(); }
-    void Show() {
+    void Show(HWND anchor = nullptr) {
         if (m_shown) return;
         if (m_catalogReady && GetTickCount64() - m_lastScan > 60000) Rescan();  // (Store apps change no file)
         TraceVisibility(L"apps: show");
@@ -146,13 +154,21 @@ public:
         m_openFolder = -1;
         m_folderOpen = {};
         RefreshMaterialPolicy();
-        Place();
+        POINT pointer{};
+        Place(anchor ? MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) :
+            GetCursorPos(&pointer) ? MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST) : nullptr);
+        m_openBackdrop = m_glassEnabled ? m_backdropProbe.Read(m_gpu, *m_wallpaper, nullptr, m_rect) : Backdrop{};
+        ApplyAppearance();
         RenderTabs();
         ApplyFilter();
         m_previousForeground = GetForegroundWindow();
         // Animate the content, keeping an opaque wallpaper plane over other apps.
         m_root.Opacity(1);
         m_content.Opacity(std::clamp(m_open.value, 0.0f, 1.0f));
+        if (!m_coverVisible) {
+            m_coverVisible = true;
+            if (onVisibility) onVisibility(true);
+        }
         ShowWindow(m_hwnd, SW_SHOW);
         TakeFocus();
         m_focusing = false;
@@ -160,8 +176,6 @@ public:
         SetTimer(m_hwnd, kFocusTimer, 200, nullptr);
         m_open.target = 1;
         Wake();
-        if (onShown) onShown();
-        if (onVisibility) onVisibility(true);
     }
 
     void Hide() {
@@ -178,7 +192,6 @@ public:
         // However slow frames get (a busy GPU, a fresh boot), the full-screen
         // window is gone shortly: it must never be left covering the desktop.
         SetTimer(m_hwnd, kHideTimer, 320, nullptr);
-        if (onVisibility) onVisibility(false);
     }
 
     void FinishHiding() {
@@ -188,13 +201,14 @@ public:
         ShowWindow(m_hwnd, SW_HIDE);
         m_wallpaper->NeedSurface(this, false);
         m_animating = false;
+        NotifyCoverHidden();
     }
 
     void DismissForAppSwitch() { Hide(); FinishHiding(); }
 
-    void ShowForEditing() { Show(); SetEditing(true); }
+    void ShowForEditing(HWND anchor = nullptr) { Show(anchor); SetEditing(true); }
 
-    void Tick() {
+    void Tick() try {
         auto now = std::chrono::steady_clock::now();
         float dt = std::clamp(std::chrono::duration<float>(now - m_last).count(), 1.0f / 240.0f, 0.05f);
         m_last = now;
@@ -217,22 +231,40 @@ public:
         if (!m_shown && m_open.value < 0.01f) {
             FinishHiding();
         }
+    } catch (winrt::hresult_error const& error) {
+        Log(L"Apps: animation stopped (%08X)", static_cast<unsigned>(error.code()));
+        m_shown = m_animating = m_focusing = m_editing = false;
+        m_open = {};
+        ShowWindow(m_hwnd, SW_HIDE);
+        KillTimer(m_hwnd, kCaretTimer);
+        KillTimer(m_hwnd, kFocusTimer);
+        KillTimer(m_hwnd, kHideTimer);
+        KillTimer(m_hwnd, kHoldTimer);
+        KillTimer(m_hwnd, kDragPageTimer);
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+        m_wallpaper->NeedSurface(this, false);
+        NotifyCoverHidden();
     }
 
 private:
+    void NotifyCoverHidden() {
+        if (std::exchange(m_coverVisible, false) && onVisibility) onVisibility(false);
+    }
     struct MaterialTarget { HWND hwnd; bool queued = false; };
-    static constexpr UINT kCatalogMessage = WM_APP + 10, kIconMessage = WM_APP + 11, kSmallIconMessage = WM_APP + 12,
+    static constexpr UINT kCatalogMessage = WM_APP + 10, kIconMessage = WM_APP + 11,
                           kMaterialMessage = WM_APP + 13, kDesktopMessage = WM_APP + 14, kAppsMessage = WM_APP + 15;
     static constexpr UINT_PTR kCaretTimer = 1, kFocusTimer = 2, kHideTimer = 3, kMaterialTimer = 4, kDesktopTimer = 5;
+    static constexpr UINT_PTR kHoldTimer = 6, kDragPageTimer = 7;
+    static constexpr UINT kHoldMs = 450, kDragPageMs = 550;
     static constexpr int kMaterialFrameMs = 33;  // the lenses follow the wallpaper at most ~30 times a second
     // Layout in dips.
-    static constexpr float kIcon = 64, kCellW = 116, kCellH = 112, kTop = 58, kSearchW = 420, kSearchH = 40, kTabsY = 116,
-                           kGridTop = 172, kBottomRoom = 120, kLabelSize = 12.5f, kHeaderH = 46, kSectionGap = 14, kDot = 7,
+    static constexpr float kIcon = 74, kCellW = 132, kCellH = 132, kSearchW = 370, kSearchH = 42,
+                           kTabW = 96, kTabH = 36, kEditW = 98, kLabelSize = 13, kHeaderH = 46, kSectionGap = 14, kDot = 7,
                            kDotGap = 16, kDotsBelow = 28;
     static constexpr int kIconSource = 256;  // preserve the shared jumbo-frame fallback and original detail
     // Folders (iPhone-like): the glass tile with a 3x3 preview, and the open panel.
-    static constexpr float kFolder = 104, kFolderCellW = 172, kFolderCellH = 178, kMini = 22, kMiniGap = 7, kFolderRadius = 20,
-                           kFolderTop = (kFolder-kIcon)/2+2, kPanelPad = 32, kPanelRadius = 32, kPanelCols = 3, kPanelCellW = 148, kPanelCellH = 146;
+    static constexpr float kFolder = 104, kFolderCellW = 188, kFolderCellH = 188, kMini = 22, kMiniGap = 7, kFolderRadius = 20,
+                           kFolderTop = (kFolder-kIcon)/2+2, kPanelPad = 32, kPanelRadius = 32, kPanelCols = 3, kPanelCellW = 156, kPanelCellH = 154;
     static constexpr float kSquircle = 0.235f;  // corner radius of a plated icon, as a share of its size
 
     struct Cell {
@@ -240,7 +272,9 @@ private:
         wuc::ContainerVisual visual{nullptr};
         wuc::SpriteVisual hover{nullptr}, icon{nullptr}, label{nullptr};
         bool iconRequested = false, labelMade = false;
-        bool plated = false;  // its picture fills its square: shown as a squircle
+        bool plated = false, nativeTile = false;
+        wuc::CompositionSurfaceBrush rawIcon{nullptr}, framedIcon{nullptr};
+        unsigned iconRevision = 0;
         bool present = true;
     };
     struct Folder {
@@ -248,7 +282,7 @@ private:
         std::wstring name;
         std::vector<size_t> items;
         wuc::ContainerVisual visual{nullptr};
-        wuc::SpriteVisual glass{nullptr}, label{nullptr};
+        wuc::SpriteVisual glass{nullptr}, hover{nullptr}, label{nullptr};
         wuc::ShapeVisual rim{nullptr};
         wuc::CompositionRoundedRectangleGeometry rimShape{nullptr};
         std::unique_ptr<LauncherLens> lens;
@@ -272,9 +306,9 @@ private:
     float Px(float d) const { return d * m_scale; }
     int GroupCount() const { return m_tab == 0 ? kAppGroupCount : kDesktopGroupCount; }
 
-    void RefreshMaterialPolicy() {
+    void RefreshMaterialPolicy(bool force = false) {
         bool enabled = LauncherGlassAllowed();
-        if (enabled == m_glassEnabled) return;
+        if (enabled == m_glassEnabled && !force) return;
         auto replacement = std::make_unique<GlassPanel>(m_gpu, *m_wallpaper, LauncherMaterial::Backdrop(enabled), m_scale);
         m_root.Children().Remove(m_glass->Visual());
         m_glass = std::move(replacement);
@@ -285,15 +319,95 @@ private:
         m_panel.Brush(m_gpu.Compositor().CreateColorBrush(Argb(enabled ? LauncherMaterial::panelTint : LauncherMaterial::fallback)));
     }
 
-    void Place() {
+    void ApplyAppearance() {
+        if (!m_glassEnabled) return;
+        m_appearanceMode = CurrentGlassMode();
+        m_appearance = SolveGlass(Glass::Tinted, m_openBackdrop, m_appearanceMode);
+        auto tint = LauncherMaterial::Backdrop(true).tint;
+        auto alpha = static_cast<unsigned>(std::lround(m_appearance.depth * 42.0f));
+        m_glass->SetTint((tint & 0x00FFFFFF) | (((tint >> 24) + alpha) << 24));
+    }
+
+    void Place(HMONITOR monitor = nullptr) {
         MONITORINFO mi{sizeof(mi)};
-        GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        if (!monitor) monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!GetMonitorInfoW(monitor, &mi)) return;
         m_rect = mi.rcMonitor;
+        m_placing = true;
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_rect.left, m_rect.top, m_rect.right - m_rect.left, m_rect.bottom - m_rect.top, SWP_NOACTIVATE);
+        m_placing = false;
         m_size = {static_cast<float>(m_rect.right - m_rect.left), static_cast<float>(m_rect.bottom - m_rect.top)};
+        auto dpi = GetDpiForWindow(m_hwnd);
+        if (dpi && m_scale != dpi / 96.0f) RebuildForDpi(dpi / 96.0f);
         m_root.Size(m_size);
         m_content.Size(m_size);
+        m_header.Size(m_size);
         m_glass->Layout(0, 0, m_size.x, m_size.y, {m_rect.left, m_rect.top});
+    }
+
+    void RebuildForDpi(float scale) {
+        m_scale = scale;
+        RefreshMaterialPolicy(true);
+        m_header.Children().RemoveAll();
+        BuildHeader();
+        m_content.Children().Remove(m_panelTitle);
+        m_gridHost.Children().RemoveAll();
+        BuildFolderPanel();
+        m_gridHost.Children().InsertAtTop(m_grid);
+        m_folderLayer.Children().RemoveAll();
+        m_folders.clear();
+        m_folderCount = 0;
+        m_openFolder = -1;
+        m_folderOpen = {};
+        for (auto const& dot : m_dots) m_content.Children().Remove(dot);
+        m_dots.clear();
+        for (auto& brushes : m_titleBrushes) brushes.clear();
+        // Icon workers hold Cell addresses. Rebuild their visuals in place.
+        for (auto& tab : m_cells) for (auto& cell : tab) {
+            m_grid.Children().Remove(cell.visual);
+            auto raw = cell.rawIcon;
+            auto framed = cell.framedIcon;
+            bool nativeTile = cell.nativeTile;
+            bool present = cell.present;
+            bool requested = cell.iconRequested;
+            unsigned revision = cell.iconRevision;
+            cell = MakeCell(std::move(cell.item));
+            cell.present = present;
+            cell.iconRequested = requested;
+            cell.iconRevision = revision;
+            cell.rawIcon = raw;
+            cell.framedIcon = framed;
+            cell.nativeTile = nativeTile;
+            ApplyIcon(cell);
+        }
+    }
+
+    float CollectionWidth() const {
+        float margin = std::clamp(m_size.x * 0.055f, Px(18), Px(92));
+        return std::max(Px(1), std::min(m_size.x - 2 * margin, Px(8 * kFolderCellW)));
+    }
+    struct Toolbar {
+        D2D1_RECT_F search, tabs, edit, sort;
+        float bottom;
+    };
+    static bool Contains(D2D1_RECT_F const& box, float x, float y) {
+        return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+    }
+    Toolbar ToolbarBounds() const {
+        float width = CollectionWidth(), left = (m_size.x - width) / 2, right = left + width;
+        float top = std::clamp(m_size.y * 0.078f, Px(16), Px(84));
+        float tabW = std::min(Px(2*kTabW), width), editW = std::min(Px(kEditW), width * 0.26f);
+        float gap = Px(12), h = Px(kSearchH);
+        bool singleRow = width >= Px(860);
+        float actionsW = m_editing ? 2*editW + gap : 0;
+        float searchW = std::clamp(singleRow ? width - 2*(std::max(tabW, actionsW)+gap) :
+            width - (m_editing ? actionsW + gap : 0), Px(1), Px(kSearchW));
+        float searchX = singleRow || !m_editing ? (m_size.x - searchW)/2 : left;
+        float tabsX = singleRow ? left : (m_size.x - tabW)/2;
+        float tabsY = singleRow ? top + (h-Px(kTabH))/2 : top+h+Px(10);
+        float editX = right-editW, sortX = editX-gap-editW;
+        return {{searchX,top,searchX+searchW,top+h}, {tabsX,tabsY,tabsX+tabW,tabsY+Px(kTabH)},
+                {editX,top,right,top+h}, {sortX,top,sortX+editW,top+h}, std::max(top+h,tabsY+Px(kTabH))};
     }
 
     void BuildHeader() {
@@ -302,28 +416,35 @@ private:
         m_search.Brush(c.CreateColorBrush(Argb(0x26FFFFFF)));
         m_searchGeometry = c.CreateRoundedRectangleGeometry();
         m_search.Clip(c.CreateGeometricClip(m_searchGeometry));
-        m_content.Children().InsertAtTop(m_search);
+        m_header.Children().InsertAtTop(m_search);
         auto rimShape = c.CreateSpriteShape(m_searchRim = c.CreateRoundedRectangleGeometry());
         rimShape.StrokeBrush(c.CreateColorBrush(Argb(0x40FFFFFF)));
         rimShape.StrokeThickness(Px(1));
         m_searchRimVisual = c.CreateShapeVisual();
         m_searchRimVisual.Shapes().Append(rimShape);
-        m_content.Children().InsertAtTop(m_searchRimVisual);
+        m_header.Children().InsertAtTop(m_searchRimVisual);
         m_glyph = c.CreateSpriteVisual();
-        m_content.Children().InsertAtTop(m_glyph);
+        m_header.Children().InsertAtTop(m_glyph);
+        m_tabRail = c.CreateSpriteVisual();
+        m_tabRail.Brush(c.CreateColorBrush(Argb(0x27000714)));
+        m_tabRailShape = c.CreateRoundedRectangleGeometry();
+        m_tabRail.Clip(c.CreateGeometricClip(m_tabRailShape));
+        m_header.Children().InsertAtTop(m_tabRail);
         m_queryText = c.CreateSpriteVisual();
-        m_content.Children().InsertAtTop(m_queryText);
+        m_queryClip = c.CreateInsetClip();
+        m_queryText.Clip(m_queryClip);
+        m_header.Children().InsertAtTop(m_queryText);
         m_caret = c.CreateSpriteVisual();
         m_caret.Brush(c.CreateColorBrush(Argb(0xE6FFFFFF)));
-        m_content.Children().InsertAtTop(m_caret);
+        m_header.Children().InsertAtTop(m_caret);
         m_tabPill = c.CreateSpriteVisual();
         m_tabPill.Brush(c.CreateColorBrush(Argb(0x30FFFFFF)));
         m_tabPillGeometry = c.CreateRoundedRectangleGeometry();
         m_tabPill.Clip(c.CreateGeometricClip(m_tabPillGeometry));
-        m_content.Children().InsertAtTop(m_tabPill);
+        m_header.Children().InsertAtTop(m_tabPill);
         for (int i = 0; i < 2; i++) {
             m_tabs[i] = c.CreateSpriteVisual();
-            m_content.Children().InsertAtTop(m_tabs[i]);
+            m_header.Children().InsertAtTop(m_tabs[i]);
         }
         // Segoe Fluent Icons E721: the search magnifier.
         auto glyph = m_gpu.MakeText(L"", Px(15), D2D1::ColorF(1, 1, 1, 0.75f), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
@@ -333,16 +454,26 @@ private:
         }
         RenderTabs();
         m_editButton = c.CreateSpriteVisual();
-        m_editButton.Brush(c.CreateColorBrush(Argb(0x28FFFFFF)));
-        auto editShape = c.CreateRoundedRectangleGeometry();
-        editShape.Size({Px(84), Px(32)});
-        editShape.CornerRadius({Px(16), Px(16)});
-        m_editButton.Clip(c.CreateGeometricClip(editShape));
-        m_content.Children().InsertAtTop(m_editButton);
+        m_editShape = c.CreateRoundedRectangleGeometry();
+        m_editButton.Clip(c.CreateGeometricClip(m_editShape));
+        m_header.Children().InsertAtTop(m_editButton);
         m_editLabel = c.CreateSpriteVisual();
         m_editHint = c.CreateSpriteVisual();
-        m_content.Children().InsertAtTop(m_editLabel);
-        m_content.Children().InsertAtTop(m_editHint);
+        m_header.Children().InsertAtTop(m_editLabel);
+        m_header.Children().InsertAtTop(m_editHint);
+        m_sortButton = c.CreateSpriteVisual();
+        m_sortButton.Brush(TopLit(c, 0x42FFFFFF, 0x23FFFFFF));
+        m_sortShape = c.CreateRoundedRectangleGeometry();
+        m_sortButton.Clip(c.CreateGeometricClip(m_sortShape));
+        m_sortLabel = c.CreateSpriteVisual();
+        auto sort = m_gpu.MakeText(LauncherText().sortApps, Px(13), D2D1::ColorF(1,1,1), DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        if (sort.surface) {
+            m_sortLabel.Brush(c.CreateSurfaceBrush(sort.surface));
+            m_sortLabel.Size({sort.width, sort.height});
+        }
+        SetTextHalo(m_sortLabel, 0.7f, Px(5));
+        m_header.Children().InsertAtTop(m_sortButton);
+        m_header.Children().InsertAtTop(m_sortLabel);
         RenderEdit();
     }
 
@@ -359,7 +490,9 @@ private:
 
     void RenderEdit() {
         auto const& c = m_gpu.Compositor();
-        auto label = m_gpu.MakeText(m_editing ? LauncherText().done : LauncherText().edit, Px(13), D2D1::ColorF(1,1,1), DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        m_editButton.Brush(TopLit(c, 0x66FFFFFF, 0x32FFFFFF));
+        for (auto const& action : {m_editButton, m_editLabel, m_sortButton, m_sortLabel}) action.IsVisible(m_editing);
+        auto label = m_gpu.MakeText(LauncherText().done, Px(13), D2D1::ColorF(1,1,1), DWRITE_FONT_WEIGHT_SEMI_BOLD);
         if (label.surface) { m_editLabel.Brush(c.CreateSurfaceBrush(label.surface)); m_editLabel.Size({label.width,label.height}); }
         auto hint = m_gpu.MakeText(LauncherText().editHint, Px(12), D2D1::ColorF(1,1,1), DWRITE_FONT_WEIGHT_NORMAL);
         if (hint.surface) { m_editHint.Brush(c.CreateSurfaceBrush(hint.surface)); m_editHint.Size({hint.width,hint.height}); }
@@ -368,13 +501,13 @@ private:
         m_editHint.IsVisible(m_editing);
     }
     bool InEditButton(float x, float y) const {
-        float left = m_size.x / 2 + Px(kSearchW / 2 + 16);
-        return x >= left && x < left + Px(84) && y >= Px(kTop+4) && y < Px(kTop+36);
+        return m_editing && Contains(ToolbarBounds().edit, x, y);
     }
     void SetEditing(bool editing) {
-        m_editing = editing; m_editDrag = {}; m_selectedCell = -1;
-        if (m_dragPreview) m_dragPreview.IsVisible(false);
-        if (GetCapture() == m_hwnd) ReleaseCapture();
+        CancelGesture();
+        m_editing = editing;
+        m_selectedCells.clear();
+        if (!editing && m_renameFolder >= 0) CommitRename();
         if (editing && !m_query.empty()) { m_query.clear(); ApplyFilter(); }
         RenderEdit(); Wake();
     }
@@ -491,6 +624,13 @@ private:
             f.glass.Size({Px(kFolder), Px(kFolder)});
             f.glass.Offset({gx, gy, 0});
             f.visual.Children().InsertAtTop(f.glass);
+            f.hover = c.CreateSpriteVisual();
+            f.hover.Brush(m_selectionBrush);
+            f.hover.Clip(c.CreateGeometricClip(shape));
+            f.hover.Size(f.glass.Size());
+            f.hover.Offset(f.glass.Offset());
+            f.hover.IsVisible(false);
+            f.visual.Children().InsertAtTop(f.hover);
             f.rim = MakeRim(f.rimShape);
             PlaceRim(f.rim, f.rimShape, gx, gy, Px(kFolder), Px(kFolder), Px(kFolderRadius));
             f.visual.Children().InsertAtTop(f.rim);
@@ -520,6 +660,8 @@ private:
         auto shape=m_gpu.Compositor().CreateRoundedRectangleGeometry();
         shape.Size(f.glass.Size()); shape.CornerRadius({Px(kFolderRadius),Px(kFolderRadius)});
         f.glass.Clip(m_gpu.Compositor().CreateGeometricClip(shape));
+        f.hover.Size(f.glass.Size());
+        f.hover.Clip(m_gpu.Compositor().CreateGeometricClip(shape));
         PlaceRim(f.rim,f.rimShape,gx,gy,Px(f.width),Px(f.height),Px(kFolderRadius));
         float pitchX=Px((f.width-24)/3), pitchY=Px((f.height-24)/3);
         for(size_t k=0;k<f.minis.size();++k)
@@ -563,20 +705,14 @@ private:
             int folder = m_layout.FolderFor(m_tab, cells[i].item.launch, cells[i].item.group);
             if (folder < 0) loose.push_back(i); else grouped[folder].push_back(i);
         }
-        auto order = [&](std::vector<size_t>& indices) {
-            std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-                auto oa = m_layout.Order(m_tab, cells[a].item.launch), ob = m_layout.Order(m_tab, cells[b].item.launch);
-                return oa != ob ? oa < ob : Lower(cells[a].item.name) < Lower(cells[b].item.name);
-            });
-        };
-        order(loose);
-        for (auto& [id, indices] : grouped) order(indices);
-        int cols = std::clamp(static_cast<int>((m_size.x - Px(160)) / Px(kFolderCellW)), 2, 8);
+        SortByLayout(loose);
+        for (auto& [id, indices] : grouped) SortByLayout(indices);
+        int cols = FolderColumns();
         int rows = std::max(1, static_cast<int>(GridHeight() / Px(kFolderCellH)));
         int perPage = cols * rows;
         std::vector<bool> occupied;
-        auto allocate = [&](int w, int h) {
-            for(int slot=0;;++slot) {
+        auto allocate = [&](int w, int h, int firstSlot = 0) {
+            for(int slot=firstSlot;;++slot) {
                 int at=slot%perPage, x=at%cols, y=at/cols;
                 if(x+w>cols || y+h>rows) continue;
                 if(static_cast<int>(occupied.size())<slot+perPage) occupied.resize(slot+perPage);
@@ -594,6 +730,7 @@ private:
             return std::pair{left + (at % cols) * Px(kFolderCellW), GridTop() + (at / cols) * Px(kFolderCellH)};
         };
         size_t count = 0;
+        int nextFolderSlot = 0;
         for (auto const& definition : m_layout.folders) {
             if (definition.tab != m_tab || !definition.enabled) continue;
             auto& members = grouped[definition.id];
@@ -603,7 +740,8 @@ private:
             f.name = definition.name;
             f.items = members;
             int w=std::min(cols,definition.columns), h=std::min(rows,definition.rows);
-            int slot=allocate(w,h); lastSlot=std::max(lastSlot,slot+(h-1)*cols+w);
+            int slot=allocate(w,h,nextFolderSlot); lastSlot=std::max(lastSlot,slot+(h-1)*cols+w);
+            nextFolderSlot = slot + 1;
             f.page = slot / perPage;
             auto [x,y] = position(slot); f.x = x; f.y = y;
             ResizeFolderVisual(f,w,h);
@@ -657,7 +795,8 @@ private:
         for (size_t i = 0; i < m_folderCount; i++) {
             auto const& f = m_folders[i];
             if (f.page != CurrentPage()) continue;
-            float gx = f.x + (Px(kFolderCellW) - Px(kFolder)) / 2, gy = f.y + Px(kFolderTop);
+            float gx = f.x + (Px(kFolderCellW) - Px(kFolder)) / 2 + (f.page - m_page.value) * m_size.x;
+            float gy = f.y + Px(kFolderTop);
             if (x >= gx && x < gx + Px(f.width) && y >= gy && y < gy + Px(f.height) + Px(26)) return static_cast<int>(i);
         }
         return -1;
@@ -665,6 +804,7 @@ private:
 
     void OpenFolder(int i) {
         if (i < 0 || i >= static_cast<int>(m_folderCount)) return;
+        m_selectedCells.clear();
         m_parentPage = CurrentPage();
         m_parentFolder = m_folders[i].group;
         m_openFolder = i;
@@ -675,6 +815,7 @@ private:
     }
 
     void CloseFolder() {
+        m_selectedCells.clear();
         m_folderOpen.target = 0;
         m_hoverIndex = -1;
         Wake();
@@ -759,9 +900,10 @@ private:
         RenderDots();
     }
 
-    int Columns() const { return std::clamp(static_cast<int>((m_size.x - Px(160)) / Px(kCellW)), 4, 10); }
-    float GridTop() const { return Px(kGridTop); }
-    float GridHeight() const { return m_size.y - Px(kGridTop + kBottomRoom); }
+    int Columns() const { return std::clamp(static_cast<int>(CollectionWidth() / Px(kCellW)), 1, 10); }
+    int FolderColumns() const { return std::clamp(static_cast<int>(CollectionWidth() / Px(kFolderCellW)), 1, 8); }
+    float GridTop() const { return ToolbarBounds().bottom + Px(42); }
+    float GridHeight() const { return std::max(Px(1), m_size.y - GridTop() - Px(68)); }
     float GridLeft() const { return (m_size.x - Columns() * Px(kCellW)) / 2; }
     int CurrentPage() const { return std::clamp(static_cast<int>(std::lround(m_page.target)), 0, m_pageCount - 1); }
     bool IsCurrentPageCell(Cell const* cell) const {
@@ -823,8 +965,9 @@ private:
 
     void Layout() {
         float cx = m_size.x / 2;
-        float searchW = Px(kSearchW);
-        float searchX = cx - searchW / 2, searchY = Px(kTop);
+        auto toolbar = ToolbarBounds();
+        float searchX = toolbar.search.left, searchY = toolbar.search.top;
+        float searchW = toolbar.search.right - searchX;
         m_search.Offset({searchX, searchY, 0});
         m_search.Size({searchW, Px(kSearchH)});
         m_searchGeometry.Size({searchW, Px(kSearchH)});
@@ -832,32 +975,55 @@ private:
         m_searchRimVisual.Offset({searchX, searchY, 0});
         m_searchRimVisual.Size({searchW, Px(kSearchH)});
         m_searchRim.Offset({Px(0.5f), Px(0.5f)});
-        m_searchRim.Size({searchW - Px(1), Px(kSearchH) - Px(1)});
+        m_searchRim.Size({std::max(0.0f, searchW - Px(1)), Px(kSearchH) - Px(1)});
         m_searchRim.CornerRadius({Px(kSearchH) / 2, Px(kSearchH) / 2});
         auto glyphSize = m_glyph.Size();
         m_glyph.Offset({searchX + Px(16), searchY + (Px(kSearchH) - glyphSize.y) / 2, 0});
         auto qs = m_queryText.Size();
         float textX = searchX + Px(44);
-        m_queryText.Offset({textX, searchY + (Px(kSearchH) - qs.y) / 2, 0});
-        m_caretPos = {textX + m_queryWidth + Px(1), searchY + Px(11)};
+        float textWidth = std::max(0.0f, toolbar.search.right - textX - Px(14));
+        float textScroll = std::max(0.0f, m_queryWidth - textWidth);
+        m_queryText.Offset({textX - textScroll, searchY + (Px(kSearchH) - qs.y) / 2, 0});
+        m_queryClip.LeftInset(textScroll);
+        m_queryClip.RightInset(std::max(0.0f, qs.x - textWidth - textScroll));
+        m_caretPos = {textX + std::min(m_queryWidth, textWidth) + Px(1), searchY + Px(11)};
         m_caret.Offset({m_caretPos.x, m_caretPos.y, 0});
-        m_caret.Size({Px(1.5f), Px(18)});
+        m_caret.Size({m_editing && m_renameFolder < 0 ? 0 : Px(1.5f), Px(18)});
 
-        float tabW = Px(84), tabH = Px(30), tabsX = cx - tabW, tabsY = Px(kTabsY);
-        m_tabPill.Offset({tabsX + (1-m_tab) * tabW, tabsY, 0});
-        m_tabPill.Size({tabW, tabH});
-        m_tabPillGeometry.Size({tabW, tabH});
+        float tabW = (toolbar.tabs.right-toolbar.tabs.left)/2, tabH = Px(kTabH);
+        float tabsX = toolbar.tabs.left, tabsY = toolbar.tabs.top;
+        m_tabRail.Offset({tabsX, tabsY, 0});
+        m_tabRail.Size({2*tabW, tabH});
+        m_tabRailShape.Size({2*tabW, tabH});
+        m_tabRailShape.CornerRadius({tabH / 2, tabH / 2});
+        float inset = Px(2);
+        m_tabPill.Offset({tabsX + (1-m_tab)*tabW + inset, tabsY + inset, 0});
+        m_tabPill.Size({tabW - 2*inset, tabH - 2*inset});
+        m_tabPillGeometry.Size({tabW - 2*inset, tabH - 2*inset});
         m_tabPillGeometry.CornerRadius({tabH / 2, tabH / 2});
         for (int i = 0; i < 2; i++) {
             auto s = m_tabs[i].Size();
             m_tabs[i].Offset({std::round(tabsX + (1-i) * tabW + (tabW - s.x) / 2), std::round(tabsY + (tabH - s.y) / 2), 0});
         }
-        float editX = cx + Px(kSearchW / 2 + 16);
-        m_editButton.Offset({editX, Px(kTop+4), 0}); m_editButton.Size({Px(84),Px(32)});
+        float editX = toolbar.edit.left, editY = toolbar.edit.top, editW = toolbar.edit.right - editX;
+        m_editButton.Offset({editX, editY, 0});
+        float editH = toolbar.edit.bottom - editY;
+        m_editButton.Size({editW, editH});
+        m_editShape.Size({editW, editH});
+        m_editShape.CornerRadius({editH/2, editH/2});
         auto editSize = m_editLabel.Size();
-        m_editLabel.Offset({editX+(Px(84)-editSize.x)/2, Px(kTop+4)+(Px(32)-editSize.y)/2, 0});
+        m_editLabel.Offset({editX + (editW-editSize.x)/2, editY + (editH-editSize.y)/2, 0});
+        auto sort = toolbar.sort;
+        float sortW = sort.right - sort.left, sortH = sort.bottom - sort.top;
+        m_sortButton.Offset({sort.left, sort.top, 0});
+        m_sortButton.Size({sortW, sortH});
+        m_sortShape.Size({sortW, sortH});
+        m_sortShape.CornerRadius({sortH/2, sortH/2});
+        auto sortSize = m_sortLabel.Size();
+        m_sortLabel.Offset({sort.left+(sortW-sortSize.x)/2, sort.top+(sortH-sortSize.y)/2, 0});
         auto hintSize = m_editHint.Size();
-        m_editHint.Offset({(m_size.x-hintSize.x)/2, Px(kTabsY+34), 0});
+        m_editHint.Offset({(m_size.x-hintSize.x)/2, toolbar.bottom + Px(10), 0});
+        m_editHint.IsVisible(m_editing && hintSize.x <= m_size.x - Px(24));
 
         float gridTop = GridTop(), gridH = GridHeight();
         m_gridHost.Size({m_size.x, gridH});
@@ -893,7 +1059,8 @@ private:
             if (!inView) continue;
             cell.visual.Offset({p.page * m_size.x + left + p.x, p.y, 0});
             EnsureCellContent(cell);
-            cell.hover.Opacity(static_cast<int>(n) == m_hoverIndex || (m_editing && static_cast<int>(p.cell) == m_selectedCell) ? 1.0f : 0.0f);
+            cell.hover.Opacity((m_editing && m_selectedCells.contains(p.cell)) ? 1.0f :
+                static_cast<int>(n) == m_hoverIndex ? (m_editing ? 0.55f : 1.0f) : 0.0f);
         }
     }
 
@@ -915,15 +1082,18 @@ private:
                 f.visual.IsVisible(open || std::fabs(f.page - m_page.value) < 1.0f);
                 if(!f.visual.IsVisible() || (open && fo>0.99f)) continue;
                 f.visual.Offset({std::round(drawX), std::round(f.y), 0});
-                f.glass.Brush(static_cast<int>(i) == m_folderHover && !open ? m_folderHoverBrush : m_folderBrush);
+                f.hover.IsVisible(static_cast<int>(i) == m_folderHover && !open);
                 float gx = (Px(kFolderCellW) - Px(kFolder)) / 2, gy = Px(kFolderTop);
                 float sx = (drawX + gx - m_size.x / 2) * shrink + m_size.x / 2;
                 float sy = (f.y + gy - m_size.y / 2) * shrink + m_size.y / 2;
                 f.lens->Visual().IsVisible(m_glassEnabled);
                 f.rim.IsVisible(!m_glassEnabled);
-                if (m_glassEnabled) f.lens->Layout(gx, gy, Px(f.width), Px(f.height), {m_rect.left, m_rect.top},
-                    contentScale * shrink, m_rect.left + contentOffset.x + sx * contentScale,
-                    m_rect.top + contentOffset.y + sy * contentScale);
+                if (m_glassEnabled) {
+                    f.lens->SetTone(m_appearance.lo, m_appearance.hi, m_appearance.shadow, m_appearance.depth);
+                    f.lens->Layout(gx, gy, Px(f.width), Px(f.height), {m_rect.left, m_rect.top},
+                        contentScale * shrink, m_rect.left + contentOffset.x + sx * contentScale,
+                        m_rect.top + contentOffset.y + sy * contentScale);
+                }
                 // The open folder's own tile gives way to the panel.
                 f.visual.Opacity(open && static_cast<int>(i) == m_openFolder ? 1 - fo : 1.0f);
             }
@@ -970,6 +1140,7 @@ private:
         if (m_glassEnabled) {
             float sx = panelX + (r.left - panelX) * scale + (tileX - panelX) * (1 - fo);
             float sy = panelY + (r.top - panelY) * scale + (tileY - panelY) * (1 - fo);
+            m_panelLens->SetTone(m_appearance.lo, m_appearance.hi, m_appearance.shadow, m_appearance.depth);
             m_panelLens->Layout(r.left, localTop, pw, ph, {m_rect.left, m_rect.top}, contentScale * scale,
                 m_rect.left + contentOffset.x + sx * contentScale, m_rect.top + contentOffset.y + sy * contentScale);
         }
@@ -1004,13 +1175,14 @@ private:
         cell.visual.Size({Px(kCellW), Px(kCellH)});
         cell.visual.IsVisible(false);
         cell.hover = c.CreateSpriteVisual();
-        cell.hover.Brush(c.CreateColorBrush(Argb(0x1EFFFFFF)));
+        cell.hover.Brush(m_selectionBrush);
         auto hoverShape = c.CreateRoundedRectangleGeometry();
-        hoverShape.Size({Px(kCellW - 8), Px(kCellH - 4)});
+        constexpr float highlightWidth = 116, highlightHeight = 122;
+        hoverShape.Size({Px(highlightWidth), Px(highlightHeight)});
         hoverShape.CornerRadius({Px(16), Px(16)});
         cell.hover.Clip(c.CreateGeometricClip(hoverShape));
-        cell.hover.Size({Px(kCellW - 8), Px(kCellH - 4)});
-        cell.hover.Offset({Px(4), Px(2), 0});
+        cell.hover.Size({Px(highlightWidth), Px(highlightHeight)});
+        cell.hover.Offset({Px((kCellW - highlightWidth) / 2), Px(2), 0});
         cell.hover.Opacity(0);
         cell.visual.Children().InsertAtTop(cell.hover);
         cell.icon = c.CreateSpriteVisual();
@@ -1027,6 +1199,12 @@ private:
     struct IconJob {
         Cell* cell;
         std::wstring source;
+        unsigned revision;
+    };
+    struct IconResult {
+        unsigned revision;
+        HBITMAP bitmap;
+        ~IconResult() { if (bitmap) DeleteObject(bitmap); }
     };
     using Catalog = std::pair<std::vector<CatalogItem>, std::vector<CatalogItem>>;
 
@@ -1053,19 +1231,20 @@ private:
         });
     }
     void ProcessIconJobs(HWND hwnd) {
-            int iconPx = static_cast<int>(std::ceil(Px(kIcon)));
             while (true) {
                 IconJob job;
                 {
                     std::unique_lock lock(m_mutex);
                     m_wake.wait(lock, [&] { return m_stop || !m_jobs.empty(); });
                     if (m_stop) break;
-                    job = m_jobs.front();
+                    job = std::move(m_jobs.front());
                     m_jobs.pop_front();
                 }
-                HBITMAP bitmap = LoadShellIcon(job.source, std::max(iconPx, kIconSource));
-                UINT message = kIconMessage;
-                if (!PostMessageW(hwnd, message, reinterpret_cast<WPARAM>(job.cell), reinterpret_cast<LPARAM>(bitmap)) && bitmap) DeleteObject(bitmap);
+                auto result = std::make_unique<IconResult>();
+                result->revision = job.revision;
+                result->bitmap = LoadLauncherIcon(job.source, kIconSource);
+                if (PostMessageW(hwnd, kIconMessage, reinterpret_cast<WPARAM>(job.cell),
+                    reinterpret_cast<LPARAM>(result.get()))) result.release();
             }
     }
 
@@ -1078,7 +1257,7 @@ private:
                     return !IsCurrentPageCell(job.cell);
                 });
             }
-            m_jobs.insert(where, {cell, cell->item.iconSource});
+            m_jobs.insert(where, {cell, cell->item.iconSource, cell->iconRevision});
         }
         m_wake.notify_one();
     }
@@ -1110,30 +1289,77 @@ private:
         Wake();
     }
 
-    void OnIcon(Cell* cell, HBITMAP bitmap, bool small) {
-        if (!bitmap) return;
-        if (!cell->present) { DeleteObject(bitmap); cell->iconRequested = false; return; }
+    void ApplyIcon(Cell& cell) {
+        if (!cell.rawIcon) return;
         auto const& c = m_gpu.Compositor();
-        cell->plated = IsPlatedIcon(bitmap);
-        auto surface = m_gpu.SurfaceFromBitmap(bitmap, static_cast<int>(std::ceil(Px(kIcon))));
-        DeleteObject(bitmap);
-        auto brush = c.CreateSurfaceBrush(surface);
-        brush.Stretch(wuc::CompositionStretch::Uniform);
-        cell->icon.Brush(brush);
-        if (cell->plated) {
+        bool frame = m_iconPlates && cell.framedIcon;
+        auto brush = frame ? cell.framedIcon : cell.rawIcon;
+        cell.plated = cell.nativeTile || frame;
+        cell.icon.Brush(brush);
+        if (cell.nativeTile && !frame) {
             auto shape = c.CreateRoundedRectangleGeometry();
             shape.Size({Px(kIcon), Px(kIcon)});
             shape.CornerRadius({Px(kIcon) * kSquircle, Px(kIcon) * kSquircle});
-            cell->icon.Clip(c.CreateGeometricClip(shape));
-        }
-        // A soft shadow under every icon, as on a phone's home screen.
+            cell.icon.Clip(c.CreateGeometricClip(shape));
+        } else cell.icon.Clip(nullptr);
         auto shadow = c.CreateDropShadow();
         shadow.BlurRadius(Px(9));
         shadow.Offset({0, Px(3), 0});
         shadow.Color(Argb(0x38000000));
         shadow.Mask(brush);
-        cell->icon.Shadow(shadow);
+        cell.icon.Shadow(shadow);
+    }
+
+    void SetIconPlates(bool show) {
+        if (!WritePrivateProfileStringW(L"apps", L"icon_frames", show ? L"1" : L"0", SettingsPath().c_str())) {
+            MessageBoxW(m_hwnd, LauncherText().saveFailed, L"YDesk", MB_OK | MB_ICONERROR);
+            return;
+        }
+        m_iconPlates = show;
+        for (auto& tab : m_cells) for (auto& cell : tab) if (cell.present) ApplyIcon(cell);
+        if (FolderMode()) RefreshFolderPreviews();
+        Wake();
+    }
+
+    void OnIcon(Cell* cell, std::unique_ptr<IconResult> result) {
+        if (!result || !result->bitmap || !cell->present || cell->iconRevision != result->revision) return;
+        HBITMAP bitmap = result->bitmap;
+        auto const& c = m_gpu.Compositor();
+        auto makeBrush = [&](bool framed) {
+            auto surface = m_gpu.SurfaceFromBitmap(bitmap, static_cast<int>(std::ceil(Px(kIcon))), framed,
+                framed && IsPaleGlyph(bitmap), 0.68f);
+            auto brush = c.CreateSurfaceBrush(surface);
+            brush.Stretch(wuc::CompositionStretch::Uniform);
+            return brush;
+        };
+        cell->nativeTile = IsPlatedIcon(bitmap);
+        cell->rawIcon = makeBrush(false);
+        bool app = cell->item.launch.starts_with(L"shell:AppsFolder\\") || cell->item.group == kShortcuts;
+        cell->framedIcon = app && !IsTileIcon(bitmap)
+            ? makeBrush(true) : nullptr;
+        ApplyIcon(*cell);
         if (FolderMode()) RefreshFolderPreviews(cell);
+    }
+
+    void ResetIcon(Cell& cell) {
+        ++cell.iconRevision;
+        cell.iconRequested = false;
+        cell.plated = cell.nativeTile = false;
+        cell.rawIcon = cell.framedIcon = nullptr;
+        cell.icon.Brush(nullptr);
+        cell.icon.Clip(nullptr);
+        cell.icon.Shadow(nullptr);
+    }
+
+    bool RefreshCell(Cell& cell, CatalogItem& item) {
+        bool sourceChanged = cell.item.iconSource != item.iconSource;
+        if (cell.present && !sourceChanged && cell.item.name == item.name &&
+            cell.item.group == item.group && cell.item.addedAt == item.addedAt) return false;
+        if (sourceChanged || cell.item.group != item.group) ResetIcon(cell);
+        cell.item = std::move(item);
+        cell.present = true;
+        cell.labelMade = false;
+        return true;
     }
 
     // ---- input ----------------------------------------------------------------
@@ -1173,7 +1399,7 @@ private:
     }
     void ReconcileApps() {
         if (!m_pendingApps) return;
-        if (m_editing || m_contextMenu || m_openFolder >= 0 || m_renameFolder >= 0) { SetTimer(m_hwnd, kDesktopTimer, 400, nullptr); return; }
+        if (m_editing || m_swipe.down || m_contextMenu || m_openFolder >= 0 || m_renameFolder >= 0) { SetTimer(m_hwnd, kDesktopTimer, 400, nullptr); return; }
         auto items = std::move(m_pendingApps);
         auto& cells = m_cells[0];
         std::map<std::wstring, size_t> existing;
@@ -1186,12 +1412,12 @@ private:
             size_t i = found->second;
             seen[i] = true;
             auto& cell = cells[i];
-            if (!cell.present || cell.item.name != item.name || cell.item.group != item.group) { cell.item = std::move(item); cell.present = true; cell.labelMade = false; changed = true; }
+            changed |= RefreshCell(cell, item);
         }
         for (size_t i = 0; i < seen.size(); ++i) if (!seen[i] && cells[i].present) {  // uninstalled
             cells[i].present = false; cells[i].visual.IsVisible(false);
-            cells[i].icon.Brush(nullptr); cells[i].icon.Shadow(nullptr); cells[i].label.Brush(nullptr);
-            cells[i].iconRequested = false; cells[i].labelMade = false; changed = true;
+            ResetIcon(cells[i]);
+            cells[i].label.Brush(nullptr); cells[i].labelMade = false; changed = true;
         }
         if (changed) Log(L"Apps: catalog now %u apps", static_cast<unsigned>(cells.size()));
         if (changed && m_tab == 0) {
@@ -1207,7 +1433,7 @@ private:
     void ReconcileDesktop() {
         if (!m_pendingDesktop) return;
         // Do not move a target underneath a drag, menu, or open collection.
-        if (m_editing || m_contextMenu || m_openFolder >= 0 || m_renameFolder >= 0) {
+        if (m_editing || m_swipe.down || m_contextMenu || m_openFolder >= 0 || m_renameFolder >= 0) {
             SetTimer(m_hwnd, kDesktopTimer, 400, nullptr);
             return;
         }
@@ -1224,14 +1450,12 @@ private:
             size_t i = found->second;
             seen[i] = true;
             auto& cell = cells[i];
-            if (!cell.present || cell.item.name != item.name || cell.item.group != item.group) {
-                cell.item = std::move(item); cell.present = true; cell.labelMade = false; changed = true;
-            }
+            changed |= RefreshCell(cell, item);
         }
         for (size_t i = 0; i < seen.size(); ++i) if (!seen[i] && cells[i].present) {
             cells[i].present = false; cells[i].visual.IsVisible(false);
-            cells[i].icon.Brush(nullptr); cells[i].icon.Shadow(nullptr); cells[i].label.Brush(nullptr);
-            cells[i].iconRequested = false; cells[i].labelMade = false; changed = true;
+            ResetIcon(cells[i]);
+            cells[i].label.Brush(nullptr); cells[i].labelMade = false; changed = true;
         }
         if (changed && m_tab == 1) {
             int page = CurrentPage();
@@ -1247,7 +1471,7 @@ private:
         float gridTop = GridTop();
         if (y < gridTop || y > gridTop + GridHeight()) return -1;
         int page = CurrentPage();
-        float gx = x - GridLeft(), gy = y - gridTop;
+        float gx = x - GridLeft() + (m_page.value - page) * m_size.x, gy = y - gridTop;
         for (size_t n = 0; n < m_placed.size(); n++) {
             auto const& p = m_placed[n];
             if (p.page == page && gx >= p.x && gx < p.x + Px(kCellW) && gy >= p.y && gy < p.y + Px(kCellH)) return static_cast<int>(n);
@@ -1278,20 +1502,20 @@ private:
     }
 
     int TabAt(float x, float y) const {
-        float tabW = Px(84), tabsX = m_size.x / 2 - tabW, tabsY = Px(kTabsY);
-        if (y < tabsY || y > tabsY + Px(30) || x < tabsX || x > tabsX + 2 * tabW) return -1;
-        return x < tabsX + tabW ? 1 : 0;
+        auto tabs = ToolbarBounds().tabs;
+        if (!Contains(tabs, x, y)) return -1;
+        return x < (tabs.left + tabs.right) / 2 ? 1 : 0;
     }
 
     bool InSearch(float x, float y) const {
-        float w = Px(kSearchW), sx = m_size.x / 2 - w / 2, sy = Px(kTop);
-        return x >= sx && x <= sx + w && y >= sy && y <= sy + Px(kSearchH);
+        return Contains(ToolbarBounds().search, x, y);
     }
 
     void SwitchTab(int tab) {
         if (tab == m_tab) return;
-        m_editDrag = {}; m_selectedCell = -1;
-        if (m_dragPreview) m_dragPreview.IsVisible(false);
+        ResetGesture();
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+        m_selectedCells.clear();
         if (m_renameFolder >= 0) { m_renameFolder = -1; m_query.clear(); }
         m_tab = tab;
         m_openFolder = -1;
@@ -1329,27 +1553,111 @@ private:
         ApplyFilter();
         if (m_openFolder < 0) RestoreOverviewPage(page, folderId);
     }
-    void MoveItem(size_t cellIndex, int direction) {
+    void SortByLayout(std::vector<size_t>& indices) const {
+        auto const& cells = m_cells[m_tab];
+        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            int left = m_layout.Order(m_tab, cells[a].item.launch), right = m_layout.Order(m_tab, cells[b].item.launch);
+            return left != right ? left < right : Lower(cells[a].item.name) < Lower(cells[b].item.name);
+        });
+    }
+    enum class AppSort { NameAscending, NameDescending, Newest, Oldest };
+
+    void SortApps(AppSort mode) {
+        if (m_renameFolder >= 0 || !m_catalogReady) return;
+        auto const& cells = m_cells[m_tab];
+        int page = CurrentPage();
+        int openGroup = m_openFolder >= 0 ? m_folders[m_openFolder].group : -1;
+        std::map<int, std::vector<size_t>> groups;
+        for (size_t index = 0; index < cells.size(); ++index) {
+            auto const& cell = cells[index];
+            if (!cell.present) continue;
+            int group = m_layout.FolderFor(m_tab, cell.item.launch, cell.item.group);
+            if (openGroup < 0 || group == openGroup) groups[group].push_back(index);
+        }
+        auto isApp = [&](size_t index) { return m_tab == 0 || cells[index].item.group == kShortcuts; };
+        auto less = [&](size_t a, size_t b) {
+            auto const& left = cells[a].item;
+            auto const& right = cells[b].item;
+            if (mode == AppSort::Newest || mode == AppSort::Oldest) {
+                if (left.addedAt != right.addedAt) {
+                    if (!left.addedAt || !right.addedAt) return left.addedAt != 0;
+                    return mode == AppSort::Newest ? left.addedAt > right.addedAt : left.addedAt < right.addedAt;
+                }
+            }
+            int order = CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS,
+                left.name.c_str(), -1, right.name.c_str(), -1, nullptr, nullptr, 0);
+            return order == (mode == AppSort::NameDescending ? CSTR_GREATER_THAN : CSTR_LESS_THAN);
+        };
+        for (auto& [group, order] : groups) {
+            SortByLayout(order);
+            std::vector<size_t> apps;
+            std::copy_if(order.begin(), order.end(), std::back_inserter(apps), isApp);
+            if (apps.size() < 2) continue;
+            std::stable_sort(apps.begin(), apps.end(), less);
+            auto next = apps.begin();
+            for (auto& index : order) if (isApp(index)) index = *next++;
+            StoreGroupOrder(group, order);
+        }
+        SaveLayout();
+        ApplyFilter();
+        RestoreOverviewPage(page, -1);
+        Wake();
+    }
+
+    void ShowSortMenu() {
+        if (m_renameFolder >= 0) return;
+        auto box = ToolbarBounds().sort;
+        POINT anchor{static_cast<LONG>((box.left + box.right)/2), static_cast<LONG>(box.bottom + Px(6))};
+        ClientToScreen(m_hwnd, &anchor);
+        auto const& text = LauncherText();
+        std::vector<MenuItem> menu{
+            MenuItem::Command(text.nameAscending, 1), MenuItem::Command(text.nameDescending, 2),
+            MenuItem::Command(text.newest, 3), MenuItem::Command(text.oldest, 4),
+            MenuItem::Command(text.iconPlates, 5, m_iconPlates)
+        };
+        m_contextMenu = true;
+        m_menu->ShowAbove(std::move(menu), anchor, [this](int command) {
+            if (command == 5) SetIconPlates(!m_iconPlates);
+            else if (command >= 1 && command <= 4) SortApps(static_cast<AppSort>(command - 1));
+        }, false, true);
+        m_contextMenu = m_menu->Visible();
+        m_menu->OnClosed([this] { m_contextMenu = false; });
+    }
+    std::vector<size_t> GroupOrder(int group) {
         auto& cells = m_cells[m_tab];
-        int group = m_layout.FolderFor(m_tab, cells[cellIndex].item.launch, cells[cellIndex].item.group);
         std::vector<size_t> indices;
         for (size_t i = 0; i < cells.size(); ++i)
-            if (m_layout.FolderFor(m_tab, cells[i].item.launch, cells[i].item.group) == group) indices.push_back(i);
-        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-            return m_layout.Order(m_tab, cells[a].item.launch) < m_layout.Order(m_tab, cells[b].item.launch);
-        });
-        auto it = std::find(indices.begin(), indices.end(), cellIndex);
-        int pos = static_cast<int>(it - indices.begin()), next = pos + direction;
-        if (it == indices.end() || next < 0 || next >= static_cast<int>(indices.size())) return;
-        std::swap(indices[pos], indices[next]);
+            if (cells[i].present && m_layout.FolderFor(m_tab, cells[i].item.launch, cells[i].item.group) == group) indices.push_back(i);
+        SortByLayout(indices);
+        return indices;
+    }
+    void StoreGroupOrder(int group, std::vector<size_t> const& indices) {
         for (size_t i = 0; i < indices.size(); ++i) {
-            auto const& item = cells[indices[i]].item;
+            auto const& item = m_cells[m_tab][indices[i]].item;
             m_layout.Assign(m_tab, item.launch, group);
             m_layout.items[{m_tab, item.launch}].order = static_cast<int>(i);
         }
     }
-    void DropEditedItem(int cell, int folder, float x, float y) {
+    void MoveItem(size_t cellIndex, int direction) {
+        auto const& item = m_cells[m_tab][cellIndex].item;
+        int group = m_layout.FolderFor(m_tab, item.launch, item.group);
+        auto indices = GroupOrder(group);
+        auto it = std::find(indices.begin(), indices.end(), cellIndex);
+        int pos = static_cast<int>(it - indices.begin()), next = pos + direction;
+        if (it == indices.end() || next < 0 || next >= static_cast<int>(indices.size())) return;
+        std::swap(indices[pos], indices[next]);
+        StoreGroupOrder(group,indices);
+    }
+    std::vector<size_t> SelectedFor(size_t cell) {
+        if (!m_selectedCells.contains(cell) || m_selectedCells.size() < 2) return {cell};
+        std::vector<size_t> selected(m_selectedCells.begin(), m_selectedCells.end());
+        SortByLayout(selected);
+        return selected;
+    }
+
+    void DropEditedItem(int cell, int folder, float x, float y, int mergeCell = -1) {
         int page = CurrentPage();
+        int newCollection = -1;
         int targetFolder = m_openFolder < 0 ? FolderAt(x,y) : -1;
         int target = CellAt(x,y);
         if (folder >= 0) {
@@ -1357,32 +1665,38 @@ private:
             int sourceId = m_folders[folder].group, targetId = m_folders[targetFolder].group;
             auto& list = m_layout.folders;
             auto source = std::find_if(list.begin(),list.end(),[&](auto const& f){return f.tab==m_tab && f.id==sourceId;});
-            if (source == list.end()) return;
-            auto value = *source; list.erase(source);
             auto to = std::find_if(list.begin(),list.end(),[&](auto const& f){return f.tab==m_tab && f.id==targetId;});
-            list.insert(to,std::move(value));
+            if (source == list.end() || to == list.end()) return;
+            if (source < to) std::rotate(source, source+1, to+1);
+            else std::rotate(to, source, source+1);
         } else if (cell >= 0) {
             auto& cells = m_cells[m_tab];
-            if (target >= 0 && m_placed[target].cell == static_cast<size_t>(cell)) return;
+            auto selection = SelectedFor(static_cast<size_t>(cell));
+            auto selected = [&](size_t i) { return std::find(selection.begin(), selection.end(), i) != selection.end(); };
+            if (target >= 0 && selected(m_placed[target].cell)) return;
             int group = m_layout.FolderFor(m_tab,cells[cell].item.launch,cells[cell].item.group);
-            if (targetFolder >= 0) group = m_folders[targetFolder].group;
-            else if (m_openFolder >= 0 && !InPanel(x,y)) {
+            if (mergeCell >= 0 && target >= 0 && mergeCell == static_cast<int>(m_placed[target].cell) && m_openFolder < 0) {
+                group = newCollection = m_layout.Create(m_tab, LauncherText().newFolder);
+                selection.insert(selection.begin(), static_cast<size_t>(mergeCell));
+            } else if (targetFolder >= 0) group = m_folders[targetFolder].group;
+            else if (m_openFolder >= 0 && !InPanel(x,y) && x >= 0 && x < m_size.x && y >= GridTop() && y < GridTop()+GridHeight()) {
                 group = -1; m_openFolder = -1; m_folderOpen = {}; page = m_parentPage;
-            } else if (y < GridTop() || y > GridTop()+GridHeight()) return;
-            std::vector<size_t> order;
-            for (size_t i=0;i<cells.size();++i)
-                if (i!=static_cast<size_t>(cell) && m_layout.FolderFor(m_tab,cells[i].item.launch,cells[i].item.group)==group) order.push_back(i);
-            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return m_layout.Order(m_tab,cells[a].item.launch)<m_layout.Order(m_tab,cells[b].item.launch);});
-            auto to = target >= 0 && targetFolder < 0 ? std::find(order.begin(),order.end(),m_placed[target].cell) : order.end();
-            order.insert(to,static_cast<size_t>(cell));
-            for (size_t i=0;i<order.size();++i) {
-                auto const& item = cells[order[i]].item;
-                m_layout.Assign(m_tab,item.launch,group);
-                m_layout.items[{m_tab,item.launch}].order=static_cast<int>(i);
-            }
+            } else if (x < 0 || x >= m_size.x || y < GridTop() || y >= GridTop()+GridHeight() ||
+                       (m_openFolder >= 0 && !InPanel(x,y))) return;
+            auto order = GroupOrder(group);
+            auto to = target >= 0 && targetFolder < 0 ? std::find(order.begin(), order.end(), m_placed[target].cell) : order.end();
+            auto source = std::find(order.begin(), order.end(), static_cast<size_t>(cell));
+            if (to != order.end() && source != order.end() && source < to) ++to;
+            auto destination = std::count_if(order.begin(), to, [&](size_t i) { return !selected(i); });
+            std::erase_if(order, selected);
+            order.insert(order.begin() + destination, selection.begin(), selection.end());
+            StoreGroupOrder(group, order);
         } else return;
         SaveLayout(); ApplyFilter();
-        RestoreOverviewPage(page,-1); Wake();
+        RestoreOverviewPage(page, newCollection);
+        m_selectedCells.clear();
+        if (newCollection >= 0) RenameFolder(newCollection);
+        Wake();
     }
     void SetFolderSize(int id, int columns, int rows) {
         if(auto* folder=m_layout.Find(m_tab,id)) {
@@ -1401,9 +1715,8 @@ private:
         int folder = m_openFolder >= 0 ? m_openFolder : FolderAt(static_cast<float>(local.x), static_cast<float>(local.y));
         int folderId = folder >= 0 ? m_folders[folder].group : -1;
         int cell = placed >= 0 ? static_cast<int>(m_placed[placed].cell) : -1;
-        enum { Create = 1, Rename, Dissolve, Out, Earlier, Later, Edit, Open, Square, Wide, Tall, Large, Into = 100 };
+        enum { Create = 1, Rename, Dissolve, Out, Earlier, Later, Open, Square, Wide, Tall, Large, Into = 100 };
         std::vector<MenuItem> menu;
-        menu.push_back(MenuItem::Command(m_editing ? LauncherText().done : LauncherText().edit, Edit));
         menu.push_back(MenuItem::Command(LauncherText().newFolder, Create));
         std::vector<int> destinations;
         if (cell >= 0) {
@@ -1433,7 +1746,6 @@ private:
         m_contextMenu = true;
         int parentPage = m_openFolder >= 0 ? m_parentPage : CurrentPage();
         m_menu->ShowAbove(std::move(menu), at, [this, cell, folderId, destinations, parentPage](int command) {
-            if (command == Edit) { SetEditing(!m_editing); return; }
             if(command>=Square && command<=Large) {
                 SetFolderSize(folderId,command==Wide || command==Large ? 2:1,command==Tall || command==Large ? 2:1);
                 return;
@@ -1520,9 +1832,12 @@ private:
             m_hadFocus = true;
             return;
         }
+        if (fg && GetAncestor(fg, GA_ROOTOWNER) == m_hwnd) return;
         wchar_t cls[32]{};
         GetClassNameW(fg, cls, 32);
         if (wcscmp(cls, L"YDeskDock") == 0) return;
+        if (m_editing && (!fg || fg == GetShellWindow() || wcscmp(cls, L"WorkerW") == 0 ||
+                          wcscmp(cls, L"Shell_TrayWnd") == 0)) return;
         // The activating click can deliver a stale WA_INACTIVE before the handover settles.
         if (!m_hadFocus && GetTickCount64() - m_shownAt < 350) return;
         if (m_hadFocus || fg != m_previousForeground) Hide();
@@ -1531,6 +1846,65 @@ private:
     void Wake() {
         if (!m_animating) m_last = std::chrono::steady_clock::now();
         m_animating = true;
+    }
+
+    void ResetGesture() {
+        KillTimer(m_hwnd, kHoldTimer);
+        KillTimer(m_hwnd, kDragPageTimer);
+        m_editDrag = {};
+        m_swipe = {};
+        if (m_dragPreview) m_dragPreview.IsVisible(false);
+    }
+
+    void CancelGesture() {
+        int restorePage = m_swipe.active ? static_cast<int>(std::lround(m_swipe.page)) : -1;
+        ResetGesture();
+        if (restorePage >= 0) FlipTo(restorePage);
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+    }
+
+    void BeginEditPress(float x, float y, bool fromHold, bool extend = false) {
+        int placed = CellAt(x, y);
+        int folder = m_openFolder < 0 ? FolderAt(x, y) : -1;
+        m_editDrag = {true, false, placed >= 0 ? static_cast<int>(m_placed[placed].cell) : -1, folder, x, y};
+        m_editDrag.fromHold = fromHold;
+        m_editDrag.extend = extend && placed >= 0;
+        if (!m_editDrag.extend) {
+            if (placed < 0 || !m_selectedCells.contains(m_placed[placed].cell)) m_selectedCells.clear();
+            if (placed >= 0) m_selectedCells.insert(m_placed[placed].cell);
+        }
+        SetCapture(m_hwnd);
+        Wake();
+    }
+
+    void TrackPageEdge(float x, float y) {
+        float left = m_openFolder >= 0 ? m_panelRect.left : 0;
+        float right = m_openFolder >= 0 ? m_panelRect.right : m_size.x;
+        int direction = 0;
+        if (y >= GridTop() && y < GridTop() + GridHeight() && x >= left && x < right &&
+            (m_openFolder < 0 || InPanel(x, y))) {
+            if (x < left + Px(44) && CurrentPage() > 0) direction = -1;
+            else if (x >= right - Px(44) && CurrentPage() + 1 < m_pageCount) direction = 1;
+        }
+        if (direction == m_editDrag.pageDirection) return;
+        m_editDrag.pageDirection = direction;
+        if (direction) SetTimer(m_hwnd, kDragPageTimer, kDragPageMs, nullptr);
+        else KillTimer(m_hwnd, kDragPageTimer);
+    }
+
+    void TrackCollectionTarget(float x, float y) {
+        int target = -1;
+        if (m_editDrag.cell >= 0 && m_openFolder < 0 && m_hoverIndex >= 0) {
+            auto const& placed = m_placed[m_hoverIndex];
+            float center = GridLeft() + placed.x + Px(kCellW / 2) + (placed.page - m_page.value) * m_size.x;
+            float iconCenter = GridTop() + placed.y + Px(12 + kIcon / 2);
+            if (!m_selectedCells.contains(placed.cell) &&
+                std::hypot(x - center, y - iconCenter) < Px(20)) target = static_cast<int>(placed.cell);
+        }
+        if (m_editDrag.mergeCell != target) {
+            m_editDrag.mergeCell = target;
+            m_editDrag.mergeSince = GetTickCount64();
+        }
     }
 
     LRESULT Proc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -1570,8 +1944,9 @@ private:
                 ReconcileDesktop();
                 return 0;
             }
-            case kIconMessage: OnIcon(reinterpret_cast<Cell*>(wp), reinterpret_cast<HBITMAP>(lp), false); return 0;
-            case kSmallIconMessage: OnIcon(reinterpret_cast<Cell*>(wp), reinterpret_cast<HBITMAP>(lp), true); return 0;
+            case kIconMessage:
+                OnIcon(reinterpret_cast<Cell*>(wp), std::unique_ptr<IconResult>(reinterpret_cast<IconResult*>(lp)));
+                return 0;
             case WM_ACTIVATE:
                 if (LOWORD(wp) == WA_INACTIVE) {
                     if (!m_focusing && !m_contextMenu) SetTimer(m_hwnd, kFocusTimer, 50, nullptr);
@@ -1595,8 +1970,11 @@ private:
             case WM_MOUSEMOVE: {
                 float x = static_cast<float>(GET_X_LPARAM(lp)), y = static_cast<float>(GET_Y_LPARAM(lp));
                 if (m_editDrag.down && (wp & MK_LBUTTON)) {
+                    if (m_editDrag.extend) return 0;
+                    if (m_editDrag.cell < 0 && m_editDrag.folder < 0) return 0;
                     if (std::hypot(x-m_editDrag.x,y-m_editDrag.y)>Px(8)) m_editDrag.active=true;
                     if (m_editDrag.active) {
+                        TrackPageEdge(x,y);
                         if (!m_dragPreview) { m_dragPreview=m_gpu.Compositor().CreateSpriteVisual(); m_content.Children().InsertAtTop(m_dragPreview); }
                         if (m_editDrag.cell>=0) {
                             auto& cell=m_cells[m_tab][m_editDrag.cell]; EnsureCellContent(cell);
@@ -1606,11 +1984,16 @@ private:
                         m_dragPreview.Offset({x-Px(kIcon/2),y-Px(kIcon/2),0});
                         m_dragPreview.Opacity(0.85f); m_dragPreview.IsVisible(true);
                         m_hoverIndex=CellAt(x,y); m_folderHover=m_openFolder<0?FolderAt(x,y):-1;
+                        TrackCollectionTarget(x, y);
                         Wake();
                     }
                     return 0;
                 }
                 if (m_swipe.down && (wp & MK_LBUTTON)) {
+                    if (std::hypot(x - m_swipe.x, y - m_swipe.y) > Px(8)) {
+                        KillTimer(m_hwnd, kHoldTimer);
+                        m_swipe.holdArmed = false;
+                    }
                     // Dragging sideways moves the pages with the pointer.
                     if (!m_swipe.active && std::fabs(x - m_swipe.x) > Px(8)) m_swipe.active = true;
                     if (m_swipe.active) {
@@ -1635,29 +2018,38 @@ private:
             }
             case WM_LBUTTONDOWN: {
                 float x=static_cast<float>(GET_X_LPARAM(lp)), y=static_cast<float>(GET_Y_LPARAM(lp));
-                if (m_editing && !InEditButton(x,y) && !InSearch(x,y) && TabAt(x,y)<0 && DotAt(x,y)<0) {
-                    int n=CellAt(x,y), folder=m_openFolder<0?FolderAt(x,y):-1;
-                    if (n>=0 || folder>=0) {
-                        m_editDrag={true,false,n>=0?static_cast<int>(m_placed[n].cell):-1,folder,x,y};
-                        m_selectedCell=m_editDrag.cell; SetCapture(m_hwnd); Wake(); return 0;
-                    }
+                bool inGrid = y >= GridTop() && y < GridTop() + GridHeight() &&
+                              !InEditButton(x,y) && !InSearch(x,y) && TabAt(x,y) < 0 && DotAt(x,y) < 0;
+                if (m_editing && inGrid && (CellAt(x,y) >= 0 || (m_openFolder < 0 && FolderAt(x,y) >= 0))) {
+                    BeginEditPress(x, y, false, (wp & MK_SHIFT) != 0);
+                    return 0;
                 }
-                m_swipe = {true, false, static_cast<float>(GET_X_LPARAM(lp)), m_page.value};
+                m_swipe = {true, false, x, m_page.value, y};
+                if (!m_editing && inGrid && m_query.empty() && m_renameFolder < 0) {
+                    m_swipe.holdArmed = SetTimer(m_hwnd, kHoldTimer, kHoldMs, nullptr) != 0;
+                }
                 SetCapture(m_hwnd);
                 return 0;
             }
+            case WM_CANCELMODE:
             case WM_CAPTURECHANGED:
-                m_editDrag={}; m_swipe={};
-                if(m_dragPreview) m_dragPreview.IsVisible(false);
+                CancelGesture();
                 return 0;
             case WM_LBUTTONUP: {
                 float x = static_cast<float>(GET_X_LPARAM(lp)), y = static_cast<float>(GET_Y_LPARAM(lp));
                 if(m_editDrag.down) {
-                    auto drag=m_editDrag; m_editDrag={};
-                    if(m_dragPreview) m_dragPreview.IsVisible(false);
+                    auto drag=m_editDrag;
+                    ResetGesture();
                     if(GetCapture()==m_hwnd) ReleaseCapture();
-                    if(drag.active) DropEditedItem(drag.cell,drag.folder,x,y);
-                    else { POINT at{static_cast<LONG>(x),static_cast<LONG>(y)}; ClientToScreen(m_hwnd,&at); ContextMenu(at); }
+                    if (drag.extend) {
+                        int placed = CellAt(x, y);
+                        if (placed >= 0 && m_placed[placed].cell == static_cast<size_t>(drag.cell)) {
+                            if (!m_selectedCells.erase(drag.cell)) m_selectedCells.insert(drag.cell);
+                            Wake();
+                        }
+                    } else if(drag.active) DropEditedItem(drag.cell,drag.folder,x,y,
+                        GetTickCount64() - drag.mergeSince >= 580 ? drag.mergeCell : -1);
+                    else if (!drag.fromHold && drag.folder >= 0 && FolderAt(x,y) == drag.folder) OpenFolder(drag.folder);
                     return 0;
                 }
                 if (!m_swipe.down) return 0; // ignore the opening click's unmatched mouse-up
@@ -1671,7 +2063,11 @@ private:
                     FlipTo(moved < -0.08f ? from + 1 : moved > 0.08f ? from - 1 : static_cast<int>(std::lround(m_page.value)));
                     return 0;
                 }
-                if (InEditButton(x,y)) { SetEditing(!m_editing); return 0; }
+                if (InEditButton(x,y)) { SetEditing(false); return 0; }
+                if (m_editing && Contains(ToolbarBounds().sort, x, y)) {
+                    ShowSortMenu();
+                    return 0;
+                }
                 int tab = TabAt(x, y);
                 if (tab >= 0) {
                     SwitchTab(tab);
@@ -1701,14 +2097,18 @@ private:
                         Launch(n);
                     } else {
                         if (!m_editing) Hide();
+                        else { m_selectedCells.clear(); Wake(); }
                     }
                     return 0;
                 }
                 int n = CellAt(x, y);
                 if (n >= 0) {
                     Launch(n);
-                } else {
+                } else if (!m_editing) {
                     Hide();
+                } else {
+                    m_selectedCells.clear();
+                    Wake();
                 }
                 return 0;
             }
@@ -1751,7 +2151,34 @@ private:
             case WM_CHAR: OnChar(static_cast<wchar_t>(wp)); return 0;
             case WM_IME_STARTCOMPOSITION: PlaceComposition(); break;
             case WM_TIMER:
-                if (wp == kDesktopTimer) ReconcileDesktop();
+                if (wp == kHoldTimer) {
+                    KillTimer(m_hwnd, kHoldTimer);
+                    if (m_shown && m_swipe.holdArmed && !m_swipe.active && GetCapture() == m_hwnd) {
+                        float x = m_swipe.x, y = m_swipe.y;
+                        SetEditing(true);
+                        BeginEditPress(x, y, true);
+                    }
+                    return 0;
+                }
+                if (wp == kDragPageTimer) {
+                    if (m_editDrag.active && m_editDrag.pageDirection) {
+                        int page = CurrentPage() + m_editDrag.pageDirection;
+                        if (page >= 0 && page < m_pageCount) {
+                            m_editDrag.mergeCell = -1;
+                            FlipTo(page);
+                        }
+                        else { KillTimer(m_hwnd, kDragPageTimer); m_editDrag.pageDirection = 0; }
+                    }
+                    return 0;
+                }
+                if (wp == kDesktopTimer) { KillTimer(m_hwnd,kDesktopTimer); ReconcileApps(); ReconcileDesktop(); }
+                if (wp == kFocusTimer && m_shown && m_glassEnabled && CurrentGlassMode() != m_appearanceMode) {
+                    ApplyAppearance();
+                    LayoutFolders(GridTop(), GridHeight());
+                    for (size_t i = 0; i < m_folderCount; ++i)
+                        if (m_folders[i].lens->Visual().IsVisible()) m_folders[i].lens->Redraw();
+                    if (m_panelLens->Visual().IsVisible()) m_panelLens->Redraw();
+                }
                 if (wp == kHideTimer) {
                     if (!m_shown) FinishHiding();
                     KillTimer(m_hwnd, kHideTimer);
@@ -1768,12 +2195,20 @@ private:
                     m_caret.Opacity(m_caretOn ? 1.0f : 0.0f);
                 }
                 return 0;
+            case WM_DPICHANGED:
+                if (m_placing) return 0;
+                [[fallthrough]];
             case WM_DISPLAYCHANGE:
-            case WM_SETTINGCHANGE:
+            case WM_SETTINGCHANGE: {
+                CancelGesture();
+                int page = CurrentPage();
                 RefreshMaterialPolicy();
                 Place();
                 ApplyFilter();
+                RestoreOverviewPage(page, -1);
+                Wake();
                 return 0;
+            }
             case WM_CLOSE: Hide(); return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wp, lp);
@@ -1797,12 +2232,13 @@ private:
     RECT m_rect{};
     winrt::Windows::Foundation::Numerics::float2 m_size{};
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
-    wuc::ContainerVisual m_root{nullptr}, m_content{nullptr}, m_gridHost{nullptr}, m_grid{nullptr}, m_folderLayer{nullptr};
+    wuc::ContainerVisual m_root{nullptr}, m_content{nullptr}, m_header{nullptr}, m_gridHost{nullptr}, m_grid{nullptr}, m_folderLayer{nullptr};
     std::vector<Folder> m_folders;  // a pool; the first m_folderCount are shown
     size_t m_folderCount = 0;
     int m_openFolder = -1, m_folderHover = -1;
     Spring m_folderOpen{};
     wuc::CompositionColorBrush m_folderBrush{nullptr}, m_folderHoverBrush{nullptr};
+    wuc::CompositionLinearGradientBrush m_selectionBrush{nullptr};
     wuc::SpriteVisual m_panel{nullptr}, m_panelTitle{nullptr};
     wuc::ShapeVisual m_panelRim{nullptr};
     wuc::CompositionRoundedRectangleGeometry m_panelShape{nullptr}, m_panelRimShape{nullptr};
@@ -1812,19 +2248,36 @@ private:
     std::unique_ptr<LauncherLens> m_panelLens;
     std::shared_ptr<MaterialTarget> m_frameTarget;
     bool m_glassEnabled = true;
+    bool m_placing = false;
+    Backdrop m_openBackdrop{};
+    SceneBackdrop m_backdropProbe;
+    GlassLook m_appearance{};
+    GlassMode m_appearanceMode = GlassMode::Automatic;
     bool m_hadFocus = false, m_focusing = false, m_contextMenu = false;
     ULONGLONG m_shownAt = 0;
     LauncherLayout m_layout;
     std::unique_ptr<GlassMenu> m_menu;
     int m_renameFolder = -1;
     bool m_editing = false;
-    int m_selectedCell = -1;
-    struct { bool down=false, active=false; int cell=-1, folder=-1; float x=0,y=0; } m_editDrag;
+    bool m_coverVisible = false;
+    std::set<size_t> m_selectedCells;
+    bool m_iconPlates = GetPrivateProfileIntW(L"apps", L"icon_frames", DockUnifyIcons() ? 1 : 0, SettingsPath().c_str()) != 0;
+    struct {
+        bool down = false, active = false;
+        int cell = -1, folder = -1;
+        float x = 0, y = 0;
+        bool fromHold = false, extend = false;
+        int pageDirection = 0, mergeCell = -1;
+        ULONGLONG mergeSince = 0;
+    } m_editDrag;
     wuc::SpriteVisual m_editButton{nullptr}, m_editLabel{nullptr}, m_editHint{nullptr}, m_dragPreview{nullptr};
+    wuc::SpriteVisual m_sortButton{nullptr}, m_sortLabel{nullptr};
+    wuc::CompositionRoundedRectangleGeometry m_sortShape{nullptr};
     HWND m_previousForeground = nullptr;
-    wuc::SpriteVisual m_search{nullptr}, m_glyph{nullptr}, m_queryText{nullptr}, m_caret{nullptr}, m_tabPill{nullptr}, m_empty{nullptr};
+    wuc::SpriteVisual m_search{nullptr}, m_glyph{nullptr}, m_queryText{nullptr}, m_caret{nullptr}, m_tabRail{nullptr}, m_tabPill{nullptr}, m_empty{nullptr};
     wuc::SpriteVisual m_tabs[2]{nullptr, nullptr};
-    wuc::CompositionRoundedRectangleGeometry m_searchGeometry{nullptr}, m_searchRim{nullptr}, m_tabPillGeometry{nullptr};
+    wuc::InsetClip m_queryClip{nullptr};
+    wuc::CompositionRoundedRectangleGeometry m_searchGeometry{nullptr}, m_searchRim{nullptr}, m_tabRailShape{nullptr}, m_tabPillGeometry{nullptr}, m_editShape{nullptr};
     wuc::ShapeVisual m_searchRimVisual{nullptr};
     // Stable addresses: icon workers may still hold a cell while new shortcuts arrive.
     std::deque<Cell> m_cells[2];
@@ -1842,7 +2295,7 @@ private:
     std::vector<Header> m_headers;
     int m_pageCount = 1;
     int m_parentPage = 0, m_parentFolder = -1;
-    struct { bool down = false, active = false; float x = 0, page = 0; } m_swipe;
+    struct { bool down = false, active = false; float x = 0, page = 0, y = 0; bool holdArmed = false; } m_swipe;
     int m_wheelSum = 0;
     std::chrono::steady_clock::time_point m_lastWheel{}, m_lastFlip{};
     std::wstring m_query;

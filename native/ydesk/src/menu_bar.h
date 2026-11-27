@@ -116,6 +116,7 @@ public:
         m_root = c.CreateContainerVisual();
         m_target.Root(m_root);
         m_hover = c.CreateSpriteVisual();
+        m_hover.Brush(SelectionHighlight(c));
         m_hoverShape = c.CreateRoundedRectangleGeometry();
         m_hover.Clip(c.CreateGeometricClip(m_hoverShape));
         m_hover.Opacity(0);
@@ -210,7 +211,6 @@ private:
             m_items.push_back(std::move(item));
         }
         for (auto& item : m_items) m_root.Children().InsertAtTop(item.icon);
-        m_hover.Brush(c.CreateColorBrush(Argb(m_light ? 0x26000000 : 0x2EFFFFFF)));
         m_placed = {};
     }
 

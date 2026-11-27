@@ -37,6 +37,7 @@ public:
     ~ControlCenterLoader() {
         m_stop = true;
         if (m_thread.joinable()) m_thread.join();
+        for (auto const& [pid, host] : m_hosts) if (host.loader) CloseHandle(host.loader);
     }
     ControlCenterLoader(ControlCenterLoader const&) = delete;
     ControlCenterLoader& operator=(ControlCenterLoader const&) = delete;
@@ -59,46 +60,66 @@ private:
         DWORD session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
         ULONGLONG now = GetTickCount64();
+        std::set<DWORD> present;
         PROCESSENTRY32W entry{sizeof(entry)};
         for (BOOL more = Process32FirstW(snapshot, &entry); more && !m_stop; more = Process32NextW(snapshot, &entry)) {
             if (_wcsicmp(entry.szExeFile, L"ShellHost.exe") && _wcsicmp(entry.szExeFile, L"ShellExperienceHost.exe")) continue;
             DWORD targetSession = 0;
             if (!ProcessIdToSessionId(entry.th32ProcessID, &targetSession) || targetSession != session) continue;
             DWORD pid = entry.th32ProcessID;
-            auto& next = m_next[pid];
-            if (now < next) continue;
-            if (HasModule(pid, L"ydesk-control-center.dll")) { next = now + 4000; continue; }
+            present.insert(pid);
+            auto& host = m_hosts[pid];
+            bool shellHost = _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0;
+            HWND panel = shellHost ? FindWindowW(L"ControlCenterWindow", nullptr) : FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
+            if (!panel && !shellHost) panel = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
+            DWORD panelPid = 0;
+            if (panel && IsWindowVisible(panel)) GetWindowThreadProcessId(panel, &panelPid);
+            bool panelOpened = panelPid == pid && !host.panelVisible;
+            host.panelVisible = panelPid == pid;
+            if (host.loader) {
+                if (WaitForSingleObject(host.loader, 0) == WAIT_TIMEOUT) continue;
+                DWORD code = ERROR_GEN_FAILURE;
+                GetExitCodeProcess(host.loader, &code);
+                CloseHandle(host.loader);
+                host.loader = nullptr;
+                Log(L"Control Center: host %lu (%ls) -> %ls exit %lu", pid, entry.szExeFile,
+                    host.earlyLoading ? L"early load" : L"loader", code);
+                if (host.earlyLoading && code == 0) host.next = now + 4000;
+                host.earlyLoading = false;
+            }
+            if (now < host.next && !panelOpened) continue;
+            if (HasModule(pid, L"ydesk-control-center.dll")) { host.next = now + 4000; continue; }
             // First, once per host: loaded as soon as the host exists, before its first window (the first opening after a
             // restart or sign-in is then YDesk's too). If that is refused, XAML diagnostics as before: a host with no XAML view
             // yet cannot take it that way, so while one of its panels is on screen it is tried again at once, otherwise now and then.
-            if (m_injected.insert(pid).second) {
-                DWORD code = RunLoader(pid, L"--inject-control-center");
-                Log(L"Control Center: host %lu (%ls) -> early load exit %lu", pid, entry.szExeFile, code);
-                if (code == 0) { next = now + 4000; continue; }
+            if (!host.earlyTried) {
+                host.earlyTried = true;
+                if ((host.loader = StartLoader(pid, L"--inject-control-center"))) {
+                    host.earlyLoading = true;
+                    continue;
+                }
             }
-            bool shellHost = _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0;
-            HWND panel = shellHost ? FindWindowW(L"ControlCenterWindow", nullptr) : FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
-            DWORD panelPid = 0;
-            if (panel && IsWindowVisible(panel)) GetWindowThreadProcessId(panel, &panelPid);
-            next = now + (panelPid == pid ? 400 : 15000);
-            DWORD code = RunLoader(pid, L"--control-center");
-            Log(L"Control Center: host %lu (%ls) -> loader exit %lu", pid, entry.szExeFile, code);
+            host.next = now + (host.panelVisible ? 400 : 15000);
+            host.loader = StartLoader(pid, L"--control-center");
         }
         CloseHandle(snapshot);
+        std::erase_if(m_hosts, [&](auto const& entry) {
+            if (present.contains(entry.first)) return false;
+            if (entry.second.loader) CloseHandle(entry.second.loader);
+            return true;
+        });
     }
 
-    DWORD RunLoader(DWORD pid, wchar_t const* mode) {
+    HANDLE StartLoader(DWORD pid, wchar_t const* mode) {
         auto args = L"\"" + m_loader + L"\" " + std::to_wstring(pid) + L" " + mode;
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
-        DWORD code = 1;
         if (CreateProcessW(m_loader.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
             CloseHandle(process.hThread);
-            WaitForSingleObject(process.hProcess, 8000);
-            GetExitCodeProcess(process.hProcess, &code);
-            CloseHandle(process.hProcess);
+            return process.hProcess;
         }
-        return code;
+        Log(L"Control Center: could not start loader for host %lu (%lu)", pid, GetLastError());
+        return nullptr;
     }
 
     void Run() {
@@ -111,8 +132,14 @@ private:
     std::wstring m_loader, m_dll;
     std::thread m_thread;
     std::atomic_bool m_stop{false};
-    std::map<DWORD, ULONGLONG> m_next;
-    std::set<DWORD> m_injected;  // hosts the early load was tried in
+    struct HostLoad {
+        ULONGLONG next = 0;
+        HANDLE loader = nullptr;
+        bool earlyTried = false;
+        bool earlyLoading = false;
+        bool panelVisible = false;
+    };
+    std::map<DWORD, HostLoad> m_hosts;
 };
 
 }  // namespace ydesk

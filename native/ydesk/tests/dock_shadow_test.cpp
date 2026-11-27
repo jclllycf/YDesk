@@ -78,6 +78,20 @@ void Check(Gpu const& gpu, ID2D1DeviceContext* dc, GlassEngine engine, float sca
     auto style = DockShelfStyle();
     assert(style.lens == 1.4f && style.shadowOpacity == 0 && style.shadowOffset == 0);
     const auto pixels = Render(gpu, dc, wallpaper, engine, style, scale, width, height);
+    if (engine == GlassEngine::Field) {
+        auto withoutCompression = style;
+        withoutCompression.highlightKnee = 0.0f;
+        auto original = Render(gpu, dc, wallpaper, engine, withoutCompression, scale, width, height);
+        size_t center = static_cast<size_t>(126 * scale) * width + static_cast<size_t>(360 * scale);
+        auto level = [](uint32_t pixel) { return (pixel >> 8) & 255; };
+        if (white) {
+            assert(level(original[center]) >= 252);
+            assert(level(pixels[center]) >= 202 && level(pixels[center]) <= 214);
+            printf("Field highlight at %.1fx: %u -> %u\n", scale, level(original[center]), level(pixels[center]));
+        } else {
+            assert(original[center] == pixels[center]);
+        }
+    }
     auto previous = style; previous.shadowOpacity = 0.035f; previous.shadowOffset = 2;
     const auto old = Render(gpu, dc, wallpaper, engine, previous, scale, width, height);
     size_t outside = 0, interior = 0, oldShadow = 0, changedInterior = 0;

@@ -3,8 +3,8 @@
 // (native/ydesk/src/backdrop_snapshot.h) stands in: the picture's pixels are kept here, ReadBackdrop analyses them instead of the
 // screen, and the material choice YDesk writes in the picture's header is read from the same file.
 struct YDeskSnapshotHead { uint32_t magic; int32_t x, y, w, h; uint32_t tick; uint32_t material; };
-static std::vector<uint8_t> g_snapPixels;
-static YDeskSnapshotHead g_snapHead{};
+static thread_local std::vector<uint8_t> g_snapPixels;
+static thread_local YDeskSnapshotHead g_snapHead{};
 
 // Where YDesk keeps the picture: the notification host's own temp folder, which that sandbox may read. ShellHost (Quick Settings,
 // an ordinary process) reads it from there too.

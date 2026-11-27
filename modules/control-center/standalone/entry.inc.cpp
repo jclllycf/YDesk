@@ -68,6 +68,10 @@ DWORD WINAPI StandaloneThread(LPVOID) {
     MH_EnableHook(MH_ALL_HOOKS);
     Wh_ModAfterInit();
     Wh_Log(L"standalone: running");
+    try {
+        (void)ydesk::GlassFieldShader();
+        (void)ydesk::GlassStudioShader();
+    } catch (...) {}
     return 0;
 }
 }  // namespace

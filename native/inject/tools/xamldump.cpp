@@ -146,7 +146,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!wcscmp(argv[2], L"--control-center")) return LoadControlCenter(pid);
     if (!wcscmp(argv[2], L"--inject-control-center")) return InjectControlCenter(pid);
     bool trayRescan = !wcscmp(argv[2], L"--tray-glass-rescan");
-    bool trayPreview = !wcscmp(argv[2], L"--tray-glass-preview");
+    bool liveHardware = !wcscmp(argv[2], L"--hardware-osd");
+    bool trayPreview = liveHardware || !wcscmp(argv[2], L"--tray-glass-preview");
     bool tray = trayRescan || trayPreview || !wcscmp(argv[2], L"--tray-glass");
     bool notification = !wcscmp(argv[2], L"--notification-glass");
     bool shellGlass = tray || notification || !wcscmp(argv[2], L"--shell-glass");
@@ -162,7 +163,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!length || length >= ARRAYSIZE(local)) return 2;
         auto* name = L"ydesk-shell-glass-tap.dll";
         std::wstring dll = std::wstring(local) + L"\\Programs\\YDesk\\ShellGlass\\" + name;
-        if (ExistingAdapter(pid, dll, name) != 1) { wprintf(L"The installed tray adapter is not active.\n"); return 3; }
+        if (!liveHardware && ExistingAdapter(pid, dll, name) != 1) { wprintf(L"The installed tray adapter is not active.\n"); return 3; }
         auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(apartment)) return 1;
         int result = 1;
@@ -174,13 +175,21 @@ int wmain(int argc, wchar_t** argv) {
             auto* separator = size && size < ARRAYSIZE(executable) ? wcsrchr(executable, L'\\') : nullptr;
             if (separator) {
                 std::wstring candidate(executable, separator + 1);
-                candidate += L"ydesk-shell-panels-tap.dll";
+                auto legacy = candidate + L"ydesk-shell-panels-tap.dll";
+                auto previousHardware = candidate + L"ydesk-hardware-osd.dll";
+                auto olderHardware = candidate + L"ydesk-hardware-indicators.dll";
+                candidate += L"ydesk-hardware-osd-glass.dll";
+                if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) candidate = previousHardware;
+                if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) candidate = olderHardware;
+                if ((!liveHardware && GetFileAttributesW(legacy.c_str()) != INVALID_FILE_ATTRIBUTES) ||
+                    GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) candidate = legacy;
                 HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
                 auto initialize = xaml ? reinterpret_cast<Init_t>(GetProcAddress(xaml, "InitializeXamlDiagnosticsEx")) : nullptr;
                 if (initialize && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
                     wchar_t endpoint[48]{};
                     swprintf(endpoint, ARRAYSIZE(endpoint), L"VisualDiagConnection%ld", view);
-                    auto hr = initialize(endpoint, pid, L"", candidate.c_str(), CLSID_YDeskTrayGlass, L"YDeskHardwareOsdPreview");
+                    auto data = liveHardware ? L"YDeskHardwareOsd" : L"YDeskHardwareOsdPreview";
+                    auto hr = initialize(endpoint, pid, L"", candidate.c_str(), CLSID_YDeskTrayGlass, data);
                     wprintf(L"%ls -> %08X\n", endpoint, static_cast<unsigned>(hr));
                     result = FAILED(hr) ? 1 : 0;
                 }

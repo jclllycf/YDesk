@@ -38,6 +38,7 @@
 #include "app_running_state.h"
 #include "window_motion_router.h"
 #include "tray_windows.h"
+#include "strip_reserver.h"
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -140,8 +141,7 @@ public:
         std::vector<unsigned> taken;
         if (ownBar && !TrayCompare()) for (auto key : kStatusBarWinKeys) taken.push_back(key);
         if (ProductivityEnabled()) taken.push_back('V');
-        if (ownBar && WinKeyOwn(L"space")) taken.push_back(VK_SPACE);  // Win+Space, Win+V, Win+H in YDesk's own glass (settings.ini [winkeys])
-        if (ownBar && WinKeyOwn(L"h")) taken.push_back('H');
+        if (ownBar && WinKeyOwn(L"space")) taken.push_back(VK_SPACE);
         m_winKeys = std::make_unique<WinKeyHook>(m_hwnd, kWinXMessage, kWinDownMessage, OwnStartEnabled() ? kStartMessage : 0, taken);
         m_shrinkWhenMaximized = ReadShrinkWhenMaximized();
         m_items = c.CreateContainerVisual();
@@ -286,6 +286,7 @@ public:
     std::function<void()> onWindowsStart;
     std::function<void(unsigned)> onWinKey;  // a Win+key YDesk took (not X): main routes it
     std::function<void(bool)> onHidden;  // the dock hid for a full-screen app (or came back)
+    std::function<void()> onStageChecked;
     std::function<void(int)> onVolumeStep;  // wheel over the dock: main routes it to the system volume
 
     // The Apps collection opened or closed: the dock shrinks while it is open.
@@ -307,8 +308,10 @@ public:
         if (open) Raise();
     }
 
-    // Back on top after another topmost YDesk window (Apps) was activated.
-    void Raise() { SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    void Raise() {
+        if (!m_launcherOpen)
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 
     // One animation frame; called by the message loop while Animating().
     void Tick() {
@@ -365,15 +368,17 @@ private:
     static constexpr float kCompactGap = 4;        // ...resting this many dips above the bottom edge
     static constexpr UINT kRunningMessage = WM_APP + 1;
     static constexpr UINT kGlassMessage = WM_APP + 3;
-    // The glass button (menu bar) applies to the dock too: Dark dims what is
-    // behind the shelf, Light and Automatic keep it clear (the shelf sits on
-    // the wallpaper). Checked on each redraw; the button posts kGlassMessage.
-    void FollowGlassMode() {
+    bool FollowGlassMode(bool poll = false) {
         int epoch = GlassModeEpoch();
-        if (epoch == m_glassModeEpoch) return;
+        bool changed = epoch != m_glassModeEpoch;
+        if (!poll && !changed) return false;
         m_glassModeEpoch = epoch;
-        if (m_glass->Engine() == GlassEngine::Classic) return;  // (the classic dock stayed clear whatever the button said)
-        m_glass->SetDepth(CurrentGlassMode() == GlassMode::Dark ? 1.0f : 0.0f);
+        if (m_glass->Engine() == GlassEngine::Classic) return false;  // the opt-in classic material stays clear
+        auto mode = BarGlassMode(CurrentGlassMode());
+        float depth = SolveGlass(Glass::Compact, {}, mode, false).depth;
+        bool redraw = m_glass->SetDepth(depth);
+        if (changed || redraw) Log(L"Dock glass: mode=%d depth=%.2f", static_cast<int>(mode), depth);
+        return redraw;
     }
     int m_glassModeEpoch = -1;
     static constexpr UINT kBehindMessage = WM_APP + 4;
@@ -890,6 +895,7 @@ private:
             m_appBarRect = {mi.rcMonitor.left, bottom - reserve, mi.rcMonitor.right, bottom};
             return;
         }
+        if (m_maximizedCover) want = false;
         if (want && !m_appBar) {
             abd.uCallbackMessage = m_appBarMessage;
             m_appBar = SHAppBarMessage(ABM_NEW, &abd) != 0;
@@ -927,7 +933,7 @@ private:
         m_windowRect = {mi.rcMonitor.left, bottom - height + static_cast<LONG>(Px(kShadowRoom)), mi.rcMonitor.right,
                         bottom + static_cast<LONG>(Px(kShadowRoom))};
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_windowRect.left, m_windowRect.top, m_windowRect.right - m_windowRect.left,
-                     m_windowRect.bottom - m_windowRect.top, SWP_NOACTIVATE);
+                     m_windowRect.bottom - m_windowRect.top, SWP_NOACTIVATE | (m_launcherOpen ? SWP_NOZORDER : 0));
         m_root.Size({static_cast<float>(m_windowRect.right - m_windowRect.left), static_cast<float>(m_windowRect.bottom - m_windowRect.top)});
         PublishDockTop();
         PublishZone();
@@ -1137,6 +1143,7 @@ private:
         // notification-state sample (which can still describe the game).
         if (m_startOpen) return m_startStage;
         if (m_launcherOpen) return Stage::Compact;
+        if (m_maximizedCover) return Stage::Hidden;
         if (m_exclusiveFullscreen) return Stage::Hidden;
         HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY);
         if (fg && IsWindowVisible(fg)) {
@@ -1173,8 +1180,36 @@ private:
         return false;
     }
 
+    void UpdateMaximizeCover(HWND foreground) {
+        if (!m_maximizePreferences.Empty() && !foreground) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(foreground, &pid);
+        if (pid == GetCurrentProcessId()) return;
+        HWND root = foreground ? GetAncestor(foreground, GA_ROOTOWNER) : nullptr;
+        bool cover = false;
+        if (!m_maximizePreferences.Empty() && root && IsWindowVisible(root) && !IsIconic(root) && IsZoomed(root) &&
+            MonitorFromWindow(root, MONITOR_DEFAULTTONULL) == MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY)) {
+            DWORD cloaked = 0;
+            DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            if (!cloaked) {
+                for (auto const& entry : m_entries) {
+                    if (entry->leaving || entry->app.kind != 0 ||
+                        std::ranges::find(entry->app.windows, root) == entry->app.windows.end()) continue;
+                    cover = m_maximizePreferences.CoversBars(WindowAppKey(entry->app));
+                    break;
+                }
+            }
+        }
+        if (std::exchange(m_maximizedCover, cover) == cover) return;
+        if (cover) SetPropW(m_hwnd, kMaximizeCoverProperty, ULongToHandle(1));
+        else RemovePropW(m_hwnd, kMaximizeCoverProperty);
+        if (m_externalAppBar) RefreshStripReservation();
+        else PlaceWindow();
+    }
+
     void UpdateStage() {
         HWND fg = GetForegroundWindow();
+        UpdateMaximizeCover(fg);
         Stage stage = StageFor(fg, m_stage);
         m_stage = stage;
         if (Trace() && (stage != m_tracedStage || fg != m_tracedWindow)) {
@@ -1192,11 +1227,12 @@ private:
             PublishZone();
             m_behind->SetSuspended(hide || m_launcherOpen);
             ShowWindow(m_hwnd, hide ? SW_HIDE : SW_SHOWNOACTIVATE);
-            if (!hide) SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (!hide) Raise();
             if (!hide) QueueBehind();
             if (!hide) QueueGlass();  // what is behind changed while the dock was away
             if (onHidden) onHidden(hide);
         }
+        if (onStageChecked) onStageChecked();
         float target = stage == Stage::Compact ? 1.0f : 0.0f;
         if (m_compact.target == target) return;
         m_compact.target = target;
@@ -1327,8 +1363,20 @@ private:
         m_activationApp = app;
         m_activationOrigin = GetForegroundWindow();
         m_activationTarget = choice.target;
+        m_activationAlternates.clear();
+        if (choice.target) {
+            for (HWND window : app.windows) {
+                HWND candidate = ActivationWindow(window);
+                if (!candidate || candidate == choice.target || !IsWindowVisible(candidate) || IsCloaked(candidate)) continue;
+                WindowIdentity identity = WindowIdentity::Read(candidate);
+                if (std::ranges::find(m_activationAlternates, identity) == m_activationAlternates.end())
+                    m_activationAlternates.push_back(identity);
+            }
+        }
         Log(L"Dock activate: %ls (%zu window(s))", app.name.c_str(), app.windows.size());
-        m_activationUntil = GetTickCount64() + (m_activationTarget ? 1600 : 8000);
+        auto began = GetTickCount64();
+        m_activationUntil = began + (m_activationTarget ? 1600 : 8000);
+        m_activationAlternateAt = began + 250;
         LASTINPUTINFO input{sizeof(input)};
         GetLastInputInfo(&input); m_activationInput = input.dwTime;
         if (m_activationTarget) {
@@ -1369,16 +1417,41 @@ private:
         }
         DWORD pid = 0; GetWindowThreadProcessId(m_activationTarget, &pid);
         if (pid != m_activationPid || !IsWindow(m_activationTarget)) {
-            Log(L"Dock activate: target closed");
-            KillTimer(m_hwnd, kActivationTimer);
+            if (!TryAlternateActivation()) {
+                Log(L"Dock activate: target closed");
+                KillTimer(m_hwnd, kActivationTimer);
+            }
         } else {
             PrepareWindowMotion(m_activationTarget);
             if (BringToFront(m_activationTarget)) {
                 m_placement.FitExisting(m_activationTarget);
                 Log(L"Dock activate: foreground confirmed after retry");
                 KillTimer(m_hwnd, kActivationTimer);
+            } else if (GetTickCount64() >= m_activationAlternateAt) {
+                TryAlternateActivation();
             }
         }
+    }
+
+    bool TryAlternateActivation() {
+        while (!m_activationAlternates.empty()) {
+            auto candidate = m_activationAlternates.front();
+            m_activationAlternates.erase(m_activationAlternates.begin());
+            if (WindowIdentity::Read(candidate.hwnd) != candidate || !IsWindowVisible(candidate.hwnd) ||
+                IsCloaked(candidate.hwnd)) continue;
+            m_activationTarget = candidate.hwnd;
+            m_activationPid = candidate.pid;
+            m_activationAlternateAt = GetTickCount64() + 250;
+            Log(L"Dock activate: trying another window of %ls", m_activationApp.name.c_str());
+            PrepareWindowMotion(m_activationTarget);
+            if (BringToFront(m_activationTarget)) {
+                m_placement.FitExisting(m_activationTarget);
+                Log(L"Dock activate: foreground confirmed after retry");
+                KillTimer(m_hwnd, kActivationTimer);
+            }
+            return true;
+        }
+        return false;
     }
 
     bool TaskbarAbove() const { return IsAbove(ExplorerTaskbar(), m_hwnd); }
@@ -1417,6 +1490,7 @@ private:
             // a folder window may have moved on).
             auto* d = s_instance;
             d->m_fileOf.erase(hwnd);
+            if (hwnd == d->m_lastForeground) d->UpdateStage();
             SetTimer(d->m_hwnd, kSoonRefreshTimer, event == EVENT_SYSTEM_MINIMIZESTART ? 350 : 120, nullptr);
             return;
         }
@@ -1893,7 +1967,7 @@ private:
     }
 
     void ShowAppContext(AppEntry app, POINT anchor, JumpListSnapshot list) {
-        enum { kLaunch = 1, kPin, kClose, kEndTask, kMinimizeToTray, kDestination = 1000 };
+        enum { kLaunch = 1, kPin, kClose, kEndTask, kMinimizeToTray, kKeepBars, kDestination = 1000 };
         std::vector<MenuItem> items;
         std::vector<JumpDestination> destinations;
         for (auto& group : list.groups) {
@@ -1918,10 +1992,23 @@ private:
         if (!app.windows.empty()) items.push_back(MenuItem::Command(app.windows.size() > 1 ? Ui().closeAllWindows : Ui().closeWindow, kClose));
         auto targets = AppTaskTargets::Capture(app.targetPath);
         if (!targets->Empty()) items.push_back(MenuItem::Command(ToolText(L"End task", L"结束任务"), kEndTask));
+        auto appKey = WindowAppKey(app);
+        bool cover = m_maximizePreferences.CoversBars(appKey);
+        items.push_back(MenuItem::Separator());
+        items.push_back(MenuItem::Command(ToolText(L"Keep Dock and status bar when maximized", L"最大化时保留 Dock 和状态栏"), kKeepBars, !cover));
         Log(L"Dock menu: %ls, %zu group(s), %zu destination(s), read=%llu ms", app.name.c_str(), list.groups.size(), destinations.size(), GetTickCount64()-m_jumpStarted);
-        m_menu->ShowAbove(std::move(items), anchor, [this, app, targets, destinations = std::move(destinations)](int command) {
+        HWND previous = GetForegroundWindow();
+        m_menu->ShowAbove(std::move(items), anchor, [this, app, appKey, cover, previous, targets, destinations = std::move(destinations)](int command) {
             if (command == kPin) SetKept(app, !app.pinned);
             else if (command == kClose) CloseApp(app);
+            else if (command == kKeepBars) {
+                if (!m_maximizePreferences.Set(appKey, !cover)) {
+                    MessageBoxW(m_hwnd, ToolText(L"Could not save the maximize preference.", L"无法保存最大化显示选项。"),
+                                L"YDesk", MB_OK | MB_ICONERROR);
+                }
+                HandBack(m_menu->Hwnd(), previous);
+                UpdateStage();
+            }
             else if (command == kMinimizeToTray) {
                 if (!TrayRestoreReachable()) {
                     MessageBoxW(m_hwnd, ToolText(L"Enable the system tray in YDesk settings before minimizing an app to it.",
@@ -1963,7 +2050,7 @@ private:
         KillTimer(m_hwnd, kJumpTimer);
         Entry* e = EntryAt(x);
         if (e && e->app.kind == 1) {
-            ShowWinXMenu(false);  // the Windows button's menu: Win+X, above it
+            ShowWinXMenu();  // the Windows button's menu: Win+X, above it
             return;
         }
         // Shift+right-click keeps Windows' window-management menu (move, size,
@@ -2046,7 +2133,7 @@ private:
     // Win+X: Windows' quick link menu, YDesk's own, above the Windows button.
     enum WinXItem { kApps = 1, kMobility, kPowerOptions, kEvents, kSystem, kDevices, kNetwork, kDisks, kComputer, kTerminal, kTerminalAdmin,
                     kTaskManager, kSettings, kExplorer, kSearch, kRun, kDesktop, kSignOut, kSleep, kShutDown, kRestart, kHibernate };
-    void ShowWinXMenu(bool keyboard) {
+    void ShowWinXMenu() {
         if (m_menu->Visible()) {
             m_menu->Close();
             return;
@@ -2054,9 +2141,9 @@ private:
         auto const& t = Ui().winX;
         // Windows 11's own access keys for each item (twinui.pcshell.dll.mui), so Win+X then a
         // letter does exactly what it does in Windows' menu ("所有原本的功能一个都不能少", 2026-11-06).
-        static constexpr wchar_t kKeys[] = L"PBOVYMWKGIATNESRD";  // in WinXItem order
+        static_assert(sizeof(kWinXRootAccessKeys) == kDesktop + 1);
         std::vector<MenuItem> items;
-        auto add = [&](WinXItem id) { items.push_back(MenuItem::Command(t[id - 1], id).Key(kKeys[id - 1])); };
+        auto add = [&](WinXItem id) { items.push_back(MenuItem::Command(t[id - 1], id).Key(kWinXRootAccessKeys[id - 1])); };
         for (WinXItem id : {kApps, kMobility, kPowerOptions, kEvents, kSystem, kDevices, kNetwork, kDisks, kComputer}) add(id);
         items.push_back(MenuItem::Separator());
         for (WinXItem id : {kTerminal, kTerminalAdmin, kTaskManager, kSettings, kExplorer, kSearch, kRun}) add(id);
@@ -2079,7 +2166,18 @@ private:
             }
         }
         auto at = ToScreen(x, m_pill.y);
-        m_menu->ShowAbove(std::move(items), {static_cast<LONG>(at.x), static_cast<LONG>(at.y - Px(8))}, [this](int id) { RunWinX(id); }, keyboard);
+        m_menu->ShowAbove(std::move(items), {static_cast<LONG>(at.x), static_cast<LONG>(at.y - Px(8))}, [this](int id) { RunWinX(id); }, false);
+    }
+
+    void SendWinXChord(WORD key) {
+        if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) {
+            m_pendingWinXChord = key;
+            SetTimer(m_hwnd, kWinXChordTimer, 25, nullptr);
+            return;
+        }
+        KillTimer(m_hwnd, kWinXChordTimer);
+        m_pendingWinXChord = 0;
+        SendChord(VK_LWIN, key);
     }
 
     void RunWinX(int id) {
@@ -2116,9 +2214,9 @@ private:
             case kTaskManager: open(L"taskmgr.exe"); break;
             case kSettings: open(L"ms-settings:"); break;
             case kExplorer: open(L"explorer.exe"); break;
-            case kSearch: if (onWinKey && OwnStartEnabled()) onWinKey('S'); else SendChord(VK_LWIN, 'S'); break;
-            case kRun: open(L"explorer.exe", L"shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"); break;
-            case kDesktop: SendChord(VK_LWIN, 'D'); break;
+            case kSearch: if (onWinKey && OwnStartEnabled()) onWinKey('S'); else SendWinXChord('S'); break;
+            case kRun: SendWinXChord('R'); break;
+            case kDesktop: SendWinXChord('D'); break;
             case kSignOut: RunPowerAction(PowerAction::SignOut); break;
             case kSleep: RunPowerAction(PowerAction::Sleep); break;
             case kShutDown: RunPowerAction(PowerAction::ShutDown); break;
@@ -2222,12 +2320,17 @@ private:
                 return 0;
             }
             case WM_TIMER:
+                if (wp == kWinXChordTimer) { if (m_pendingWinXChord) SendWinXChord(m_pendingWinXChord); return 0; }
                 if (wp == kPlacementTimer) { PerfScope perf(L"Dock: placement save"); KillTimer(m_hwnd, kPlacementTimer); m_placement.Remember(GetForegroundWindow()); m_placement.Save(); }
                 if (wp == kJumpTimer) FinishAppContext();
                 if (wp == kActivationTimer) RetryActivation();
                 if (wp == kPollTimer) { PerfScope perf(L"Dock: pointer poll"); OnPoll(); }
                 if (wp == kRefreshTimer) { PerfScope perf(L"Dock: refresh (10 s)"); Refresh(); }
-                if (wp == kFullscreenTimer) { PerfScope perf(L"Dock: fullscreen check"); CheckFullscreen(); }
+                if (wp == kFullscreenTimer) {
+                    PerfScope perf(L"Dock: fullscreen check");
+                    CheckFullscreen();
+                    if (!m_hiddenForFullscreen && FollowGlassMode(true)) QueueGlass();
+                }
                 if (wp == kSoonRefreshTimer) { KillTimer(m_hwnd, kSoonRefreshTimer); Refresh(); }
                 if (wp == kWindowsStartTimer) {
                     KillTimer(m_hwnd, kWindowsStartTimer);
@@ -2256,7 +2359,7 @@ private:
             case kGlassMessage: {
                 PerfScope perf(L"Dock: glass redraw message");
                 m_glassQueued = false;
-                FollowGlassMode();
+                FollowGlassMode(wp != 0);
                 if (!m_hiddenForFullscreen) m_glass->Redraw();
                 if (!m_hiddenForFullscreen && m_labelGlass && m_labelEntry) m_labelGlass->Redraw();
                 return 0;
@@ -2273,7 +2376,8 @@ private:
             case kWinDownMessage:
                 return 0;  // (Start has one shade now; nothing to prepare)
             case kWinXMessage:
-                if (wp == 0 || wp == 'X') ShowWinXMenu(true);
+                if (lp == WinKeyHook::kMenuAccess) m_menu->DispatchAccessKey(static_cast<unsigned>(wp));
+                else if (wp == 0 || wp == 'X') ShowWinXMenu();
                 else if (onWinKey) onWinKey(static_cast<unsigned>(wp) | (lp ? 0x10000u : 0u));  // 0x10000: Shift was down
                 return 0;
             case kBehindMessage: {
@@ -2381,7 +2485,8 @@ private:
     AppEntry m_activationApp;
     HWND m_activationTarget = nullptr, m_activationOrigin = nullptr;
     DWORD m_activationPid = 0, m_activationInput = 0;
-    ULONGLONG m_activationUntil = 0;
+    ULONGLONG m_activationUntil = 0, m_activationAlternateAt = 0;
+    std::vector<WindowIdentity> m_activationAlternates;
     std::map<std::wstring, ULONGLONG> m_launchPending;
     HHOOK m_mouseHook = nullptr;
     std::thread m_mouseThread;
@@ -2402,7 +2507,11 @@ private:
     HWINEVENTHOOK m_eventHooks[4]{};
     DockWindowCycle m_windowCycle;
     WindowPlacementMemory m_placement;
+    AppMaximizePreferences m_maximizePreferences;
+    bool m_maximizedCover = false;
     static constexpr UINT_PTR kPlacementTimer = 27;
+    static constexpr UINT_PTR kWinXChordTimer = 28;
+    WORD m_pendingWinXChord = 0;
     // The right end (macOS): the Downloads stack, the Recycle Bin's state, minimized folders and documents.
     std::unique_ptr<DesktopStack> m_downloads;
     struct MinimizedFile {

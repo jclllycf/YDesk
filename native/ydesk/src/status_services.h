@@ -10,6 +10,7 @@
 #pragma once
 
 #include "log.h"
+#include "status_performance.h"
 
 // (MinGW: devicetopology.h, pulled in by endpointvolume.h, and ntsecapi.h both declare an
 // unscoped enumerator `Network`; the audio one is renamed while it is read.)
@@ -41,7 +42,7 @@ namespace ydesk {
 // Clock..App: that part changed (redraw it). VolumeDevice / VolumeRead: Core Audio said
 // something changed (the owner hands them to Handle, which re-reads).
 enum class StatusPart : WPARAM { Clock = 1, Volume, Battery, Network, Media, Input, App, VolumeDevice, VolumeRead,
-                                 Radios, WifiList, Brightness, Notifications, Clipboard };  // (the last five: system_controls.h)
+                                 Radios, WifiList, Brightness, Notifications, Clipboard, Performance };
 
 enum class NetKind { Unknown, None, Wifi, Ethernet, Cellular };
 
@@ -136,6 +137,21 @@ public:
         return m_state;
     }
 
+    StatusPerformance Performance() const {
+        std::lock_guard lock(m_mutex);
+        return m_performance;
+    }
+
+    void RefreshPerformance(unsigned wanted) {
+        {
+            std::lock_guard lock(m_mutex);
+            if (!wanted && !m_wantedPerformance) return;
+            m_wantedPerformance = wanted;
+            if (std::find(m_jobs.begin(), m_jobs.end(), Job::Performance) == m_jobs.end()) m_jobs.push_back(Job::Performance);
+        }
+        m_wake.notify_one();
+    }
+
     // Called by the owner for its message (UI thread).
     void Handle(StatusPart part) {
         switch (part) {
@@ -191,7 +207,7 @@ public:
     }
 
 private:
-    enum class Job { Network, MediaStart, Media, Toggle, Next, Previous, Input, InputNow };
+    enum class Job { Network, MediaStart, Media, Toggle, Next, Previous, Input, InputNow, Performance };
 
     // The IME indicator asks the foreground app's IME window synchronously
     // (WM_IME_CONTROL). That used to run on YDesk's UI thread every second:
@@ -383,6 +399,7 @@ private:
         namespace conn = winrt::Windows::Networking::Connectivity;
         namespace media = winrt::Windows::Media::Control;
         winrt::event_token netToken{};
+        PerformanceSampler performance;
         try {
             netToken = conn::NetworkInformation::NetworkStatusChanged([this](auto&&) { Ask(Job::Network); });
         } catch (...) {
@@ -392,18 +409,27 @@ private:
         winrt::event_token sessionToken{}, propsToken{}, playToken{};
         while (true) {
             Job job;
+            unsigned wanted = 0;
             {
                 std::unique_lock lock(m_mutex);
                 m_wake.wait(lock, [&] { return m_stop || !m_jobs.empty(); });
                 if (m_stop) break;
                 job = m_jobs.front();
                 m_jobs.pop_front();
+                wanted = m_wantedPerformance;
             }
             try {
                 if (job == Job::InputNow || (job == Job::Input && !UserActiveRecently())) {
                     ReadInput();
                 } else if (job == Job::Network) {
                     ReadNetwork();
+                } else if (job == Job::Performance) {
+                    auto reading = performance.Read(wanted);
+                    std::lock_guard lock(m_mutex);
+                    if (wanted == m_wantedPerformance && reading != m_performance) {
+                        m_performance = reading;
+                        Post(StatusPart::Performance);
+                    }
                 } else if (job == Job::MediaStart) {
                     manager = media::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
                     sessionToken = manager.CurrentSessionChanged([this](auto&&, auto&&) { Ask(Job::Media); });
@@ -555,6 +581,8 @@ private:
     UINT m_message;
     mutable std::mutex m_mutex;
     StatusSnapshot m_state;
+    StatusPerformance m_performance;
+    unsigned m_wantedPerformance = 0;
     std::vector<uint32_t> m_art;  // (worker thread)
     int m_artSize = 0, m_artVersion = 0;
     std::wstring m_artTrack;

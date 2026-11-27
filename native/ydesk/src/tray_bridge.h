@@ -123,6 +123,10 @@ public:
         return shown;
     }
 
+    void RefreshRegistration() const {
+        if (HWND window = m_hwnd.load()) PostMessageW(window, kRefreshRegistration, 0, 0);
+    }
+
     // Where each icon is in the bar (screen px), for apps asking; `fallback` for the rest.
     void SetPlaces(std::vector<std::pair<TrayIcon, RECT>> places, RECT fallback) {
         std::lock_guard lock(m_mutex);
@@ -156,6 +160,7 @@ public:
 
 private:
     static constexpr DWORD kSignature = 0x34753423;
+    static constexpr UINT kRefreshRegistration = WM_APP + 1;
 
     void Run() {
         WNDCLASSEXW wc{sizeof(wc)};
@@ -172,7 +177,7 @@ private:
             return;
         }
         SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        MirrorTaskband();
+        KeepFirst();
         m_created = RegisterWindowMessageW(L"TaskbarCreated");
         ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);  // (elevated apps' icons reach Explorer through us)
         ChangeWindowMessageFilterEx(m_hwnd, m_created, MSGFLT_ALLOW, nullptr);
@@ -292,6 +297,10 @@ private:
                 return static_cast<LRESULT>(result);
             }
             case WM_TIMER: self->KeepFirst(); return 0;
+            case kRefreshRegistration:
+                self->KeepFirst();
+                self->Rebroadcast();
+                return 0;
             case WM_CLOSE: DestroyWindow(hwnd); return 0;
             case WM_DESTROY: PostQuitMessage(0); return 0;
         }

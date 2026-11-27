@@ -39,6 +39,27 @@ int wmain() {
                 if (!winFirst) assert(!route.Route(win, false, false, bit, false, ownStart).consume);
                 assert(!route.Route('X', true, false, 0, false, ownStart).consume);
             }
+            // The next key can arrive before the UI thread dispatches the Win+X menu.
+            route.Route(win, true, false, 0, false, ownStart);
+            assert(route.Route('X', true, false, bit, false, ownStart).winX);
+            assert(route.Route('X', false, false, bit, false, ownStart).consume);
+            for (unsigned char key : ydesk::kWinXRootAccessKeys) {
+                if (!key) continue;
+                auto choice = route.Route(key, true, false, bit, false, ownStart);
+                assert(choice.consume && choice.menuKey == key && !choice.winX);
+                auto repeat = route.Route(key, true, false, bit, false, ownStart);
+                assert(repeat.consume && !repeat.menuKey);
+                assert(route.Route(key, false, false, bit, false, ownStart).consume);
+            }
+            assert(route.Route('U', true, false, bit, false, ownStart).menuKey == 'U');
+            assert(route.Route('U', false, false, bit, false, ownStart).consume);
+            assert(route.Route(VK_ESCAPE, true, false, bit, false, ownStart).menuKey == VK_ESCAPE);
+            assert(!route.Route('A', true, false, bit, true, ownStart).consume);
+            assert(!route.Route('L', true, false, bit, false, ownStart).consume);
+            auto releaseWin = route.Route(win, false, false, bit, false, ownStart);
+            assert(!releaseWin.consume && !releaseWin.start);
+            assert(route.Route(VK_ESCAPE, false, false, 0, false, ownStart).consume);
+            assert(!route.Route('I', true, false, 0, false, ownStart).consume);
             // Win and X releases lost on another desktop: plain X recovers.
             route.Route(win, true, false, 0, false, ownStart);
             route.Route('X', true, false, bit, false, ownStart);

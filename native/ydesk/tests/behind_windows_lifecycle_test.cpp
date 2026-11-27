@@ -37,10 +37,12 @@ struct BehindWindowsLifecycleTest {
         int updates = 0;
         behind.onChange = [&] { ++updates; };
         // Open only this fixture, bypassing normal exclusion of our own UI.
-        behind.m_captures.push_back(behind.Open(fixture, r));
+        behind.m_captures.push_back(behind.Reserve(fixture, r));
         auto* capture = behind.m_captures.front().get();
-        assert(!capture->failed);
         behind.m_order.push_back(capture);
+        assert(behind.HasUnstarted() && behind.Ready() == 0);
+        behind.Start(*capture);
+        assert(!capture->failed && !behind.HasUnstarted());
         Pump(fixture, 1200);
         assert(updates > 0 && behind.Ready() == 1);
         int visible = updates;

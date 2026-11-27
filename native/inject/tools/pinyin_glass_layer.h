@@ -1,14 +1,32 @@
 #pragma once
 
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 
 #include "../../ydesk/src/adaptive_material.h"
 #include "../../ydesk/src/launchpad_material.h"
 #include "pinyin_glass_brushes.h"
+#include "expressive_glass_picture.h"
 
 namespace ydesk::pinyin {
 
 namespace hosting = xaml::Hosting;
+
+inline std::atomic_bool& FieldShaderReady() {
+    static std::atomic_bool ready{false};
+    return ready;
+}
+
+inline void WarmFieldShader() {
+    static std::once_flag warmed;
+    std::call_once(warmed, [] {
+        std::thread([] {
+            try { FieldShaderReady() = !GlassFieldShader().empty(); } catch (...) {}
+        }).detach();
+    });
+}
 
 // YDesk's live picture of what is behind the input panels (native/ydesk/src/live_backdrop_feed.h, LiveBackdropFeed::InputPanelSource):
 // TextInputHost is a sandbox that cannot capture the screen, so YDesk draws the wallpaper and the windows below the panel into one
@@ -20,19 +38,31 @@ public:
     struct Head { uint32_t magic; volatile LONG seq; int32_t x, y, w, h; uint32_t tick; uint32_t stride; uint32_t reserved[8]; };
 
     // Newest whole picture, if it changed since `seen` (the seq of the last one taken): its pixels are copied out.
-    bool Take(LONG& seen, std::vector<uint8_t>& pixels, RECT& place, uint32_t& tick) {
+    bool Take(LONG& seen, std::vector<uint8_t>& pixels, RECT& place, uint32_t& tick,
+              HWND expectedFrame = nullptr, RECT const* expressive = nullptr) {
         auto const* head = Map();
         if (!head || head->magic != 0x564C4459u) return false;
         LONG seq = head->seq;
-        if ((seq & 1) || seq == seen || head->w < 16 || head->h < 16 || head->w > 1920 || head->h > 1080) return false;
-        pixels.resize(static_cast<size_t>(head->w) * head->h * 4);
+        if ((seq & 1) || seq == seen) return false;
+        const int width = head->w, height = head->h;
+        const uint32_t stride = head->stride, stamp = head->tick;
+        RECT bounds{head->x, head->y, head->x + width, head->y + height};
+        if (width < 16 || height < 16 || width > 1920 || height > 1080 ||
+            stride < static_cast<uint32_t>(width) * 4 || stride > 1920u * 4) return false;
+        auto age = static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - stamp);
+        if (expressive && (age < 0 || age >= 350 || head->reserved[0] != HandleToULong(expectedFrame))) return false;
+        size_t line = static_cast<size_t>(width) * 4;
+        m_pending.resize(line * height);
         auto const* rows = reinterpret_cast<uint8_t const*>(head + 1);
-        for (int y = 0; y < head->h; ++y)
-            memcpy(pixels.data() + static_cast<size_t>(y) * head->w * 4, rows + static_cast<size_t>(y) * head->stride, static_cast<size_t>(head->w) * 4);
+        for (int y = 0; y < height; ++y)
+            memcpy(m_pending.data() + static_cast<size_t>(y) * line, rows + static_cast<size_t>(y) * stride, line);
+        MemoryBarrier();
         if (head->seq != seq) return false;  // (written over while copied: the next one)
         seen = seq;
-        place = {head->x, head->y, head->x + head->w, head->y + head->h};
-        tick = head->tick;
+        if (expressive && !ExpressiveBackdropHasDetail(m_pending.data(), bounds, *expressive)) return false;
+        pixels.swap(m_pending);
+        place = bounds;
+        tick = stamp;
         return true;
     }
 
@@ -69,6 +99,7 @@ private:
         return m_head;
     }
     Head const* m_head = nullptr;
+    std::vector<uint8_t> m_pending;
     bool m_hardware = false;
     bool m_failed = false;
     ULONGLONG m_triedAt = 0;
@@ -124,11 +155,19 @@ private:
 
 class InHostGlass {
 public:
-    explicit InHostGlass(bool hardware = false) : m_live(hardware), m_request(hardware), m_hardware(hardware) {}
+    explicit InHostGlass(bool hardware = false, bool requestsPicture = true)
+        : m_live(hardware), m_request(hardware), m_hardware(hardware), m_requestsPicture(requestsPicture) {}
     ~InHostGlass() { Detach(); Withdraw(); }
 
+    static winrt::Windows::UI::Color FallbackColour(bool darkText) {
+        return darkText ? winrt::Windows::UI::Color{0xB8, 0xF2, 0xF2, 0xF5}
+                        : winrt::Windows::UI::Color{0xB0, 0x26, 0x26, 0x2A};
+    }
+
+    static winrt::Windows::UI::Color CandidateBaseColour() { return {0x52, 0x74, 0x74, 0x74}; }
+
     // The picture request is withdrawn when the glass is done (the panel is gone), not when it moves to new nodes.
-    void Withdraw() noexcept { try { m_request.Withdraw(); } catch (...) {} }
+    void Withdraw() noexcept { if (m_requestsPicture) try { m_request.Withdraw(); } catch (...) {} }
 
     void Detach() noexcept {
         if (auto layer = std::exchange(m_layer, nullptr)) {
@@ -148,6 +187,7 @@ public:
         m_fillAt = 0;
         m_fill = nullptr;
         m_fillShape = nullptr;
+        m_rim = {};
         m_havePicture = false;
         m_seen = 0;
         m_radius = 0;
@@ -155,23 +195,49 @@ public:
 
     // The drawing lives as the first child of the background grid. It uses
     // only composition pixels, so its size does not influence XAML layout.
-    // Returns true once the glass shows the live picture (the original brushes may go).
-    bool Draw(controls::Grid const& parent, RECT outer, RECT inner, float scale, HWND frame, float radiusDips = 12.0f, bool instant = false) {
-        m_request.Ask(outer, frame);
+    // Returns true when this frame has a readable plate, including before capture.
+    bool Draw(controls::Grid const& parent, RECT outer, RECT inner, float scale, HWND frame, RECT const* companion = nullptr,
+              bool candidate = false, bool expressive = false) {
+        if (!std::isfinite(scale) || scale <= 0 || IsRectEmpty(&outer)) return false;
+        float radiusDips = PanelRadius((outer.right - outer.left) / scale, (outer.bottom - outer.top) / scale);
+        if (m_requestsPicture) {
+            RECT request = outer;
+            if (companion) UnionRect(&request, &outer, companion);
+            m_request.Ask(request, frame);
+        }
         if (!m_layer || m_parent.get() != parent || m_scale != scale) {
             Detach();
-            Attach(parent, scale, radiusDips);
-            m_attachedAt = static_cast<uint32_t>(GetTickCount64());
+            Attach(parent, scale);
+            if (candidate) m_fill.Brush().as<wuc::CompositionColorBrush>().Color(CandidateBaseColour());
+            m_fillAt = GetTickCount64();
         }
-        if (std::fabs(radiusDips - m_radius) > 0.5f) Remake(scale, radiusDips);
+        auto now = GetTickCount64();
+        bool geometry = !EqualRect(&m_outer, &outer) || !EqualRect(&m_inner, &inner);
+        bool changedRadius = std::fabs(radiusDips - m_radius) > 0.5f;
+        float width = static_cast<float>(outer.right - outer.left), height = static_cast<float>(outer.bottom - outer.top);
+        if (geometry || changedRadius) {
+            m_root.Offset({(outer.left - inner.left) / scale, (outer.top - inner.top) / scale, 0.0f});
+            m_root.Size({width, height});
+            m_fill.Size({width, height});
+            m_fillShape.Size({width, height});
+            m_fillShape.CornerRadius({radiusDips * scale, radiusDips * scale});
+            m_rim.Place(0, 0, width, height, std::max(0.0f, (radiusDips - 0.5f) * scale));
+            m_outer = outer;
+            m_inner = inner;
+        }
+        m_root.IsVisible(true);
+
+        // Let the lightweight composition plate present before initializing the lens on the UI thread.
+        if (!m_glass && (now - m_fillAt < 24 || !FieldShaderReady())) return true;
+        if (!m_glass || changedRadius) Remake(scale, radiusDips);
+        if (!m_glass) return true;
 
         // The live picture, when a new one is there: the glass refracts it.
         RECT place{};
         uint32_t tick = 0;
         bool newPicture = false;
-        if (m_live.Take(m_seen, m_pixels, place, tick)) {
-            // (a picture from before this panel appeared is another place and time: wait for one drawn since)
-            if (static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - tick) < 1500 || m_havePicture) {
+        if (m_live.Take(m_seen, m_pixels, place, tick, frame, expressive ? &outer : nullptr)) {
+            if (static_cast<int32_t>(tick - static_cast<uint32_t>(m_fillAt)) >= 0) {
                 winrt::com_ptr<ID2D1Bitmap1> bitmap;
                 int w = place.right - place.left, h = place.bottom - place.top;
                 auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
@@ -192,24 +258,9 @@ public:
         }
         RECT within{};
         bool covered = m_havePicture && IntersectRect(&within, &need, &m_place) && EqualRect(&within, &need);
-        if (m_hardware && !covered) {
-            m_root.IsVisible(false);
-            return false;
-        }
-
-        auto now = GetTickCount64();
-        bool geometry = !EqualRect(&m_outer, &outer) || !EqualRect(&m_inner, &inner);
-        if (geometry || !m_frameAt) {
-            float width = static_cast<float>(outer.right - outer.left), height = static_cast<float>(outer.bottom - outer.top);
-            m_root.Offset({(outer.left - inner.left) / scale, (outer.top - inner.top) / scale, 0.0f});
-            m_root.Size({width, height});
-            m_fill.Size({width, height});
-            m_fillShape.Size({width, height});
-            m_fillShape.CornerRadius({m_radius * scale, m_radius * scale});
+        if (geometry || changedRadius || !m_frameAt) {
             m_glass->Layout(0, 0, width, height, {outer.left, outer.top}, width, 1.0f,
                             static_cast<float>(outer.left), static_cast<float>(outer.top));
-            m_outer = outer;
-            m_inner = inner;
             newPicture = true;
         }
         {
@@ -220,47 +271,56 @@ public:
                     m_place.right - m_place.left, m_place.bottom - m_place.top, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top, m_frameAt != 0);
             }
         }
-        // Until the live picture has arrived (the first moments of every appearance of the bar) a plain dark rounded panel stands in for the
-        // jelly, so the native light bar never shows and the glass comes in over it; it goes once the glass has drawn.
+        // Input panels have a tinted stand-in while waiting for their capture.
+        // Hardware indicators defer their reveal until the first glass frame instead.
         bool glassReady = false;
-        if (m_havePicture && (covered || m_frameAt)) {
+        if (covered || (!m_hardware && !expressive && m_frameAt)) {
             if (newPicture) {
                 Look(outer);
                 m_glass->Redraw();
             }
-            glassReady = m_glass->HasDrawnFrame() && m_glass->Engine() == GlassEngine::Field;
+            // Input panels can keep refracting through the classic renderer
+            // if a graphics device cannot create or draw the field effect.
+            glassReady = m_glass->HasDrawnFrame() && (!m_hardware || m_glass->Engine() == GlassEngine::Field);
         }
-        m_root.IsVisible(true);
-        if (m_hardware && !glassReady) {
-            m_root.IsVisible(false);
-            return false;
-        }
-        // (the plain panel also stands in under any part of the glass the picture does not reach yet)
-        if (glassReady && !covered) { m_fill.IsVisible(true); }
         if (!glassReady) {
-            m_fill.IsVisible(true);
+            m_fill.IsVisible(!m_hardware);
+            m_rim.visual.IsVisible(!m_hardware);
+            m_glass->Visual().StopAnimation(L"Opacity");
             m_glass->Visual().IsVisible(false);
-            if (!m_fillAt) m_fillAt = now;
             m_frameAt = 0;
-            return instant || now - m_fillAt >= 25;
+            return true;
         }
         m_glass->Visual().IsVisible(true);
-        if (covered) m_fill.IsVisible(false);
         if (!m_frameAt) {
             m_frameAt = now;
+            if (m_hardware || candidate) {
+                // Present the completed glass with the controls, in the same frame.
+                m_glass->Visual().Opacity(1.0f);
+            } else {
+                auto fade = m_gpu->Compositor().CreateScalarKeyFrameAnimation();
+                fade.InsertKeyFrame(0.0f, 0.0f);
+                fade.InsertKeyFrame(1.0f, 1.0f);
+                fade.Duration(std::chrono::milliseconds{100});
+                m_glass->Visual().StartAnimation(L"Opacity", fade);
+            }
             Log(L"Input glass: drew the jelly body from the live picture (dimmed %.2f)", m_depth);
         }
-        // Leave the original brushes in place through the first presentation.
-        return instant || now - m_frameAt >= 25;
+        bool showFill = !m_hardware && (!covered || (!candidate && now - m_frameAt < 100));
+        m_fill.IsVisible(showFill);
+        m_rim.visual.IsVisible(showFill);
+        return true;
     }
 
     bool Attached() const { return m_layer != nullptr; }
+    bool HasLiveFrame() const { return m_frameAt != 0; }
     float Depth() const { return m_depth; }
     // The text on the panel is dark (Windows' light theme): the glass is a light jelly, not the dimmed one that white text needs.
     void SetTextDark(bool dark) {
         if (dark == m_textDark) return;
         m_textDark = dark;
-        m_outer = {};  // (drawn again with the new tone)
+        if (m_fill) m_fill.Brush().as<wuc::CompositionColorBrush>().Color(FallbackColour(dark));
+        m_outer = {};
     }
 
 private:
@@ -303,7 +363,11 @@ private:
     }
 
     void Remake(float scale, float radiusDips) {
-        if (!m_gpu || !m_root) return;
+        if (!m_root) return;
+        if (!m_gpu) {
+            m_gpu = std::make_unique<Gpu>(m_root.Compositor());
+            m_wallpaper = std::make_unique<WallpaperSource>(*m_gpu);
+        }
         if (m_glass) m_root.Children().Remove(m_glass->Visual());
         m_glass = std::make_unique<LiquidGlass>(*m_gpu, *m_wallpaper, nullptr, Style(radiusDips), scale, GlassEngine::Field);
         m_glass->SetAdaptive(0.02f, 1.0f, 1.0f);
@@ -315,7 +379,7 @@ private:
         m_frameAt = 0;
     }
 
-    void Attach(controls::Grid const& parent, float scale, float radiusDips) {
+    void Attach(controls::Grid const& parent, float scale) {
         m_layer = controls::Grid();
         m_layer.IsHitTestVisible(false);
         controls::Canvas::SetZIndex(m_layer, -1);
@@ -331,27 +395,20 @@ private:
             m_wallpaper.reset();
             m_gpu.reset();
         }
-        if (!m_gpu) {
-            ULONGLONG began = GetTickCount64();
-            m_gpu = std::make_unique<Gpu>(compositor);
-            m_wallpaper = std::make_unique<WallpaperSource>(*m_gpu);
-            Log(L"Input glass: graphics device made in %llu ms", GetTickCount64() - began);
-        }
         m_scale = scale;
         m_root = compositor.CreateContainerVisual();
         m_root.Scale({1 / scale, 1 / scale, 1.0f});
         m_root.IsVisible(false);
         hosting::ElementCompositionPreview::SetElementChildVisual(m_layer, m_root);
         m_fill = compositor.CreateSpriteVisual();
-        m_fill.Brush(compositor.CreateColorBrush(winrt::Windows::UI::Color{0xC0, 0x70, 0x70, 0x70}));
+        m_fill.Brush(compositor.CreateColorBrush(FallbackColour(m_textDark)));
+        if (m_hardware) m_fill.IsVisible(false);
         m_fillShape = compositor.CreateRoundedRectangleGeometry();
         m_fill.Clip(compositor.CreateGeometricClip(m_fillShape));
         m_root.Children().InsertAtBottom(m_fill);
-        m_fillAt = 0;
-        m_glass.reset();
-        ULONGLONG madeAt = GetTickCount64();
-        Remake(scale, radiusDips);
-        Log(L"Pinyin host: attached native background layer (glass made in %llu ms)", GetTickCount64() - madeAt);
+        m_rim.Make(compositor, scale);
+        if (m_hardware) m_rim.visual.IsVisible(false);
+        m_root.Children().InsertAtTop(m_rim.visual);
     }
 
     controls::Grid m_layer{nullptr};
@@ -359,6 +416,7 @@ private:
     wuc::ContainerVisual m_root{nullptr};
     wuc::SpriteVisual m_fill{nullptr};
     wuc::CompositionRoundedRectangleGeometry m_fillShape{nullptr};
+    FolderRim m_rim;
     ULONGLONG m_fillAt = 0;
     std::unique_ptr<Gpu> m_gpu;
     std::unique_ptr<WallpaperSource> m_wallpaper;
@@ -371,8 +429,8 @@ private:
     float m_scale = 0, m_radius = 0, m_depth = 0;
     bool m_havePicture = false;
     bool m_hardware = false;
+    bool m_requestsPicture = true;
     bool m_textDark = false;  // (the YDesk look: dimmed jelly, white words; set only if the words could not be made white)
-    uint32_t m_attachedAt = 0;
     ULONGLONG m_frameAt = 0;
 };
 

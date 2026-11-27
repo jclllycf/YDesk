@@ -179,7 +179,7 @@ inline float LinearToSrgb(float c) { return c <= 0.0031308f ? 12.92f * c : 1.055
 
 inline GlassLook SolveGlass(Glass kind, Backdrop const& b) {
     GlassLook look;
-    if (!LauncherGlassAllowed()) {  // reduce transparency, high contrast, battery saver: near-solid
+    if (!LauncherGlassAllowed()) {  // reduced transparency, high contrast or remote session
         look.veil = 0xE6000000 | kVeilRgb;
         look.halo = 0;
         return look;

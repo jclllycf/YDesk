@@ -12,7 +12,9 @@ namespace ydesk {
 class ToolkitGlass final : public StatusPanel {
 public:
     ToolkitGlass(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance)
-        : StatusPanel(gpu, wallpaper, instance, L"YDeskToolkitGlass", 340) {}
+        : StatusPanel(gpu, wallpaper, instance, L"YDeskToolkitGlass", 340) {
+        MakeClear();
+    }
 
     // In the middle of the screen that holds the mouse (its top-right corner is what the panel is placed by).
     void OpenCentred() {

@@ -427,7 +427,7 @@ private:
         cell->visual.Size({Px(kCellW), Px(kCellH)});
         cell->visual.IsVisible(false);
         cell->plate = c.CreateSpriteVisual();
-        cell->plate.Brush(TopLit(c, 0x29FFFFFF, 0x12FFFFFF));
+        cell->plate.Brush(SelectionHighlight(c));
         auto plateShape = c.CreateRoundedRectangleGeometry();
         plateShape.Size({Px(kCellW - 6), Px(kCellH - 4)});
         plateShape.CornerRadius({Px(16), Px(16)});

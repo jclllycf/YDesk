@@ -16,8 +16,10 @@
 #include <shlguid.h>
 
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ydesk {
@@ -32,7 +34,18 @@ struct CatalogItem {
     std::wstring launch;      // what ShellExecute opens
     std::wstring iconSource;  // shell parsing name for the icon
     int group = 0;
+    ULONGLONG addedAt = 0;
 };
+
+inline ULONGLONG CatalogDate(FILETIME value) {
+    return (static_cast<ULONGLONG>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+}
+
+inline ULONGLONG CatalogDate(std::wstring const& path) {
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    return !path.empty() && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)
+        ? CatalogDate(attributes.ftCreationTime) : 0;
+}
 
 inline constexpr PROPERTYKEY kLinkTargetParsingPath{{0xB9B4B3FC, 0x2B51, 0x4A42, {0xB5, 0xD8, 0x32, 0x41, 0x46, 0xAF, 0xCF, 0x25}}, 2};
 
@@ -153,7 +166,10 @@ inline std::vector<CatalogItem> LoadInstalledApps() {
             }
             if (IsLaunchableApp(id, target)) {
                 std::wstring parsing = std::wstring(L"shell:AppsFolder\\") + id;
-                items.push_back({name, parsing, parsing, AppGroupOf(name, id, target)});
+                FILETIME created{};
+                if (auto item2 = child.try_as<IShellItem2>()) item2->GetFileTime(PKEY_DateCreated, &created);
+                auto added = CatalogDate(created);
+                items.push_back({name, parsing, parsing, AppGroupOf(name, id, target), added ? added : CatalogDate(target)});
             }
         }
         CoTaskMemFree(name);
@@ -244,7 +260,8 @@ inline std::vector<CatalogItem> LoadDesktopItems(std::vector<std::wstring> const
             std::wstring ext = Lower(entry.path().extension().wstring());
             std::wstring name = (ext == L".lnk" || ext == L".url") ? entry.path().stem().wstring() : entry.path().filename().wstring();
             items.push_back({name, entry.path().wstring(), entry.path().wstring(),
-                             DesktopGroupOf(entry.path(), (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)});
+                             DesktopGroupOf(entry.path(), (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0),
+                             CatalogDate(entry.path().wstring())});
         }
     }
     if (includeSystem) AddDesktopSystemItems(items);
@@ -337,6 +354,87 @@ inline HBITMAP LoadShellIcon(std::wstring const& parsingName, int size) {
     auto bitmap=LoadShellIconUncached(parsingName,size);
     if(bitmap)cache.Write(key,bitmap);
     return bitmap;
+}
+
+inline std::filesystem::path SteamShortcutIconExecutable(std::wstring const& shortcut) {
+    if (Lower(std::filesystem::path(shortcut).extension().wstring()) != L".url") return {};
+    constexpr std::wstring_view run = L"steam://rungameid/";
+    wchar_t url[96]{};
+    GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", url, ARRAYSIZE(url), shortcut.c_str());
+    std::wstring_view address(url);
+    if (!address.starts_with(run)) return {};
+    auto id = address.substr(run.size());
+    if (id.empty() || id.size() > 10 || id.find_first_not_of(L"0123456789") != std::wstring_view::npos) return {};
+
+    wchar_t iconFile[32768]{};
+    GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"", iconFile, ARRAYSIZE(iconFile), shortcut.c_str());
+    std::filesystem::path icon(iconFile), games = icon.parent_path(), steam = games.parent_path();
+    auto iconStem = Lower(icon.stem().wstring());
+    if (!icon.is_absolute() || icon.native().starts_with(L"\\\\") ||
+        Lower(games.filename().wstring()) != L"games" || Lower(steam.filename().wstring()) != L"steam" ||
+        Lower(icon.extension().wstring()) != L".ico" || iconStem.size() != 40 ||
+        iconStem.find_first_not_of(L"0123456789abcdef") != std::wstring::npos ||
+        GetPrivateProfileIntW(L"InternetShortcut", L"IconIndex", 0, shortcut.c_str()) != 0) return {};
+
+    // Look only in this Steam install's library. Keep the shortcut art if the
+    // manifest or an unambiguous, same-name executable is unavailable.
+    auto library = steam.parent_path() / L"steamapps";
+    std::ifstream manifest(library / (L"appmanifest_" + std::wstring(id) + L".acf"), std::ios::binary);
+    if (!manifest) return {};
+    char prefix[8192]{};
+    manifest.read(prefix, sizeof(prefix));
+    std::string_view content(prefix, static_cast<size_t>(manifest.gcount()));
+    constexpr std::string_view key = "\"installdir\"";
+    auto field = content.find(key);
+    if (field == std::string_view::npos) return {};
+    auto first = content.find_first_not_of(" \t", field + key.size());
+    if (first == std::string_view::npos || content[first] != '"') return {};
+    auto last = content.find('"', first + 1);
+    if (last == std::string_view::npos) return {};
+    auto name = content.substr(first + 1, last - first - 1);
+    if (name.empty() || name.size() > 255 || name.back() == ' ' || name.back() == '.' ||
+        name.find_first_of("\\/:*?<>|") != std::string_view::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; })) return {};
+    wchar_t directory[256]{};
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),
+                            directory, ARRAYSIZE(directory) - 1)) return {};
+    return library / L"common" / directory / (std::wstring(directory) + L".exe");
+}
+
+inline bool MatchesShortcutArtwork(HBITMAP original, HBITMAP highResolution) {
+    auto base = ReadIconPixels(original);
+    auto high = ReadIconPixels(highResolution);
+    if (base.width < 16 || base.height < 16 || high.width < 16 || high.height < 16) return false;
+    // Compare the actual artwork in premultiplied form, so differences in
+    // transparent pixels and native anti-aliasing do not change the identity.
+    constexpr int samples = 16;
+    int difference = 0;
+    for (int y = 0; y < samples; ++y)
+        for (int x = 0; x < samples; ++x) {
+            auto sample = [x, y](IconPixels const& image) {
+                return image.At((2 * x + 1) * image.width / (2 * samples),
+                                (2 * y + 1) * image.height / (2 * samples));
+            };
+            auto a = sample(base), b = sample(high);
+            for (int shift = 0; shift < 32; shift += 8)
+                difference += std::abs(static_cast<int>((a >> shift) & 255) - static_cast<int>((b >> shift) & 255));
+        }
+    return difference <= samples * samples * 4 * 15;
+}
+
+inline HBITMAP LoadLauncherIcon(std::wstring const& source, int size) {
+    auto original = LoadShellIcon(source, size);
+    int resolution = IconResolution(original);
+    if (resolution < 16 || resolution > 48) return original;
+    auto exe = SteamShortcutIconExecutable(source);
+    if (exe.empty()) return original;
+    auto artwork = LoadNativeIconArtwork(exe.wstring());
+    if (IconResolution(artwork) >= 96 && MatchesShortcutArtwork(original, artwork)) {
+        DeleteObject(original);
+        return artwork;
+    }
+    if (artwork) DeleteObject(artwork);
+    return original;
 }
 
 inline void OpenCatalogItem(CatalogItem const& item) {

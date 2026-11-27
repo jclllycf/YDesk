@@ -20,11 +20,13 @@ struct Fake : ydesk::Module {
     std::wstring Id() const override { return m_id; }
     std::wstring Title() const override { return m_id; }
     std::wstring DefaultChord() const override { return m_chord; }
+    ydesk::HotkeyRouter::Condition ChordCondition() const override { return condition; }
     bool Enable(std::wstring& error) override { ++enables; if (m_fail) { error = L"boom"; return false; } on = true; return true; }
     void Disable() override { on = false; ++disables; }
     void OnChord() override { ++hits; }
     ydesk::ModuleState State() const override { return on ? ydesk::ModuleState::Running : ydesk::ModuleState::Off; }
     std::wstring m_id, m_chord; bool m_fail; std::atomic<bool> on{false}; std::atomic<int> hits{0}, enables{0}, disables{0};
+    ydesk::HotkeyRouter::Condition condition = nullptr;
 };
 
 int wmain() {
@@ -84,6 +86,23 @@ int wmain() {
     Check("disable releases the Win chord and the hook", !pb->on && manager.Chord(L"beta").status == ChordStatus::None && !manager.Router().HookInstalled());
     int before = pb->hits; Tap({VK_LWIN, VK_CONTROL, VK_SHIFT, VK_F12}); Sleep(400);
     Check("released chord stays silent", pb->hits == before);
+
+    static std::atomic<bool> allowed{false};
+    auto scoped = std::make_unique<Fake>(L"scoped", L"Ctrl+Alt+Shift+F8");
+    scoped->condition = [] { return allowed.load(); };
+    auto* ps = scoped.get();
+    manager.Add(std::move(scoped));
+    settings[L"scoped"][L"enabled"] = L"1";
+    manager.Apply(L"scoped");
+    auto scopedInfo = manager.Chord(L"scoped");
+    Check("scoped chord uses the hook", scopedInfo.status == ChordStatus::Owned && scopedInfo.viaHook);
+    Tap({VK_CONTROL, VK_MENU, VK_SHIFT, VK_F8});
+    Sleep(200);
+    Check("scoped chord is ignored outside its context", ps->hits == 0);
+    allowed = true;
+    Tap({VK_CONTROL, VK_MENU, VK_SHIFT, VK_F8});
+    for (int i = 0; i < 20 && ps->hits != 1; ++i) Sleep(50);
+    Check("scoped chord fires inside its context", ps->hits == 1);
 
     // Repeated failures pause the module instead of looping.
     manager.Apply(L"bad"); manager.Apply(L"bad");

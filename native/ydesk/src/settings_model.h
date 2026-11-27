@@ -10,13 +10,15 @@
 #include "awake_module.h"
 #include "module_manager.h"
 #include "colorpicker_options.h"
+#include "voice_glass_settings.h"
+#include "status_bar_layout.h"
 
 namespace ydesk {
 struct SettingDefinition {
     wchar_t const *id, *section, *key, *fallback;
     bool restart;
 };
-inline constexpr SettingDefinition kYDeskSettings[] = {
+inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {L"glass.mode", L"glass", L"mode", L"0", false},
     {L"glass.strength", L"glass", L"strength", L"100", true},
     {L"glass.adaptive", L"glass", L"adaptive", L"1", true},
@@ -30,7 +32,7 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"statusbar.reserve", L"statusbar", L"reserve", L"1", true},
     {L"statusbar.tray", L"statusbar", L"tray", L"1", true},
     {L"winkeys.space", L"winkeys", L"space", L"1", true},
-    {L"winkeys.h", L"winkeys", L"h", L"1", true},
+    {kNativeVoiceGlassId, kVoiceSettingsSection, kVoiceGlassKey, L"1", false},
     {L"start.own", L"start", L"own", L"1", true},
     {L"desktop.cover", L"desktop", L"cover", L"1", true},
     {L"skin.quicksettings", L"skin", L"quicksettings", L"1", true},
@@ -137,6 +139,13 @@ inline constexpr SettingDefinition kYDeskSettings[] = {
     {L"colorpicker.format", L"colorpicker", L"format", L"HEX", false},
     {L"colorpicker.history", L"colorpicker", L"history", L"20", false},
 };
+inline constexpr auto kYDeskSettings = [] {
+    std::array<SettingDefinition, std::size(kBaseYDeskSettings) + std::size(kBarWidgets)> settings{};
+    auto next = std::copy(std::begin(kBaseYDeskSettings), std::end(kBaseYDeskSettings), settings.begin());
+    for (auto const& widget : kBarWidgets)
+        *next++ = {widget.id, L"statusbar", widget.key, widget.enabled ? L"1" : L"0", false};
+    return settings;
+}();
 inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
     for (auto const& setting : kYDeskSettings) if (id == setting.id) return &setting;
     return nullptr;

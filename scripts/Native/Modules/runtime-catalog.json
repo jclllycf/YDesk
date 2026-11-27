@@ -453,7 +453,8 @@
     }
   ],
   "windhawk": {
-    "required": [
+    "required": [],
+    "retired": [
       "chrome-wheel-scroll-tabs",
       "explorer-details-better-file-sizes"
     ],

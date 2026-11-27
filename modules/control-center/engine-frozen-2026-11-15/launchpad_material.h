@@ -12,8 +12,7 @@ inline bool LauncherGlassAllowed() {
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
         (contrast.dwFlags & HCF_HIGHCONTRASTON)) return false;
     if (GetSystemMetrics(SM_REMOTESESSION)) return false;
-    SYSTEM_POWER_STATUS power{};
-    if (GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1) return false;
+    // The panel's own glass remains enabled during Energy Saver.
     DWORD enabled = 1, size = sizeof(enabled);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &enabled, &size);

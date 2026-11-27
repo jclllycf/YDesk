@@ -7,10 +7,10 @@
 
 #include "glass.h"
 #include "log.h"
-#include "window_order.h"
 
 #include <dwmapi.h>
 
+#include <array>
 #include <functional>
 #include <vector>
 
@@ -52,7 +52,7 @@ public:
             corner.target.Root(corner.visual);
             m_corners.push_back(corner);
         }
-        SetTimer(m_corners[0].hwnd, 1, 250, nullptr);
+        SetTimer(m_corners[0].hwnd, 1, 100, nullptr);
         Refresh();
     }
 
@@ -70,6 +70,7 @@ public:
         m_launcher = open;
         Refresh();
     }
+    void ForegroundChanged() { Refresh(); }
 
 private:
     struct Corner {
@@ -105,38 +106,88 @@ private:
         return surface;
     }
 
-    // A maximized window on the primary monitor, other than our own.
+    static bool Covers(RECT const& frame, RECT const& target) {
+        constexpr LONG tolerance = 2;
+        return frame.left <= target.left + tolerance && frame.top <= target.top + tolerance &&
+               frame.right >= target.right - tolerance && frame.bottom >= target.bottom - tolerance;
+    }
+
+    struct CornerTarget {
+        HWND window = nullptr;
+        unsigned mask = 0;
+    };
+
+    CornerTarget VisibleWorkCorners(HMONITOR monitor, MONITORINFO const& mi,
+                                    std::array<POINT, 4> const& origins) const {
+        if (m_fullscreen || m_launcher || EqualRect(&mi.rcWork, &mi.rcMonitor)) return {};
+
+        unsigned exposed = 0xF;
+        // Walk the desktop's Z order. A floating window can obscure a corner,
+        // while the other corners still belong to the maximized window below it.
+        unsigned visited = 0;
+        for (HWND window = GetTopWindow(nullptr); window && exposed && visited < 256;
+             window = GetWindow(window, GW_HWNDNEXT), ++visited) {
+            if (!IsWindowVisible(window) || IsIconic(window) ||
+                (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) continue;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (!pid || pid == GetCurrentProcessId()) continue;
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
+            RECT frame{};
+            if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
+                !GetWindowRect(window, &frame)) continue;
+            if (Covers(frame, mi.rcMonitor)) return {};
+            if (IsZoomed(window) && MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == monitor &&
+                Covers(frame, mi.rcWork)) return {window, exposed};
+            for (unsigned i = 0; i < origins.size(); ++i) {
+                RECT patch{origins[i].x, origins[i].y, origins[i].x + m_radius, origins[i].y + m_radius};
+                RECT intersection{};
+                if (IntersectRect(&intersection, &patch, &frame)) exposed &= ~(1u << i);
+            }
+        }
+        return {};
+    }
+
     void Refresh() {
         Busy busy(L"corners: placing");
         HMONITOR monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO mi{sizeof(mi)};
-        GetMonitorInfoW(monitor, &mi);
+        bool monitorReady = GetMonitorInfoW(monitor, &mi) != FALSE;
         RECT const& w = mi.rcWork;
-        // Only around maximized windows; never over a full-screen game or
-        // video, even while Start or the dock is up over it.
-        bool show = !m_fullscreen && !m_launcher && AnyMaximized(monitor) && !FullscreenWindow(monitor);
-        m_wallpaper.NeedSurface(this, show);
-        POINT origins[4] = {{w.left, w.top}, {w.right - m_radius, w.top}, {w.left, w.bottom - m_radius}, {w.right - m_radius, w.bottom - m_radius}};
+        std::array<POINT, 4> origins{{{w.left, w.top}, {w.right - m_radius, w.top},
+                                      {w.left, w.bottom - m_radius}, {w.right - m_radius, w.bottom - m_radius}}};
+        auto target = monitorReady ? VisibleWorkCorners(monitor, mi, origins) : CornerTarget{};
+        auto now = GetTickCount64();
+        if (target.window != m_observed) {
+            m_observed = target.window;
+            m_observedAt = now;
+        }
+        unsigned mask = target.window && now - m_observedAt >= 120 ? target.mask : 0;
+        if (!mask) {
+            if (std::exchange(m_visibleCorners, 0)) {
+                for (auto& corner : m_corners) ShowWindow(corner.hwnd, SW_HIDE);
+                m_wallpaper.NeedSurface(this, false);
+            }
+            return;
+        }
+        if (m_visibleCorners == mask && EqualRect(&m_work, &w)) return;
         POINT wo = m_wallpaper.Origin();
+        auto group = BeginDeferWindowPos(4);
         for (int i = 0; i < 4; i++) {
             auto& corner = m_corners[i];
             corner.wall.Offset({static_cast<float>(wo.x - origins[i].x), static_cast<float>(wo.y - origins[i].y)});
-            bool visible = IsWindowVisible(corner.hwnd) != FALSE;
-            if (show && !visible) {
-                // Into the topmost band once; afterwards only moved, so they never cover the dock.
-                SetWindowPos(corner.hwnd, HWND_TOPMOST, origins[i].x, origins[i].y, m_radius, m_radius, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                if (onShown) onShown();
-            } else if (show) {
-                // Every 250 ms: move only when the work area really moved
-                // (four needless SetWindowPos calls a tick otherwise).
-                RECT at{};
-                GetWindowRect(corner.hwnd, &at);
-                if (at.left != origins[i].x || at.top != origins[i].y || at.right - at.left != m_radius)
-                    SetWindowPos(corner.hwnd, nullptr, origins[i].x, origins[i].y, m_radius, m_radius, SWP_NOACTIVATE | SWP_NOZORDER);
-            } else if (visible) {
-                ShowWindow(corner.hwnd, SW_HIDE);
-            }
+            if (!group) return;
+            bool show = (mask & (1u << i)) != 0;
+            bool wasVisible = (m_visibleCorners & (1u << i)) != 0;
+            UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+            if (wasVisible || !show) flags |= SWP_NOZORDER;
+            group = DeferWindowPos(group, corner.hwnd, HWND_TOPMOST, origins[i].x, origins[i].y, m_radius, m_radius, flags);
         }
+        if (!group || !EndDeferWindowPos(group)) return;
+        m_work = w;
+        m_wallpaper.NeedSurface(this, true);
+        if (!std::exchange(m_visibleCorners, mask) && onShown) onShown();
     }
 
     static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -154,6 +205,10 @@ private:
     std::vector<Corner> m_corners;
     int m_radius = 39;
     bool m_fullscreen = false, m_launcher = false;
+    unsigned m_visibleCorners = 0;
+    HWND m_observed = nullptr;
+    ULONGLONG m_observedAt = 0;
+    RECT m_work{};
 
 public:
     std::function<void()> onShown;  // corners came up (the dock raises itself above them)

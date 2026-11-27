@@ -8,7 +8,7 @@
         {
           "target": "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid",
           "styles": [
-            "Background:=<AcrylicBrush BackgroundSource=\"Backdrop\" TintColor=\"#30333D\" TintOpacity=\"0.38\" TintLuminosityOpacity=\"0.28\" FallbackColor=\"#ED30333D\"/>",
+            "Background:=<WindhawkBlur BlurAmount=\"18\" TintColor=\"#A630333D\"/>",
             "CornerRadius=24",
             "BorderThickness=1",
             "BorderBrush:=<SolidColorBrush Color=\"#36FFFFFF\"/>"

@@ -8,6 +8,7 @@
 #include <string>
 #include <iterator>
 #include "strings.h"
+#include "browser_tab_wheel.h"
 #include "integrated_runtime.h"
 #include "provider_status.h"
 
@@ -227,47 +228,8 @@ inline void LaunchIntegratedAction(wchar_t const* action, bool quiet = false) {
     if (!StartToolProcess(self, L"--runtime " + std::wstring(action) + (quiet ? L" --quiet" : L"")))
         ProductivityError(L"Could not start the runtime action.", L"无法执行运行组件操作。");
 }
-inline constexpr wchar_t kWheelModKey[] = L"Software\\Windhawk\\Engine\\Mods\\chrome-wheel-scroll-tabs";
-inline int BrowserWheelState() { // -1 unavailable, 0 disabled, 1 enabled
-    if (!BundledAdapterDirectory().empty()) return IntegratedAdapterState(L"chrome-wheel-scroll-tabs");
-    DWORD disabled{}, size = sizeof(disabled);
-    return RegGetValueW(HKEY_LOCAL_MACHINE, kWheelModKey, L"Disabled", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
-                       nullptr, &disabled, &size) == ERROR_SUCCESS ? !disabled : -1;
-}
-inline bool SetBrowserWheelEnabled(bool enabled) {
-    if (!BundledAdapterDirectory().empty()) return SetIntegratedAdapter(L"chrome-wheel-scroll-tabs", enabled) == 0;
-    HKEY key{};
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWheelModKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return false;
-    DWORD old{}, size = sizeof(old);
-    if (RegQueryValueExW(key, L"Disabled", nullptr, nullptr, reinterpret_cast<BYTE*>(&old), &size) != ERROR_SUCCESS) { RegCloseKey(key); return false; }
-    DWORD disabled = !enabled;
-    FILETIME now{}; GetSystemTimeAsFileTime(&now);
-    ULARGE_INTEGER time{}; time.LowPart = now.dwLowDateTime; time.HighPart = now.dwHighDateTime;
-    DWORD stamp = static_cast<DWORD>(time.QuadPart / 10000000ULL - 11644473600ULL);
-    bool ok = RegSetValueExW(key, L"Disabled", 0, REG_DWORD, reinterpret_cast<BYTE*>(&disabled), sizeof(disabled)) == ERROR_SUCCESS;
-    if (ok && RegSetValueExW(key, L"SettingsChangeTime", 0, REG_DWORD, reinterpret_cast<BYTE*>(&stamp), sizeof(stamp)) != ERROR_SUCCESS) {
-        RegSetValueExW(key, L"Disabled", 0, REG_DWORD, reinterpret_cast<BYTE*>(&old), sizeof(old)); ok = false;
-    }
-    RegCloseKey(key); return ok;
-}
 inline void RequestBrowserWheelEnabled(bool enabled) {
-    if (!BundledAdapterDirectory().empty()) {
-        auto action = std::wstring(enabled ? L"enable:" : L"disable:") + L"chrome-wheel-scroll-tabs";
-        LaunchIntegratedAction(action.c_str()); return;
-    }
-    if (SetBrowserWheelEnabled(enabled)) return;
-    if (BrowserWheelState() < 0) {
-        ProductivityError(L"The browser tab wheel module is not installed.", L"未安装浏览器标签栏滚轮模块。");
-        return;
-    }
-    // Installed Windhawk modules are machine settings. The only elevated command
-    // is this fixed module's on/off value; UAC remains under the user's control.
-    wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
-    SHELLEXECUTEINFOW request{sizeof(request)};
-    request.lpVerb = L"runas"; request.lpFile = self;
-    request.lpParameters = enabled ? L"--browser-wheel on" : L"--browser-wheel off";
-    request.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&request) && GetLastError() != ERROR_CANCELLED)
-        ProductivityError(L"Unable to change the browser wheel setting.", L"无法更改标签栏滚轮设置。");
+    if (!SetBrowserWheelEnabled(enabled))
+        ProductivityError(L"Unable to save the browser wheel setting.", L"无法保存标签栏滚轮设置。");
 }
 } // namespace ydesk

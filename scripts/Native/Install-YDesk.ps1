@@ -54,8 +54,9 @@ $built = Join-Path $build 'ydesk.exe'
 if (-not (Test-Path $built)) { throw 'Build YDesk first: scripts\Native\Build-YDesk.ps1' }
 $builtSettings = Join-Path $build 'ydesk-settings.exe'
 if (-not (Test-Path $builtSettings)) { throw 'Build YDesk Settings first: scripts\Native\Build-Settings.ps1' }
+$builtSetup = Join-Path $build 'ydesk-setup.exe'
 $shellGlass = Join-Path (Split-Path -Parent $built) 'ShellPanels'
-$shellFiles = @('xamldump.exe','ydesk-shell-panels-tap.dll','Notification/xamldump.exe','Notification/ydesk-notification-panels-tap.dll','InputGlass/pinyin-glass-preview.exe','InputGlass/pinyin-glass-tap.dll')
+$shellFiles = @('xamldump.exe','ydesk-shell-panels-tap.dll','Notification/xamldump.exe','Notification/ydesk-notification-panels-tap.dll','InputGlass/pinyin-glass-preview.exe','InputGlass/pinyin-glass-tap.dll','HardwareOsd/xamldump.exe','HardwareOsd/ydesk-hardware-osd-glass.dll')
 foreach ($file in $shellFiles) {
     if (!(Test-Path -LiteralPath (Join-Path $shellGlass $file) -PathType Leaf)) { throw 'Build YDesk first: ShellPanels files are missing.' }
 }
@@ -78,6 +79,9 @@ $helperUpdates = @(foreach ($file in $shellFiles) {
 Stop-YDesk
 New-Item -ItemType Directory -Force -Path $dest, $menu, $shellDestination | Out-Null
 Copy-Item -LiteralPath $built, "$built.manifest", $builtSettings, "$builtSettings.manifest" -Destination $dest -Force
+if (Test-Path $builtSetup) {
+    Copy-Item -LiteralPath $builtSetup, "$builtSetup.manifest" -Destination $dest -Force
+}
 foreach ($file in $helperUpdates) {
     $installed = Join-Path $shellDestination $file
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $installed) | Out-Null

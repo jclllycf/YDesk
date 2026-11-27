@@ -4,40 +4,143 @@
 #include <DispatcherQueue.h>
 #include <winrt/Windows.System.h>
 
+#include <array>
 #include <cstdio>
 #include <filesystem>
 
 #include "../src/shell_glass.h"
+#include "../src/strings.h"
+#include "../src/voice_glass_settings.h"
 
 namespace {
 namespace protocol = ydesk::shell_glass;
+
+class FrameAppearance {
+public:
+    ~FrameAppearance() { Restore(); }
+
+    void Update(HWND view, DWORD hostPid) {
+        HWND frame = protocol::PinyinFrame(view, hostPid);
+        DWORD owner = 0, shell = 0;
+        GetWindowThreadProcessId(frame, &owner);
+        GetWindowThreadProcessId(GetShellWindow(), &shell);
+        if (!frame || !owner || owner != shell || !Visible(frame) || !Visible(view)) frame = nullptr;
+        if (frame == m_frame) return;
+        Restore();
+        m_frame = frame;
+        m_owner = owner;
+        if (!frame) return;
+
+        // DWM's small rounded edge casts a separate contour around the larger
+        // Composition glass, even with the DWM backdrop and border disabled.
+        // Let Composition provide the only visible edge without clipping the HWND.
+        if (SUCCEEDED(DwmGetWindowAttribute(frame, DWMWA_WINDOW_CORNER_PREFERENCE, &m_corners, sizeof(m_corners))) &&
+            m_corners != DWMWCP_DONOTROUND) {
+            auto square = DWMWCP_DONOTROUND;
+            m_changedCorners = SUCCEEDED(DwmSetWindowAttribute(frame, DWMWA_WINDOW_CORNER_PREFERENCE, &square, sizeof(square)));
+            if (m_changedCorners) ydesk::Log(L"Input glass: disabled native corner contour on %p (previous policy %d)", frame, m_corners);
+        }
+        if (SUCCEEDED(DwmGetWindowAttribute(frame, DWMWA_SYSTEMBACKDROP_TYPE, &m_backdrop, sizeof(m_backdrop))) &&
+            m_backdrop != DWMSBT_NONE) {
+            auto none = DWMSBT_NONE;
+            m_changedBackdrop = SUCCEEDED(DwmSetWindowAttribute(frame, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none)));
+            if (m_changedBackdrop) ydesk::Log(L"Input glass: suppressed shell backdrop for %p (previous type %d)", frame, m_backdrop);
+        }
+    }
+
+private:
+    static bool Visible(HWND window) {
+        DWORD cloak = 0;
+        return IsWindowVisible(window) && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && !cloak;
+    }
+
+    void Restore() noexcept {
+        DWORD owner = 0;
+        if (m_frame && GetWindowThreadProcessId(m_frame, &owner) && owner == m_owner) {
+            DWM_SYSTEMBACKDROP_TYPE backdrop = DWMSBT_AUTO;
+            if (m_changedBackdrop && SUCCEEDED(DwmGetWindowAttribute(m_frame, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop))) &&
+                backdrop == DWMSBT_NONE)
+                DwmSetWindowAttribute(m_frame, DWMWA_SYSTEMBACKDROP_TYPE, &m_backdrop, sizeof(m_backdrop));
+            DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DEFAULT;
+            if (m_changedCorners && SUCCEEDED(DwmGetWindowAttribute(m_frame, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners))) &&
+                corners == DWMWCP_DONOTROUND)
+                DwmSetWindowAttribute(m_frame, DWMWA_WINDOW_CORNER_PREFERENCE, &m_corners, sizeof(m_corners));
+        }
+        m_frame = nullptr;
+        m_changedCorners = false;
+        m_changedBackdrop = false;
+    }
+
+    HWND m_frame = nullptr;
+    DWORD m_owner = 0;
+    DWM_SYSTEMBACKDROP_TYPE m_backdrop = DWMSBT_AUTO;
+    DWM_WINDOW_CORNER_PREFERENCE m_corners = DWMWCP_DEFAULT;
+    bool m_changedBackdrop = false;
+    bool m_changedCorners = false;
+};
 constexpr CLSID kTap{0x2effa160,0x8e23,0x4106,{0xab,0x21,0x0a,0x4c,0x4c,0x81,0x50,0x3d}};
 
-int Attach(DWORD pid, HWND candidate, HWND receiver, ULONGLONG deadline, wchar_t const* path, bool inside, int connected) {
-    auto xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+class ViewConnections {
+public:
     using Initialize = HRESULT(WINAPI*)(PCWSTR, DWORD, PCWSTR, PCWSTR, CLSID, PCWSTR);
-    auto initialize = xaml ? reinterpret_cast<Initialize>(GetProcAddress(xaml, "InitializeXamlDiagnosticsEx")) : nullptr;
-    if (!initialize || !protocol::IsTextInputHost(pid) ||
-        (candidate && !protocol::PinyinFrame(candidate, pid))) return connected;
-    wchar_t data[128]{};
-    swprintf(data, ARRAYSIZE(data), L"%llx %llx %llu %u",
-             static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(candidate)),
-             static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(receiver)), deadline, inside ? 1u : 0u);
-    for (int index = connected + 1; index <= 200; ++index) {
-        wchar_t endpoint[64]{};
-        swprintf(endpoint, ARRAYSIZE(endpoint), L"VisualDiagConnection%d", index);
-        HRESULT result = initialize(endpoint, pid, L"", path, kTap, data);
-        if (FAILED(result)) {
-            if (result != HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
-                wprintf(L"Pinyin preview %ls failed 0x%08X\n", endpoint, static_cast<unsigned>(result));
-            break;
-        }
-        wprintf(L"Pinyin preview connected %ls\n", endpoint);
-        connected = index;
+
+    ViewConnections(DWORD pid, HWND candidate, HWND receiver, ULONGLONG deadline, wchar_t const* path, bool inside)
+        : m_pid(pid), m_path(path) {
+        m_xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (m_xaml) m_initialize = reinterpret_cast<Initialize>(GetProcAddress(m_xaml, "InitializeXamlDiagnosticsEx"));
+        swprintf(m_data, ARRAYSIZE(m_data), L"%llx %llx %llu %u",
+                 static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(candidate)),
+                 static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(receiver)), deadline, inside ? 1u : 0u);
     }
-    fflush(stdout);
-    return connected;
-}
+
+    ~ViewConnections() { if (m_xaml) FreeLibrary(m_xaml); }
+
+    bool Start() {
+        for (unsigned index = 1; index <= kLimit && Attach(index); ++index) {}
+        return m_highest != 0;
+    }
+
+    void Poll() {
+        if (!m_initialize) return;
+        // A view can go away before its endpoint was attached. A missing ordinal
+        // must not prevent discovery of every view created after it.
+        if (m_highest < kLimit) Attach(m_highest + 1);
+        unsigned end = std::min(kLimit, m_highest + 8);
+        if (m_near > end) m_near = std::max(1u, m_highest);
+        Attach(m_near++);
+        if (m_cursor > kLimit) m_cursor = 1;
+        Attach(m_cursor++);
+    }
+
+private:
+    bool Attach(unsigned index) {
+        if (!m_initialize) return false;
+        if (m_connected[index]) return true;
+        wchar_t endpoint[64]{};
+        swprintf(endpoint, ARRAYSIZE(endpoint), L"VisualDiagConnection%u", index);
+        HRESULT result = m_initialize(endpoint, m_pid, L"", m_path, kTap, m_data);
+        if (FAILED(result)) {
+            if (result != HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && m_errors[index] != result)
+                ydesk::Log(L"Pinyin preview %ls failed %08X", endpoint, static_cast<unsigned>(result));
+            m_errors[index] = result;
+            return false;
+        }
+        m_connected[index] = true;
+        m_highest = std::max(m_highest, index);
+        ydesk::Log(L"Pinyin preview connected %ls", endpoint);
+        return true;
+    }
+
+    static constexpr unsigned kLimit = 200;
+    DWORD m_pid;
+    wchar_t const* m_path;
+    wchar_t m_data[128]{};
+    HMODULE m_xaml = nullptr;
+    Initialize m_initialize = nullptr;
+    unsigned m_highest = 0, m_near = 1, m_cursor = 1;
+    std::array<bool, kLimit + 1> m_connected{};
+    std::array<HRESULT, kLimit + 1> m_errors{};
+};
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -114,10 +217,14 @@ int wmain(int argc, wchar_t** argv) try {
     if (receiverPid != GetCurrentProcessId()) return 1;
 
     auto deadline = live ? 0 : GetTickCount64() + 110000;
-    int connected = Attach(hostPid, candidate, window, deadline, path.c_str(), inside, 0);
-    if (!connected && !live) return 1;
+    auto settingsPath = ydesk::SettingsPath();
+    if (live) ydesk::PublishNativeVoiceGlassSetting(window, settingsPath.c_str());
+    auto nextSettingsRead = GetTickCount64() + 250;
+    ViewConnections connections(hostPid, candidate, window, deadline, path.c_str(), inside);
+    if (!connections.Start() && !live) return 1;
     auto scanAt = GetTickCount64() + 40;
     UINT_PTR observedSequence = 0;
+    FrameAppearance expressiveFrame, dictationFrame;
     while (WaitForSingleObject(host, 0) == WAIT_TIMEOUT && WaitForSingleObject(stopRequest, 0) == WAIT_TIMEOUT &&
            (live || (IsWindow(candidate) && GetTickCount64() < deadline))) {
         MSG message{};
@@ -126,9 +233,18 @@ int wmain(int argc, wchar_t** argv) try {
             DispatchMessageW(&message);
         }
         auto observedCandidate = live ? reinterpret_cast<HWND>(protocol::Value(window, protocol::kPinyinCandidateOwner)) : candidate;
-        if (live && GetTickCount64() >= scanAt) {  // (also while the candidate bar is observed: Win+H's view is made on its first use, later)
-            connected = Attach(hostPid, candidate, window, deadline, path.c_str(), inside, connected);
-            scanAt = GetTickCount64() + 40;  // (a view made on first use, as Win+H's: found within a few frames)
+        if (live) {
+            auto now = GetTickCount64();
+            if (now >= nextSettingsRead) {
+                ydesk::PublishNativeVoiceGlassSetting(window, settingsPath.c_str());
+                nextSettingsRead = now + 250;
+            }
+            expressiveFrame.Update(reinterpret_cast<HWND>(protocol::Value(window, protocol::kPinyinExpressiveFrameView)), hostPid);
+            dictationFrame.Update(reinterpret_cast<HWND>(protocol::Value(window, protocol::kPinyinDictationFrameView)), hostPid);
+        }
+        if (live && GetTickCount64() >= scanAt) {
+            connections.Poll();
+            scanAt = GetTickCount64() + 40;
         }
         auto applied = protocol::Value(observedCandidate, protocol::kPinyinApplied);
         if (applied != observedSequence) {

@@ -10,6 +10,7 @@
 namespace ydesk {
 class WinKeyHook {
 public:
+    static constexpr LPARAM kMenuAccess = 2;
     // `taken`: Win+key combinations besides Win+X that YDesk answers (posted as `message`, wParam the key).
     WinKeyHook(HWND target, UINT message, UINT winDown = 0, UINT start = 0, std::span<unsigned const> taken = {})
         : m_target(target), m_message(message), m_winDown(winDown), m_start(start) {
@@ -70,6 +71,7 @@ private:
                 if (action.winDown && self->m_winDown) PostMessageW(self->m_target, self->m_winDown, 0, 0);
                 if (action.start) PostMessageW(self->m_target, self->m_start, 0, 0);
                 if (action.winX) PostMessageW(self->m_target, self->m_message, action.winKey, Down(VK_SHIFT) ? 1 : 0);
+                if (action.menuKey) PostMessageW(self->m_target, self->m_message, action.menuKey, kMenuAccess);
                 if (action.consume && key.vkCode != VK_LWIN && key.vkCode != VK_RWIN) return 1;
             }
         }

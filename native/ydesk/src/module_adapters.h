@@ -126,7 +126,6 @@ public:
         PostThreadMessageW(m_tid, WM_QUIT, 0, 0);
         m_thread.join();
     }
-private:
     static bool Eligible() {
         HWND fg = GetForegroundWindow(); if (!fg) return false;
         wchar_t cls[64]{}; GetClassNameW(fg, cls, 64);
@@ -148,6 +147,7 @@ private:
         }
         return true;
     }
+private:
     static LRESULT CALLBACK Proc(int code, WPARAM wp, LPARAM lp) {
         auto& self = Instance();
         if (code == HC_ACTION) {
@@ -179,6 +179,7 @@ public:
     std::wstring Id() const override { return L"peek"; }
     std::wstring Title() const override { return L"Peek"; }
     std::wstring DefaultChord() const override { return L"Ctrl+Space"; }
+    HotkeyRouter::Condition ChordCondition() const override { return &PeekSpaceHook::Eligible; }
     bool Enable(std::wstring& error) override {
         if (GetFileAttributesW(m_exe.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"Peek files are not installed"; return false; }
         ApplySpace(); NoFileTooltip();

@@ -21,6 +21,7 @@
 
 #include "../../ydesk/src/pinyin_glass_window.h"
 #include "../../ydesk/src/shell_glass_protocol.h"
+#include "../../ydesk/src/voice_glass_settings.h"
 #include "pinyin_glass_brushes.h"
 #include "pinyin_glass_layer.h"
 
@@ -96,10 +97,37 @@ std::vector<xaml::FrameworkElement> Targets(Pair const& pair) {
     return {pair.outer, pair.inner};
 }
 
-Pair Match(xaml::DependencyObject const& node) {
+struct CandidateBackdrop {
+    ydesk::pinyin::BackgroundPair brushes;
+    ydesk::pinyin::CandidateReveal reveal;
+    winrt::weak_ref<xaml::FrameworkElement> outer;
+    winrt::weak_ref<controls::Grid> inner;
+    bool applying = false;
+
+    bool Prepare(Pair const& pair) {
+        if (!pair.outer || !pair.inner || pair.expressive || pair.dictation || applying) return false;
+        auto targets = Targets(pair);
+        if (outer.get() == pair.outer && inner.get() == pair.inner && brushes.Applied(targets)) return true;
+        applying = true;
+        struct Reset { bool& value; ~Reset() { value = false; } } reset{applying};
+        auto fill = ydesk::pinyin::InHostGlass::CandidateBaseColour();
+        auto radius = ydesk::PanelRadius(pair.outer.ActualWidth(), pair.outer.ActualHeight());
+        if (radius <= 0) radius = ydesk::kPanelRadius;
+        ydesk::pinyin::BackgroundPair next;
+        if (!next.Start(targets, fill, pair.outer, radius, true)) return false;
+        brushes.Stop();
+        brushes = std::move(next);
+        outer = winrt::make_weak(pair.outer);
+        inner = winrt::make_weak(pair.inner);
+        return true;
+    }
+};
+
+Pair Match(xaml::DependencyObject const& node, bool candidatePrimer = false) {
     auto inner = node.try_as<controls::Grid>();
     if (!inner) return {};
     auto name = inner.Name();
+    if (candidatePrimer && name != L"CandidateWindowThemeBackgroundFrame") return {};
     if (name == L"DictationPanelControlParent") {
         // Win+H: the page holds one panel (FloatyPanel, an acrylic Border) whose controls sit in FloatyLayoutThemeBackground and a veil;
         // the floating tip controls around it carry acrylic of their own. All of those backgrounds go, the glass takes the panel's place.
@@ -112,9 +140,10 @@ Pair Match(xaml::DependencyObject const& node) {
             pending.pop_back();
             if (auto element = current.try_as<xaml::FrameworkElement>()) {
                 if (element.Visibility() != xaml::Visibility::Visible) continue;
-                auto brush = ydesk::pinyin::BackgroundPair::BackgroundOf(element);
-                if (element.Name() == L"FloatyPanel" && element.try_as<controls::Border>()) found.outer = element;
-                if (brush && (brush.try_as<media::AcrylicBrush>() || (element.Name() == L"FloatyLayoutThemeBackground" && brush.try_as<media::SolidColorBrush>())))
+                bool plate = element.Name() == L"FloatyPanel" && element.try_as<controls::Border>();
+                if (plate) found.outer = element;
+                if (plate || element.Name() == L"FloatyTip" || element.Name() == L"FloatyLayoutThemeBackground" ||
+                    element.Name() == L"FloatyLayoutLayer")
                     found.clear.push_back(element);
             }
             for (int i = media::VisualTreeHelper::GetChildrenCount(current); i > 0; --i)
@@ -137,17 +166,17 @@ Pair Match(xaml::DependencyObject const& node) {
     auto outer = media::VisualTreeHelper::GetParent(inner).try_as<controls::Border>();
     if (!outer) return {};
     auto panel = media::VisualTreeHelper::GetParent(outer).try_as<xaml::FrameworkElement>();
-    if (panel && panel.Visibility() == xaml::Visibility::Visible && panel.Name() == L"TEMPLATE_PART_CandidatePanel" &&
+    if (panel && (candidatePrimer || panel.Visibility() == xaml::Visibility::Visible) && panel.Name() == L"TEMPLATE_PART_CandidatePanel" &&
         winrt::get_class_name(panel) == L"WindowsInternal.ComposableShell.Experiences.TextInputUndocked.Controls.ChineseHorizontalCandidatePanel") {
         auto control = media::VisualTreeHelper::GetParent(panel).try_as<xaml::FrameworkElement>();
-        if (control && control.Visibility() == xaml::Visibility::Visible && control.Name() == L"CandidateWindowControl")
+        if (control && (candidatePrimer || control.Visibility() == xaml::Visibility::Visible) && control.Name() == L"CandidateWindowControl")
             return {outer, inner};
     }
     bool candidateControl = false;
     // Chinese horizontal and Japanese vertical lists use different template
     // classes, with the same background pair under the same candidate page.
     for (unsigned depth = 0; panel && depth < 8; ++depth) {
-        if (panel.Visibility() != xaml::Visibility::Visible) return {};
+        if (!candidatePrimer && panel.Visibility() != xaml::Visibility::Visible) return {};
         candidateControl |= panel.Name() == L"CandidateWindowControl";
         if (candidateControl && winrt::get_class_name(panel) ==
             L"WindowsInternal.ComposableShell.Experiences.TextInputUndocked.InputApp.CandidateControlPage")
@@ -157,23 +186,23 @@ Pair Match(xaml::DependencyObject const& node) {
     return {};
 }
 
-Pair Find(xaml::DependencyObject const& node, unsigned& remaining) {
+Pair Find(xaml::DependencyObject const& node, unsigned& remaining, bool candidatePrimer = false) {
     if (!node || !remaining) return {};
     --remaining;
-    if (auto element = node.try_as<xaml::UIElement>(); element && element.Visibility() != xaml::Visibility::Visible)
+    if (auto element = node.try_as<xaml::UIElement>(); !candidatePrimer && element && element.Visibility() != xaml::Visibility::Visible)
         return {};
-    if (auto pair = Match(node); pair.outer) return pair;
+    if (auto pair = Match(node, candidatePrimer); pair.outer) return pair;
     auto count = media::VisualTreeHelper::GetChildrenCount(node);
     for (int i = 0; i < count && remaining; ++i)
-        if (auto pair = Find(media::VisualTreeHelper::GetChild(node, i), remaining); pair.outer) return pair;
+        if (auto pair = Find(media::VisualTreeHelper::GetChild(node, i), remaining, candidatePrimer); pair.outer) return pair;
     return {};
 }
 
-Pair FindInView(xaml::UIElement const& root, unsigned& remaining) {
-    if (auto pair = Find(root, remaining); pair.outer) return pair;
+Pair FindInView(xaml::UIElement const& root, unsigned& remaining, bool candidatePrimer = false) {
+    if (auto pair = Find(root, remaining, candidatePrimer); pair.outer) return pair;
     if (auto xamlRoot = root.XamlRoot()) {
         for (auto const& popup : media::VisualTreeHelper::GetOpenPopupsForXamlRoot(xamlRoot)) {
-            if (auto pair = Find(popup.Child(), remaining); pair.outer) return pair;
+            if (auto pair = Find(popup.Child(), remaining, candidatePrimer); pair.outer) return pair;
         }
     }
     return {};
@@ -250,7 +279,7 @@ bool ScreenVisible(HWND window) {
     return IsWindowVisible(window) && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && !cloak;
 }
 
-bool Bounds(xaml::FrameworkElement const& element, SIZE size, RECT& result) {
+bool Bounds(xaml::FrameworkElement const& element, SIZE size, RECT& result, bool popup = false) {
     auto root = element.XamlRoot();
     if (!root || element.Visibility() != xaml::Visibility::Visible ||
         element.ActualWidth() < 8 || element.ActualHeight() < 8) return false;
@@ -261,7 +290,8 @@ bool Bounds(xaml::FrameworkElement const& element, SIZE size, RECT& result) {
         !std::isfinite(rect.X) || !std::isfinite(rect.Y) || !std::isfinite(rect.Width) || !std::isfinite(rect.Height)) return false;
     result = {std::lround(rect.X * scale), std::lround(rect.Y * scale), std::lround((rect.X + rect.Width) * scale),
               std::lround((rect.Y + rect.Height) * scale)};
-    return result.left >= 0 && result.top >= 0 && result.right <= size.cx && result.bottom <= size.cy;
+    LONG margin = popup ? 900 : 0;
+    return result.left >= -margin && result.top >= -margin && result.right <= size.cx + margin && result.bottom <= size.cy + margin;
 }
 
 // The foreground of the first visible text in the panel (its brush only, never the words): dark in Windows' light theme.
@@ -296,6 +326,27 @@ struct Session {
     winrt::weak_ref<controls::Grid> savedInner;
     winrt::weak_ref<xaml::FrameworkElement> themed;  // the element given the dark theme (white text on the dimmed jelly)
     ydesk::pinyin::BackgroundPair backgrounds;
+    std::shared_ptr<CandidateBackdrop> candidateBackdrop;
+    ydesk::pinyin::BackgroundPair underlay;
+    std::vector<winrt::weak_ref<xaml::FrameworkElement>> underlayNodes;
+    winrt::weak_ref<xaml::FrameworkElement> savedOuter;
+    struct FrameOutline {
+        HWND window = nullptr;
+        COLORREF original = DWMWA_COLOR_DEFAULT;
+        bool applied = false;
+        void Apply(HWND next) {
+            if (window == next) return;
+            if (applied && IsWindow(window))
+                DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &original, sizeof(original));
+            window = next;
+            applied = false;
+            if (!next) return;
+            original = DWMWA_COLOR_DEFAULT;
+            DwmGetWindowAttribute(next, DWMWA_BORDER_COLOR, &original, sizeof(original));
+            COLORREF none = DWMWA_COLOR_NONE;
+            applied = SUCCEEDED(DwmSetWindowAttribute(next, DWMWA_BORDER_COLOR, &none, sizeof(none)));
+        }
+    } frameOutline, viewOutline;
     std::unique_ptr<ydesk::pinyin::InHostGlass> layer;
     protocol::Layout published;
     RECT screen{};
@@ -308,30 +359,6 @@ struct Session {
     ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
     UINT_PTR failedSequence = 0;
     HRESULT lastError = S_OK;
-    HWND styledFrame = nullptr;  // the panel's framed window, while its own border and shadow are off
-
-    // The panel sits in a framed window (ApplicationFrameWindow) whose DWM border and shadow follow the window's small square-ish corner:
-    // outside the glass's larger corner they show as a box with shadows. With the glass on, the frame draws neither (put back after).
-    void StyleFrame(HWND frame) {
-        if (!frame || frame == styledFrame) return;
-        UnstyleFrame();
-        DWORD none = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
-        DWORD policy = 1;         // DWMNCRP_DISABLED: no non-client drawing, so no frame shadow
-        HRESULT border = DwmSetWindowAttribute(frame, 34 /*DWMWA_BORDER_COLOR*/, &none, sizeof(none));
-        HRESULT shadow = DwmSetWindowAttribute(frame, 2 /*DWMWA_NCRENDERING_POLICY*/, &policy, sizeof(policy));
-        ydesk::Log(L"Input glass: frame %p border off %08X, shadow off %08X", frame, static_cast<unsigned>(border), static_cast<unsigned>(shadow));
-        styledFrame = frame;
-    }
-    void UnstyleFrame() {
-        if (!styledFrame) return;
-        if (IsWindow(styledFrame)) {
-            DWORD normal = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
-            DWORD policy = 0;           // DWMNCRP_USEWINDOWSTYLE
-            DwmSetWindowAttribute(styledFrame, 34, &normal, sizeof(normal));
-            DwmSetWindowAttribute(styledFrame, 2, &policy, sizeof(policy));
-        }
-        styledFrame = nullptr;
-    }
     bool renderInside = false;
     bool timerStarted = false;
     std::atomic_bool reportedMissingFrame = false;
@@ -357,20 +384,40 @@ struct Session {
         auto scope = media::VisualTreeHelper::GetParent(pair.outer).try_as<xaml::FrameworkElement>();
         if (!scope) return;
         WhitenScope(scope, false);
-        StyleTip();
     }
 
-    // The tip beside the voice typing bar (and the candidate panel's own): a Microsoft TeachingTip in a popup of its own, outside the bar's
-    // window, so the glass cannot be drawn for it; its acrylic becomes the dark translucent panel colour (corners are its own), its words
-    // white, its button left as it is (light, with dark words).
-    media::Brush tipBrushHolder{nullptr};
+    void ClearUnderlay(Pair const& pair) {
+        std::vector<xaml::FrameworkElement> targets;
+        auto node = media::VisualTreeHelper::GetParent(pair.outer);
+        auto root = pair.outer.XamlRoot();
+        for (unsigned depth = 0; node && depth < 12; ++depth, node = media::VisualTreeHelper::GetParent(node)) {
+            auto element = node.try_as<xaml::FrameworkElement>();
+            if (!element || element.XamlRoot() != root) break;
+            if (element == pair.inner) continue;
+            auto brush = ydesk::pinyin::BackgroundPair::BackgroundOf(element);
+            auto solid = brush.try_as<media::SolidColorBrush>();
+            bool painted = (solid && solid.Color().A) || brush.try_as<media::AcrylicBrush>();
+            bool held = std::ranges::any_of(underlayNodes, [&](auto const& ref) { return ref.get() == element; });
+            if (painted || held) targets.push_back(element);
+        }
+        if (underlay.Applied(targets) && targets.size() == underlayNodes.size()) return;
+        underlay.Stop();
+        underlayNodes.clear();
+        if (underlay.Start(targets)) {
+            for (auto const& target : targets) underlayNodes.push_back(winrt::make_weak(target));
+            ydesk::Log(L"Input glass: removed paint from %zu outer XAML layer(s)", targets.size());
+        }
+    }
+
     media::Animation::Storyboard tipTail{nullptr};  // the tip's small triangle (TailPolygon) takes the same colour
     winrt::weak_ref<xaml::DependencyObject> tipTailNode;
     ydesk::pinyin::BackgroundPair tipBackgrounds;
-    winrt::weak_ref<xaml::FrameworkElement> tipRoot;
+    winrt::weak_ref<controls::Grid> tipRoot;
+    ydesk::pinyin::InHostGlass tipLayer{false, false};
 
-    void StyleTip() {
-        xaml::FrameworkElement root{nullptr}, container{nullptr};
+    std::pair<controls::Grid, xaml::FrameworkElement> FindTip() {
+        controls::Grid root{nullptr};
+        xaml::FrameworkElement container{nullptr};
         for (auto const& weak : roots) {
             auto view = weak.get();
             if (!view) continue;
@@ -396,18 +443,29 @@ struct Session {
             }
             if (root) break;
         }
-        if (!root) {
-            if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
+        return {root, container};
+    }
+
+    void ClearTip() {
+        tipBackgrounds.Stop();
         if (tipTail) { try { tipTail.Stop(); } catch (...) {} tipTail = nullptr; tipTailNode = {}; }
-            if (tipTail) { try { tipTail.Stop(); } catch (...) {} tipTail = nullptr; tipTailNode = {}; }
-            return;
-        }
-        if (tipBackgrounds.Active() && (tipRoot.get() != root || !tipBackgrounds.Applied({root}))) tipBackgrounds.Stop();
+        tipLayer.Detach();
+        tipRoot = {};
+    }
+
+    void StyleTip(controls::Grid const& root, xaml::FrameworkElement const& container, RECT screen, float scale, HWND frame) {
+        if (tipRoot.get() != root) ClearTip();
+        auto material = ydesk::pinyin::InHostGlass::FallbackColour(false);
+        bool ready = !IsRectEmpty(&screen) && tipLayer.Draw(root, screen, screen, scale, frame);
+        auto fill = ready ? winrt::Windows::UI::Color{} : material;
         if (!tipBackgrounds.Active()) {
-            if (tipBackgrounds.Start({root}, winrt::Windows::UI::Color{0xB4, 0x7C, 0x7C, 0x7C})) tipRoot = winrt::make_weak(root);
-        }
+            if (tipBackgrounds.Start({root}, fill, root,
+                                     ydesk::PanelRadius(root.ActualWidth(), root.ActualHeight()))) {
+                tipRoot = winrt::make_weak(root);
+            }
+        } else tipBackgrounds.SetColour(fill);
         // The triangle under the tip: a Polygon named TailPolygon, filled white by the template; its Fill is taken over by an animation.
-        {
+        if (!tipTail) {
             xaml::DependencyObject tail{nullptr};
             std::vector<xaml::DependencyObject> pending{container ? container : root};
             for (unsigned budget = 80; budget && !pending.empty() && !tail; --budget) {
@@ -422,7 +480,7 @@ struct Session {
                     media::Animation::ObjectAnimationUsingKeyFrames track;
                     media::Animation::DiscreteObjectKeyFrame key;
                     key.KeyTime(media::Animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(0)));
-                    key.Value(media::SolidColorBrush(winrt::Windows::UI::Color{0xB4, 0x7C, 0x7C, 0x7C}));
+                    key.Value(media::SolidColorBrush(material));
                     track.KeyFrames().Append(key);
                     media::Animation::Storyboard::SetTarget(track, tail);
                     media::Animation::Storyboard::SetTargetProperty(track, L"Fill");
@@ -512,8 +570,17 @@ struct Session {
     }
 
     void Restore() {
-        UnstyleFrame();
-        if (tipBackgrounds.Active()) { tipBackgrounds.Stop(); tipRoot = {}; }
+        ClearTip();
+        underlay.Stop();
+        underlayNodes.clear();
+        viewOutline.Apply(nullptr);
+        frameOutline.Apply(nullptr);
+        if (candidate) {
+            for (auto property : {protocol::kPinyinExpressiveFrameView, protocol::kPinyinDictationFrameView}) {
+                if (protocol::Value(receiver, property) == reinterpret_cast<UINT_PTR>(candidate))
+                    RemovePropW(receiver, property);
+            }
+        }
         if (backgrounds.Active() || !whitened.empty()) ydesk::Log(L"Input glass: native look restored");
         if (backgrounds.Active()) RemovePropW(candidate, protocol::kPinyinApplied);
         backgrounds.Stop();
@@ -524,8 +591,14 @@ struct Session {
     void Clear() {
         if (published.sequence) protocol::Clear(candidate, true);
         published = {};
+        if (candidateBackdrop) {
+            candidateBackdrop->reveal.Reset();
+            if (auto inner = savedInner.get(); inner && candidateBackdrop->inner.get() == inner)
+                candidateBackdrop->brushes.SetColour(ydesk::pinyin::InHostGlass::CandidateBaseColour());
+        }
         Restore();
         savedInner = {};
+        savedOuter = {};
         geometryValidAt = 0;
         if (layer && layer->Attached()) layer->Detach();
         if (layer) layer->Withdraw();
@@ -545,10 +618,17 @@ struct Session {
         return {};
     }
 
+    bool PrepareCandidate(Pair const& pair, bool hasGlass) {
+        if (!candidateBackdrop) candidateBackdrop = std::make_shared<CandidateBackdrop>();
+        if (!candidateBackdrop->Prepare(pair)) return false;
+        candidateBackdrop->brushes.SetColour(hasGlass ? winrt::Windows::UI::Color{} : ydesk::pinyin::InHostGlass::CandidateBaseColour());
+        return true;
+    }
+
     void RenderLease() {
         auto frame = protocol::PinyinFrame(candidate, GetCurrentProcessId());
         RECT client{};
-        if (!frame || !ScreenVisible(frame) || !ScreenVisible(candidate) || !protocol::PinyinClientBounds(candidate, client)) {
+        if (!frame) {
             Clear();
             return;
         }
@@ -556,29 +636,48 @@ struct Session {
 
         auto now = GetTickCount64();
         auto pair = MaterialNodes();
+        if (pair.dictation && !ydesk::NativeVoiceGlassEnabled(receiver)) {
+            if (published.sequence) Clear();
+            return;
+        }
+        bool visible = ScreenVisible(frame) && ScreenVisible(candidate);
+        bool candidatePanel = renderInside && pair.outer && !pair.expressive && !pair.dictation;
+        bool sameNodes = pair.inner && savedInner.get() == pair.inner && savedOuter.get() == pair.outer;
+        if (candidatePanel && PrepareCandidate(pair, visible && sameNodes && layer && layer->Attached())) {
+            if (visible) candidateBackdrop->reveal.Hold(pair.outer, now);
+            else if (published.sequence) candidateBackdrop->reveal.Reset();
+        }
+        if (!visible || !protocol::PinyinClientBounds(candidate, client)) {
+            if (candidatePanel) {
+                if (layer && layer->Attached()) { layer->Detach(); layer->Withdraw(); }
+                if (published.sequence) protocol::Clear(candidate, true);
+                published = {};
+                readyAt = 0;
+            } else Clear();
+            return;
+        }
         if (!pair.outer && now >= nextInspection) {
             nextInspection = now + 1000;
             for (auto const& weak : roots) if (auto root = weak.get()) InspectInputPanel(root);
         }
-        bool sameNodes = pair.inner && savedInner.get() == pair.inner;
         protocol::Layout layout;
         layout.surface = protocol::Surface::PinyinCandidate;
         layout.size = {client.right - client.left, client.bottom - client.top};
         RECT inside{};
-        if (!pair.outer || !Bounds(pair.outer, layout.size, layout.cards[0]) || !Bounds(pair.inner, layout.size, inside) ||
-            inside.left < layout.cards[0].left || inside.top < layout.cards[0].top ||
-            inside.right > layout.cards[0].right || inside.bottom > layout.cards[0].bottom) {
+        if (!pair.outer || !Bounds(pair.outer, layout.size, layout.cards[0], pair.dictation) || !Bounds(pair.inner, layout.size, inside, pair.dictation) ||
+            (!pair.dictation && (inside.left < layout.cards[0].left || inside.top < layout.cards[0].top ||
+             inside.right > layout.cards[0].right || inside.bottom > layout.cards[0].bottom))) {
             // HWND and XAML update separately during a resize. The existing
             // glass is inside the same clipped native view for this brief gap.
-            if (renderInside && sameNodes && backgrounds.Active() && geometryValidAt &&
-                now - geometryValidAt <= 65) return;
-            Clear();
+            if (renderInside && backgrounds.Active() && geometryValidAt &&
+                (sameNodes || !pair.outer) && now - geometryValidAt <= 220) return;
+            if (!candidatePanel) Clear();
             return;
         }
         layout.count = 1;
         if (!sameNodes || !EqualRect(&screen, &client) || !protocol::SameGeometry(layout, published)) {
             if (!renderInside) Clear();
-            else if (!sameNodes) {
+            else if (!sameNodes && !candidatePanel) {
                 // The panel made its nodes anew (every few keystrokes): the glass moves to them at once, the native backgrounds are cleared on
                 // them in the same moment, and nothing of the old look is put back in between (that was the flicker while typing).
                 backgrounds.Stop();
@@ -588,17 +687,19 @@ struct Session {
             }
             static thread_local UINT_PTR sequence = GetTickCount64();
             layout.sequence = ++sequence;
-            if (!protocol::Publish(candidate, layout, true)) {
+            if (!protocol::Publish(candidate, layout, true) && !renderInside) {
                 Clear();
                 return;
             }
             published = layout;
             screen = client;
             savedInner = winrt::make_weak(pair.inner);
+            savedOuter = winrt::make_weak(pair.outer);
             if (!renderInside) return;
         }
         geometryValidAt = now;
         bool ready = false;
+        double radius = ydesk::PanelRadius(pair.outer.ActualWidth(), pair.outer.ActualHeight());
         if (renderInside) {
             ConfigureLog();
             if (!layer) layer = std::make_unique<ydesk::pinyin::InHostGlass>();
@@ -606,14 +707,29 @@ struct Session {
             OffsetRect(&outer, client.left, client.top);
             OffsetRect(&inside, client.left, client.top);
             auto parent = pair.expressive ? pair.outer.as<controls::Grid>() : pair.inner;
-            // The one YDesk corner (Start, the menus and the status panels are 30 dips): a tall panel takes 30; the candidate bar, 37 dips
-            // high, the most a bar can show of it without turning into a pill (16). In between, in proportion to the height.
-            float heightDips = static_cast<float>(outer.bottom - outer.top) / static_cast<float>(pair.inner.XamlRoot().RasterizationScale());
-            float radius = std::clamp(heightDips * 0.43f, 16.0f, 30.0f);
-            bool instant = readyAt && now - readyAt < 400;
+            auto [tip, container] = pair.dictation ? FindTip() : std::pair<controls::Grid, xaml::FrameworkElement>{nullptr, nullptr};
+            RECT tipBounds{};
+            bool hasTip = tip && Bounds(tip, layout.size, tipBounds, true);
+            if (hasTip) OffsetRect(&tipBounds, client.left, client.top);
             ready = layer->Draw(parent, outer, pair.expressive ? outer : inside,
-                                static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, radius, instant);
-            if (ready) { Whiten(pair); StyleFrame(frame); }
+                                static_cast<float>(pair.inner.XamlRoot().RasterizationScale()), frame, hasTip ? &tipBounds : nullptr,
+                                candidatePanel, pair.expressive);
+            if (ready) {
+                frameOutline.Apply(frame);
+                viewOutline.Apply(candidate != frame ? candidate : nullptr);
+                if (pair.expressive || pair.dictation) {
+                    ClearUnderlay(pair);
+                    auto property = pair.dictation ? protocol::kPinyinDictationFrameView : protocol::kPinyinExpressiveFrameView;
+                    protocol::Put(receiver, property, reinterpret_cast<UINT_PTR>(candidate));
+                }
+                if (candidatePanel) {
+                    PrepareCandidate(pair, true);
+                    if (layer->HasLiveFrame()) candidateBackdrop->reveal.Show();
+                }
+                Whiten(pair);
+                if (tip) StyleTip(tip, container, hasTip ? tipBounds : RECT{}, static_cast<float>(tip.XamlRoot().RasterizationScale()), frame);
+                else ClearTip();
+            }
         } else {
             ready = protocol::Presented(receiver, candidate, published.sequence, true);
         }
@@ -624,20 +740,26 @@ struct Session {
             readyAt = 0;
             return;
         }
+        if (candidatePanel) {
+            if (candidateBackdrop && candidateBackdrop->brushes.Applied(Targets(pair)) &&
+                protocol::Value(candidate, protocol::kPinyinApplied) != published.sequence)
+                protocol::Put(candidate, protocol::kPinyinApplied, published.sequence);
+            return;
+        }
         if (failedSequence == published.sequence) return;
         if (!backgrounds.Active()) {
-            if (backgrounds.Start(Targets(pair))) applyingAt = now;
+            if (backgrounds.Start(Targets(pair), {}, renderInside ? pair.outer : nullptr, radius)) applyingAt = now;
             else failedSequence = published.sequence;
         } else {
             if (backgrounds.Applied(Targets(pair))) {
                 if (protocol::Value(candidate, protocol::kPinyinApplied) != published.sequence &&
                     protocol::Put(candidate, protocol::kPinyinApplied, published.sequence))
                     ydesk::Log(L"Input glass: backgrounds handed off for %ls",
-                               pair.expressive ? L"expressive panel" : L"candidate panel");
+                               pair.dictation ? L"voice typing" : pair.expressive ? L"expressive panel" : L"candidate panel");
             } else if (now - applyingAt >= 70) {
                 // Cleared again in place (the panel put a brush back): not restored, so the native look never shows.
                 backgrounds.Stop();
-                if (backgrounds.Start(Targets(pair))) applyingAt = now;
+                if (backgrounds.Start(Targets(pair), {}, renderInside ? pair.outer : nullptr, radius)) applyingAt = now;
                 else { Restore(); failedSequence = published.sequence; readyAt = 0; }
             }
         }
@@ -646,8 +768,11 @@ struct Session {
 
 struct ViewSearch {
     std::weak_ptr<Session> session;
+    std::shared_ptr<CandidateBackdrop> candidateBackdrop = std::make_shared<CandidateBackdrop>();
     std::vector<winrt::weak_ref<xaml::UIElement>> roots;
+    winrt::weak_ref<xaml::UIElement> latest;
     bool tracking = false;
+    bool bindQueued = false;
     ULONGLONG nextInspection = 0;
 };
 
@@ -707,8 +832,7 @@ public:
             !GetClassNameW(next->receiver, cls, ARRAYSIZE(cls)) || wcscmp(cls, protocol::kPinyinReceiverClass)) return E_ACCESSDENIED;
         // The glass shader is compiled once per process, about a second: done now, off the view threads, so that the first panel made later
         // (Win+H, on its first use) is not left waiting for it.
-        static std::once_flag warmed;
-        std::call_once(warmed, [] { std::thread([] { try { (void)ydesk::GlassFieldShader(); } catch (...) {} }).detach(); });
+        ydesk::pinyin::WarmFieldShader();
         ConfigureLog();
         {
             std::lock_guard lock(m_mutex);
@@ -764,12 +888,40 @@ public:
         winrt::Windows::Foundation::IInspectable projected{nullptr};
         winrt::copy_from_abi(projected, value.get());
         auto view = projected.try_as<xaml::FrameworkElement>();
+        if (!thread && session->renderInside && view && session->ReceiverAlive()) {
+            // A cold candidate page can render before its background grid is
+            // discovered. Hold that exact page while its template is assembled.
+            if (std::wstring_view(winrt::get_class_name(view)) ==
+                L"WindowsInternal.ComposableShell.Experiences.TextInputUndocked.InputApp.CandidateControlPage") {
+                SearchForThread(session)->candidateBackdrop->reveal.Hold(view, GetTickCount64());
+            }
+            // The grid can be reported before its parent template is attached. Check
+            // again when its descendants are reported in the same creation pass.
+            xaml::DependencyObject node = view;
+            for (unsigned depth = 0; node && depth < 8; ++depth, node = media::VisualTreeHelper::GetParent(node)) {
+                auto grid = node.try_as<controls::Grid>();
+                if (!grid || grid.Name() != L"CandidateWindowThemeBackgroundFrame") continue;
+                if (auto pair = Match(grid, true); pair.outer) PrimeCandidate(SearchForThread(session), pair);
+                break;
+            }
+        }
         auto xamlRoot = view ? view.XamlRoot() : nullptr;
         auto content = xamlRoot ? xamlRoot.Content() : nullptr;
         if (!content) content = projected.try_as<xaml::UIElement>();
         if (!content) return S_OK;
         if (!thread) {
             ObserveView(session, content);
+            auto search = SearchForThread(session);
+            search->latest = winrt::make_weak(content);
+            if (!search->bindQueued && (session->renderInside || Hook().session.expired())) {
+                search->bindQueued = true;
+                content.Dispatcher().RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [search] {
+                    search->bindQueued = false;
+                    if (auto session = search->session.lock(); session && session->running && session->ReceiverAlive()) {
+                        try { BindCandidate(session, search); } catch (...) {}
+                    }
+                });
+            }
             return S_OK;
         }
         for (auto const& root : session->roots)
@@ -828,14 +980,31 @@ private:
                     if (now >= search->nextInspection) {
                         search->nextInspection = now + 1000;
                         auto window = xaml::Window::Current();
+                        if (session->renderInside && !search->candidateBackdrop->brushes.Active()) {
+                            unsigned budget = 320;
+                            for (auto const& weak : search->roots) {
+                                if (auto root = weak.get()) {
+                                    if (auto pair = FindInView(root, budget, true); pair.outer) {
+                                        PrimeCandidate(search, pair);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if (window && window.Visible()) {
                             for (auto const& weak : search->roots) if (auto root = weak.get()) InspectInputPanel(root);
                         }
                     }
-                    stop = BindCandidate(session, search->roots);
+                    stop = BindCandidate(session, search);
                 }
             } catch (...) {}
             if (!stop) return;
+            if (!session || !session->ReceiverAlive()) {
+                try {
+                    search->candidateBackdrop->reveal.Reset();
+                    search->candidateBackdrop->brushes.Stop();
+                } catch (...) {}
+            }
             search->tracking = false;
             if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) {
                 timer.Stop();
@@ -845,26 +1014,43 @@ private:
         timer.Start();
     }
 
-    static bool BindCandidate(std::shared_ptr<Session> const& session,
-                              std::vector<winrt::weak_ref<xaml::UIElement>> const& roots) {
+    static void PrimeCandidate(std::shared_ptr<ViewSearch> const& search, Pair const& pair) {
+        auto& primer = *search->candidateBackdrop;
+        if (pair.expressive || pair.dictation) return;
+        bool newPlate = !primer.brushes.Active() || primer.inner.get() != pair.inner;
+        if (primer.Prepare(pair) && newPlate) {
+            primer.reveal.Hold(pair.outer, GetTickCount64());
+            ydesk::Log(L"Input glass: prepared candidate backdrop before window binding");
+        }
+    }
+
+    static bool BindCandidate(std::shared_ptr<Session> const& session, std::shared_ptr<ViewSearch> const& search) {
         unsigned budget = 480;
         Pair pair;
-        for (auto const& weak : roots) {
-            if (auto root = weak.get()) pair = FindInView(root, budget);
-            if (pair.outer) break;
+        auto content = search->latest.get();
+        if (content) pair = FindInView(content, budget);
+        if (!pair.outer) {
+            for (auto const& weak : search->roots) {
+                auto root = weak.get();
+                if (!root || root == content) continue;
+                pair = FindInView(root, budget);
+                if (pair.outer) { content = root; break; }
+            }
         }
         if (!pair.outer) return false;
+        if (session->renderInside) PrimeCandidate(search, pair);
         auto candidate = CoreWindowHandle();
         if (!candidate) {
             if (!session->reportedMissingFrame.exchange(true))
                 ydesk::Log(L"Pinyin host: found candidate brushes without a framed CoreWindow yet");
             return false;
         }
-        if (!ScreenVisible(candidate)) return false;
+        if (!ScreenVisible(candidate) && (!session->renderInside || pair.expressive || pair.dictation)) return false;
         auto thread = GetCurrentThreadId();
         std::lock_guard lock(candidateMutex);
-        if (GetWindowThreadProcessId(candidate, nullptr) != thread ||
-            IsWindow(reinterpret_cast<HWND>(GetPropW(candidate, kInputGlassOwner)))) return false;
+        if (GetWindowThreadProcessId(candidate, nullptr) != thread) return false;
+        auto owner = reinterpret_cast<HWND>(GetPropW(candidate, kInputGlassOwner));
+        if (IsWindow(owner)) return owner == session->receiver;
         if (!SetPropW(candidate, kInputGlassOwner, session->receiver)) return false;
         auto active = std::make_shared<Session>();
         active->candidate = candidate;
@@ -872,12 +1058,15 @@ private:
         active->receiver = session->receiver;
         active->receiverPid = session->receiverPid;
         active->renderInside = session->renderInside;
-        active->roots = roots;
-        if (!pair.expressive) {
+        active->candidateBackdrop = search->candidateBackdrop;
+        active->roots = {winrt::make_weak(content)};
+        if (!pair.expressive && !pair.dictation) {
             protocol::Put(session->receiver, protocol::kPinyinCandidateOwner, reinterpret_cast<UINT_PTR>(candidate));
         }
-        ydesk::Log(L"Input glass: identified %ls %p", pair.expressive ? L"expressive panel" : L"candidate panel", candidate);
+        ydesk::Log(L"Input glass: identified %ls %p on thread %lu", pair.dictation ? L"voice typing" :
+                   pair.expressive ? L"expressive panel" : L"candidate panel", candidate, thread);
         StartRenderTimer(active, session);
+        try { active->RenderLease(); } catch (...) {}
         return true;
     }
 
@@ -904,6 +1093,7 @@ private:
             try {
                 if (stopped) {
                     session->Clear();
+                    if (!session->ReceiverAlive() && session->candidateBackdrop) session->candidateBackdrop->brushes.Stop();
                     session->layer.reset();
                     if (GetPropW(session->candidate, kInputGlassOwner) == session->receiver)
                         RemovePropW(session->candidate, kInputGlassOwner);

@@ -21,8 +21,22 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace ydesk {
+
+inline constexpr wchar_t kMaximizeCoverProperty[] = L"YDesk.MaximizedCoversBars";
+inline constexpr wchar_t kStripOwnerProperty[] = L"YDesk.StripOwner";
+inline constexpr UINT kStripRefreshMessage = WM_APP + 4;
+
+inline void RefreshStripReservation() {
+    for (HWND strip = FindWindowW(L"YDeskStatusStrip", nullptr); strip;
+         strip = FindWindowExW(nullptr, strip, L"YDeskStatusStrip", nullptr)) {
+        if (HandleToULong(GetPropW(strip, kStripOwnerProperty)) != GetCurrentProcessId()) continue;
+        PostMessageW(strip, kStripRefreshMessage, 0, 0);
+        return;
+    }
+}
 
 class StripReserver {
     friend struct StripReservationTest;
@@ -47,7 +61,21 @@ public:
 
     bool Registered() const { return m_registered; }
     bool Alive() const { return m_window && IsWindow(m_window); }
+    HWND Window() const { return m_window; }
     void Notify(HWND to) { m_notify = to; }
+
+    // Called on the helper's message thread. Keep the last requested geometry
+    // so it can be reinstated when the selected application leaves the front.
+    void Suspend(bool suspended) {
+        if (std::exchange(m_suspended, suspended) == suspended) return;
+        if (!suspended) { Set(false); return; }
+        APPBARDATA abd{sizeof(abd)};
+        abd.hWnd = m_window;
+        if (m_registered) SHAppBarMessage(ABM_REMOVE, &abd);
+        m_registered = false;
+        m_set = {};
+        m_misses = 0;
+    }
 
     // The strip wanted (screen pixels, along the top edge). Cheap: only a change is passed on to Windows.
     void Reserve(RECT const& want) {
@@ -130,6 +158,7 @@ private:
     }
 
     void Set(bool again) {
+        if (m_suspended) return;
         RECT want;
         {
             std::lock_guard lock(m_lock);
@@ -170,6 +199,7 @@ private:
 
     // The work area of the strip's screen should start at or below the strip.
     void Check() {
+        if (m_suspended) return;
         if (!m_registered) { Set(true); return; }
         if (m_set.bottom <= m_set.top) { Set(true); return; }
         RECT want;
@@ -209,6 +239,7 @@ private:
     std::atomic<bool> m_registered = false;
     int m_misses = 0;
     bool m_loggedSet = false;
+    bool m_suspended = false;
 };
 
 // `ydesk.exe --strip <pid>`: holds the strip under the bar window of class `barClass` in process `pid`.
@@ -219,6 +250,7 @@ inline int RunStripHelper(DWORD parent, wchar_t const* barClass, UINT message) {
     // while calling Explorer: synchronous shell broadcasts need that thread
     // to continue dispatching messages during appbar negotiation.
     StripReserver strip(nullptr, message, ABE_TOP, false);
+    if (strip.Alive()) SetPropW(strip.Window(), kStripOwnerProperty, ULongToHandle(parent));
     std::unique_ptr<StripReserver> dockStrip;
     bool loggedTop = false;
     Log(L"Status bar: strip helper started (%ls)", strip.Registered() ? L"registered" : L"refused");
@@ -227,7 +259,10 @@ inline int RunStripHelper(DWORD parent, wchar_t const* barClass, UINT message) {
     while (WaitForSingleObject(owner, 0) == WAIT_TIMEOUT && strip.Alive()) {
         MsgWaitForMultipleObjectsEx(1, &owner, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         MSG pending{};
-        while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&pending);
+        while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+            if (pending.hwnd == strip.Window() && pending.message == kStripRefreshMessage) nextSample = 0;
+            else DispatchMessageW(&pending);
+        }
         if (GetTickCount64() < nextSample) continue;
         nextSample = GetTickCount64() + 500;
         HWND bar = nullptr;
@@ -242,17 +277,20 @@ inline int RunStripHelper(DWORD parent, wchar_t const* barClass, UINT message) {
         }
         missing = 0;
         strip.Notify(bar);
+        HWND dock = FindWindowW(L"YDeskDock", nullptr);
+        DWORD dockPid = 0;
+        if (dock) GetWindowThreadProcessId(dock, &dockPid);
+        bool suspended = dockPid == parent && GetPropW(dock, kMaximizeCoverProperty);
+        strip.Suspend(suspended);
         RECT r{};
         if (GetWindowRect(bar, &r) && r.bottom > r.top) {
             if (!loggedTop) { Log(L"Top strip request [%ld,%ld-%ld,%ld], target %p",r.left,r.top,r.right,r.bottom,bar); loggedTop=true; }
             strip.Reserve(r);
         }
-        HWND dock = FindWindowW(L"YDeskDock", nullptr);
-        DWORD dockPid = 0;
-        if (dock) GetWindowThreadProcessId(dock, &dockPid);
         LONG height = dockPid == parent ? static_cast<LONG>(reinterpret_cast<INT_PTR>(GetPropW(dock, L"YDesk.DockReserveHeight"))) : 0;
         if (height > 0) {
             if (!dockStrip) dockStrip = std::make_unique<StripReserver>(dock, RegisterWindowMessageW(L"YDeskAppBar"), ABE_BOTTOM, false);
+            dockStrip->Suspend(suspended);
             MONITORINFO mi{sizeof(mi)};
             if (GetMonitorInfoW(MonitorFromWindow(dock, MONITOR_DEFAULTTOPRIMARY), &mi)) {
                 RECT bottom{mi.rcMonitor.left, mi.rcMonitor.bottom - height, mi.rcMonitor.right, mi.rcMonitor.bottom};

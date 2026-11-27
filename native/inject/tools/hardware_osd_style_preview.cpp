@@ -29,6 +29,9 @@ bool XamlAvailable(DWORD pid) {
         if (name.starts_with(L"windows-11-taskbar-styler_") ||
             !_wcsicmp(entry.szModule, L"ydesk-shell-glass-tap.dll") ||
             !_wcsicmp(entry.szModule, L"ydesk-shell-panels-tap.dll") ||
+            !_wcsicmp(entry.szModule, L"ydesk-hardware-indicators.dll") ||
+            !_wcsicmp(entry.szModule, L"ydesk-hardware-osd.dll") ||
+            !_wcsicmp(entry.szModule, L"ydesk-hardware-osd-glass.dll") ||
             !_wcsicmp(entry.szModule, L"ydxaml-tap.dll")) {
             wprintf(L"Explorer already has a XAML diagnostics consumer: %ls\n", entry.szModule);
             conflict = true;

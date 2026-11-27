@@ -1,8 +1,11 @@
 # Builds YDesk Settings: ydesk-settings.exe (native/ydesk/src/settings_main.cpp), the app that controls all of YDesk,
 # into .local\ydesk beside ydesk.exe, with its manifest and its icon (scripts\Native\Set-ExeIcon.ps1).
+param([string]$OutputDirectory = '.local/ydesk')
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$out = Join-Path $root '.local\ydesk\ydesk-settings.exe'
+$dir = [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory))
+if (!$dir.StartsWith((Join-Path $root '.local\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'YDesk build output must be within .local' }
+$out = Join-Path $dir 'ydesk-settings.exe'
 $running = Get-Process ydesk-settings -ErrorAction SilentlyContinue | Where-Object Path -eq $out
 if ($running) { throw "YDesk Settings is running (PID $($running.Id -join ',')). Close it first." }
 & (Join-Path $PSScriptRoot 'Build-NativeExe.ps1') -Source (Join-Path $root 'native\ydesk\src\settings_main.cpp') -Output $out `

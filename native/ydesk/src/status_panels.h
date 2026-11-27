@@ -510,7 +510,7 @@ protected:
     // After Build: its hits become the page's.
     void Commit() { m_hits = std::move(m_building), m_building.clear(); }
 
-    static constexpr float kRadius = 30, kMargin = 26;
+    static constexpr float kRadius = kPanelRadius, kMargin = 26;
     static constexpr UINT kCloseMessage = WM_APP + 50, kRedrawMessage = WM_APP + 51;
     static constexpr UINT_PTR kHideTimer = 1;
 

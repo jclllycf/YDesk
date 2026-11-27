@@ -11,6 +11,39 @@ inline std::wstring WindowAppKey(AppEntry const& app) {
         L"exe|" + Lower(app.targetPath.empty() ? app.launchPath : app.targetPath);
 }
 
+class AppMaximizePreferences {
+public:
+    explicit AppMaximizePreferences(std::filesystem::path path = YDeskDataDir() / L"app-maximize.tsv")
+        : m_path(std::move(path)) {
+        std::ifstream file(m_path);
+        std::string key;
+        while (file >> std::quoted(key)) if (!key.empty()) m_cover.insert(Wide(key));
+    }
+
+    bool Empty() const { return m_cover.empty(); }
+    bool CoversBars(std::wstring const& key) const { return m_cover.contains(key); }
+
+    bool Set(std::wstring const& key, bool cover) {
+        if (CoversBars(key) == cover) return true;
+        auto updated = m_cover;
+        if (cover) updated.insert(key);
+        else updated.erase(key);
+        auto temp = m_path;
+        temp += L".tmp";
+        std::ofstream file(temp, std::ios::trunc);
+        if (!file) return false;
+        for (auto const& item : updated) file << std::quoted(Utf8(item)) << '\n';
+        file.close();
+        if (!file || !MoveFileExW(temp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+        m_cover.swap(updated);
+        return true;
+    }
+
+private:
+    std::filesystem::path m_path;
+    std::set<std::wstring> m_cover;
+};
+
 struct WindowIdentity {
     HWND hwnd = nullptr;
     DWORD pid = 0;
@@ -34,7 +67,16 @@ public:
         if(order.empty()) return {};
         HWND root=foreground?GetAncestor(foreground,GA_ROOTOWNER):nullptr;
         auto front=std::find_if(order.begin(),order.end(),[&](auto const& id){return !IsIconic(id.hwnd) && (id.hwnd==foreground||id.hwnd==root);});
-        if(front==order.end()) return {ActivationWindow(order.front().hwnd),{}};
+        if(front==order.end()) {
+            auto target = order.begin();
+            if (std::ranges::all_of(order, [](auto const& id) { return IsIconic(id.hwnd); })) {
+                auto primary = std::ranges::find_if(order, [](auto const& id) {
+                    return (GetWindowLongPtrW(id.hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW) != 0;
+                });
+                if (primary != order.end()) target = primary;
+            }
+            return {ActivationWindow(target->hwnd), {}};
+        }
         if(std::next(front)!=order.end()) return {ActivationWindow(std::next(front)->hwnd),{}};
         Choice result;
         for(auto const& id:order) result.minimize.push_back(id.hwnd);

@@ -1,5 +1,4 @@
-# Builds a standalone native C++ executable with the LLVM-mingw toolchain that
-# ships with the local Windhawk install (no system-wide tools are installed).
+# Builds a standalone native C++ executable with YDesk's LLVM-mingw toolchain.
 # libc++/libunwind are linked statically so the exe has no extra runtime DLLs.
 param(
     [Parameter(Mandatory)][string]$Source,
@@ -7,13 +6,11 @@ param(
     [string[]]$Libraries = @('ole32', 'oleaut32', 'runtimeobject', 'dwmapi', 'user32', 'gdi32', 'shell32', 'coremessaging'),
     # The LLVM-mingw toolchain: -CompilerRoot, else $env:YDESK_LLVM_MINGW, else the project's own
     # copy in .tools\llvm-mingw (an llvm-mingw release; clang 20.1.x is what the code is built
-    # and tested with; .tools is not in Git), else, as a last resort only, the copy that ships
-    # with a local Windhawk install. YDesk never needs Windhawk to build or to run.
+    # and tested with; .tools is not in Git).
     [string]$CompilerRoot = $(
         $own = Join-Path $PSScriptRoot '..\..\.tools\llvm-mingw'
         if ($env:YDESK_LLVM_MINGW) { $env:YDESK_LLVM_MINGW }
-        elseif (Test-Path (Join-Path $own 'bin\clang++.exe')) { [IO.Path]::GetFullPath($own) }
-        else { 'C:\Program Files\Windhawk\Compiler' }),
+        else { [IO.Path]::GetFullPath($own) }),
     [switch]$Console
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +26,10 @@ $arguments = @(
     '-municode', $Source, '-o', $Output, '-static'
 ) + ($Libraries | ForEach-Object { "-l$_" })
 if (-not $Console) { $arguments += '-mwindows' }
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 & $clang @arguments 2>&1 | Out-Host
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Output)) { throw "Build failed: $Source" }
+$code = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($code -ne 0 -or -not (Test-Path -LiteralPath $Output)) { throw "Build failed: $Source" }
 "Built $Output ($([math]::Round((Get-Item $Output).Length / 1KB)) KB) sha256=$((Get-FileHash $Output -Algorithm SHA256).Hash)"

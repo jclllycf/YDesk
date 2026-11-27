@@ -54,7 +54,8 @@ struct GlassFieldConstants {
     float shade[4] = {};   // separation strength, its distance in, its width, highlight hue share
     float shadow[4] = {};  // offset down, sigma, opacity, spread
     float misc[4] = {};    // view (0 glass, 1 transmission, 2 light, 3 lens map), edge antialias width, slope at the rim, output pad
-    float origin[4] = {};  // sub-pixel origin of the shape in the effect's pixels (x, y), light rim width (0: the lens band), 0
+    float origin[4] = {};  // sub-pixel origin (x, y), light rim width (0: the lens band), live transparent body
+    float highlight[4] = {}; // transmission knee and slope above it (0 knee disables)
 };
 
 inline char const kGlassFieldHlsl[] = R"HLSL(
@@ -73,6 +74,7 @@ cbuffer constants : register(b0) {
     float4 shadow;
     float4 misc;
     float4 origin;
+    float4 highlight;
 };
 
 float sdRound(float2 p, float2 h, float r) {
@@ -133,6 +135,11 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     T = max(lerp(float3(luma, luma, luma), T, optics.z), 0.0);
     T = tone.x + (tone.y - tone.x) * T;
     T *= 1.0 - optics.w;
+    if (highlight.x > 0.0) {
+        float peak = max(T.r, max(T.g, T.b));
+        float rolled = highlight.x + (peak - highlight.x) * highlight.y;
+        if (peak > highlight.x) T *= rolled / peak;
+    }
     float3 lensOnly = T;
 
     // One surface, steepest at the rim and flat past the band.
@@ -151,6 +158,14 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     float away = saturate(0.30 + 0.70 * saturate(-facing) + 0.25 * saturate(n.y));
     float sx = (dist - shade.y) / max(shade.z, 0.3);
     float sep = shade.x * exp(-sx * sx) * away;
+    if (origin.w > 0.5) {
+        // Leave the original desktop visible through the centre. The same
+        // field normal gives the rim its highlight and inner separation.
+        float highlight = saturate(R * 1.4) * cover;
+        float separation = saturate(sep * 2.15) * cover;
+        float alpha = highlight + (1.0 - highlight) * separation;
+        return float4(highlight, highlight, highlight, alpha + (1.0 - alpha) * shadowA);
+    }
     T *= 1.0 - sep;
 
     // Highlights take a little of the colour beneath (its hue, not clipped to white).
@@ -304,12 +319,11 @@ private:
 // Registers the effect with YDesk's Direct2D factory (once). False if the
 // shader or the registration fails: callers keep the classic engine.
 inline bool RegisterGlassField(ID2D1Factory1* factory) {
-    static ID2D1Factory1* registered = nullptr;
-    static bool ok = false;
     if (!factory) return false;
-    if (registered == factory) return ok;
-    registered = factory;
-    ok = false;
+    // The effect belongs to the live factory. A replacement factory can
+    // reuse the address of a destroyed one, including across input views.
+    winrt::com_ptr<ID2D1Properties> properties;
+    if (SUCCEEDED(factory->GetEffectProperties(CLSID_YGlassField, properties.put()))) return true;
     if (GlassFieldShader().empty()) return false;
     static wchar_t const kXml[] =
         L"<?xml version='1.0'?>"
@@ -327,7 +341,6 @@ inline bool RegisterGlassField(ID2D1Factory1* factory) {
         Log(L"Glass field: effect registration failed %08X", static_cast<unsigned>(hr));
         return false;
     }
-    ok = true;
     return true;
 }
 
