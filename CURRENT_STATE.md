@@ -4,6 +4,12 @@ This file is the active project handoff. Check actual source code, Git status, t
 
 Latest product contract: one YDesk installer/product/settings host and unified internal runtime/resource/boundary management, preserving selected upstream feature implementations and necessary runners/engines. Internal helper processes are allowed and their combined overhead must be measured. See `PLANS/YDESK_INTEGRATED_DISTRIBUTION_2026-11-13.md`. This is the user's clarified final goal; a replacement custom host is not a prerequisite.
 
+## 2026-11-27 · Independent maximize corners and per-app checkbox
+
+- Corners follow the topmost exposed maximized work-area window. An ordinary foreground window leaves the uncovered corners visible, including when that foreground app is configured to cover the bars on maximization. An overlapping window hides the corner it covers. A borderless full-screen window keeps all four hidden. The [desktop overlap fixture](.local/maximize-corners-2026-11-27/fixture/after-desktop.txt) passed each case with the expected foreground window.
+- The Dock application menu has one checkable command for retaining both bars when maximized. New applications are checked. Existing overrides retain their semantics. The [installed menu test](.local/maximize-corners-2026-11-27/fixture/menu-result.txt) toggled a fixture application in both directions and verified the saved preference file returned to the original hash. [Menu capture](.local/maximize-corners-2026-11-27/fixture/maximize-menu-checked.png).
+- Main `2E9C66A2…` is deployed. Explorer stayed running. [Rollback](.local/maximize-corners-2026-11-27/main/Switch-YDesk.ps1) accepts `-Mode Restore`.
+
 ## 2026-11-27 · Apps layout restore and hardware indicator cold template
 
 - Apps restores the single-row header, eight-column desktop grid, and compact highlight from the pre-redesign layout. Icons are 74 DIP and the outer grid uses 188 DIP horizontal and vertical strides, compared with 68 DIP icons and 172 × 178 DIP strides in that layout. Editing still opens by long-press. The saved launcher layout, Settings executable and preferences matched their prior hashes. Main `B5E24795…` is deployed. [Desktop capture](.local/apps-layout-restore-2026-11-27/main/apps-live.png) · [Interaction test](.local/apps-layout-restore-2026-11-27/fixture/apps-result.txt) · [Rollback](.local/apps-layout-restore-2026-11-27/main/Switch-YDesk.ps1).

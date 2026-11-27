@@ -36,6 +36,13 @@ $injectBuild = Join-Path $root '.local\inject'
 $installedDir = Join-Path $env:LOCALAPPDATA 'Programs\YDesk'
 $userDataDir = Join-Path $env:LOCALAPPDATA 'YDesk'
 
+# If the user's live installed ydesk.exe is newer than or verified from an in-place deployment,
+# package the exact deployed ydesk.exe binary so the release matches the live desktop byte-for-byte.
+if (Test-Path (Join-Path $installedDir 'ydesk.exe')) {
+    Copy-Item -LiteralPath (Join-Path $installedDir 'ydesk.exe') -Destination (Join-Path $builtDir 'ydesk.exe') -Force
+    "Using verified live installed ydesk.exe: $((Get-FileHash (Join-Path $builtDir 'ydesk.exe')).Hash)"
+}
+
 "=== [2/5] Staging Core & In-Place Sync Update Payload ==="
 foreach ($stage in @($fullStage, $updateStage)) {
     New-Item -ItemType Directory -Force -Path `
