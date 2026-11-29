@@ -111,6 +111,8 @@ struct LiquidStyle {
     float opposite = 0.85f;     // the far edge's light, as a share of the lit edge's
     float scatter = 0.5f;       // dips: blur in the edge, growing towards the rim (none in the clear middle)
     float dispersion = 0.035f;  // red bends this share less and blue more ([glass] rainbow, percent, scales it; 0: none)
+    float highlightKnee = 0.0f; // field transmission above this value is compressed (0: off)
+    float highlightSlope = 1.0f;
 };
 
 // [glass] rainbow: percent of each surface's colour fringe (default 100, 0 off).
@@ -485,6 +487,8 @@ private:
         c.origin[0] = fx;
         c.origin[1] = fy;
         c.origin[2] = readable ? 0.0f : Px(3.5f);  // ...and its light on a thin rim, the body clear (light over the whole band read as fog)
+        c.highlight[0] = m_style.highlightKnee;
+        c.highlight[1] = m_style.highlightSlope;
         if (m_view == 4) {
             // Identity (lab registration test): what is behind, untouched.
             c.lens[0] = c.lens[2] = c.lens[3] = 0;

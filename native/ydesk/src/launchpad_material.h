@@ -13,6 +13,62 @@ inline float PanelRadius(float width, float height) {
     return std::clamp(std::min(width, height) * 0.5f, 0.0f, kPanelRadius);
 }
 
+// Large glass with text on it (menus, Win+X, Start, the Desktop box): as
+// Apple's larger Liquid Glass, a thicker lens (wider bezel, deeper bend), a
+// deeper and softer shadow, and a little more colour drawn through. Crystal
+// clear: only a hair of softening against jagged edges; the frost is only
+// under the text (text_frost.h).
+// The 果冻玻璃 · 立体 material (and the sealed PowerToys glass, which keeps it).
+inline LiquidStyle ReadablePanelStyle(float radius) {
+    LiquidStyle s;
+    s.role = GlassRole::Readable;
+    s.radius = radius;
+    s.bezel = 36;
+    s.depth = 16;
+    s.rimGlow = 0.16f;  // a little more light in the wider edge of large glass
+    // Larger glass: Apple's "softer scattering of light" and more pronounced lensing.
+    // (Scattering kept slight and at the rim: more of it reads as fog.)
+    s.scatter = 0.7f;
+    s.dispersion = 0.045f;
+    s.blur = 0.3f;
+    s.saturation = 1.22f;
+    s.lift = 0.02f;
+    s.shadowBlur = 20;
+    s.shadowOffset = 9;
+    s.shadowOpacity = 0.18f;
+    s.specular = 0.42f;
+    s.lightBand = 7;
+    // Large glass is thicker: a little more of its own shade when dimmed.
+    s.shadeDimmed = 0.17f;
+    return s;
+}
+
+// The two jelly materials a user can pick (Settings > Material, [glass] material; user, 2026-11-29):
+//  - "jelly_clear" (果冻玻璃 · 清澈, default; also the old value "jelly"): the Dock's and the status bar's
+//    compact jelly: compact role, lens 1.4, near-white highlight compression, the panel's own radius.
+//  - "jelly_volumetric" (果冻玻璃 · 立体): the former readable panel glass (ReadablePanelStyle).
+// Read at each call, so a surface made after the change takes the new material.
+inline bool VolumetricJelly() {
+    wchar_t value[32]{};
+    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, SettingsPath().c_str());
+    return !wcscmp(value, L"jelly_volumetric");
+}
+
+inline LiquidStyle ClearPanelStyle(float radius) {
+    LiquidStyle s{};
+    s.role = GlassRole::Compact;
+    s.radius = radius;
+    s.lens = 1.4f;
+    s.highlightKnee = 0.73f;
+    s.highlightSlope = 0.32f;
+    return s;
+}
+
+// The panel material the user picked (call sites may override shadows and blur, as before).
+inline LiquidStyle PanelStyle(float radius) {
+    return VolumetricJelly() ? ReadablePanelStyle(radius) : ClearPanelStyle(radius);
+}
+
 inline bool LauncherGlassAllowed() {
     HIGHCONTRASTW contrast{sizeof(contrast)};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
@@ -37,15 +93,10 @@ struct LauncherMaterial {
         s.shadowOpacity = 0;
         return s;
     }
+    // The Apps folders and the launcher panel follow YDesk's material (user, 2026-11-29: one material, one look everywhere).
     static LiquidStyle Lens(float radius) {
-        LiquidStyle s;
-        s.role = GlassRole::Readable;
-        s.radius = radius;
-        s.bezel = 14;
-        s.depth = 4;
-        s.blur = 2.4f;
-        s.saturation = 1.08f;
-        s.lift = 0.015f;
+        // (Before: a frosted lens of its own, blur 2.4, bezel 14. Now the material itself; only the folders' short shadow stays.)
+        LiquidStyle s = PanelStyle(radius);
         s.shadowBlur = 6;
         s.shadowOffset = 3;
         s.shadowOpacity = 0.12f;
@@ -63,7 +114,8 @@ struct LauncherMaterial {
 enum class Material { Dock, Folder };
 
 inline LiquidStyle SurfaceStyle(Material m, float radius) {
-    LiquidStyle s = m == Material::Folder ? LauncherMaterial::Lens(radius) : LiquidStyle{};
+    // Both follow YDesk's material: 清澈 is the Dock's own clear jelly, 立体 the panel glass.
+    LiquidStyle s = m == Material::Folder ? LauncherMaterial::Lens(radius) : VolumetricJelly() ? ReadablePanelStyle(radius) : LiquidStyle{};
     s.radius = radius;
     return s;
 }
@@ -124,35 +176,6 @@ inline unsigned AdaptiveTint(Material m, float lightness) {
     float alpha = t * 0.62f;
     if (alpha * 255.0f <= static_cast<float>(base >> 24)) return base;
     return (static_cast<unsigned>(std::lround(alpha * 255.0f)) << 24) | 0x1A1A1C;
-}
-
-// Large glass with text on it (menus, Win+X, Start, the Desktop box): as
-// Apple's larger Liquid Glass, a thicker lens (wider bezel, deeper bend), a
-// deeper and softer shadow, and a little more colour drawn through. Crystal
-// clear: only a hair of softening against jagged edges; the frost is only
-// under the text (text_frost.h).
-inline LiquidStyle PanelStyle(float radius) {
-    LiquidStyle s;
-    s.role = GlassRole::Readable;
-    s.radius = radius;
-    s.bezel = 36;
-    s.depth = 16;
-    s.rimGlow = 0.16f;  // a little more light in the wider edge of large glass
-    // Larger glass: Apple's "softer scattering of light" and more pronounced lensing.
-    // (Scattering kept slight and at the rim: more of it reads as fog.)
-    s.scatter = 0.7f;
-    s.dispersion = 0.045f;
-    s.blur = 0.3f;
-    s.saturation = 1.22f;
-    s.lift = 0.02f;
-    s.shadowBlur = 20;
-    s.shadowOffset = 9;
-    s.shadowOpacity = 0.18f;
-    s.specular = 0.42f;
-    s.lightBand = 7;
-    // Large glass is thicker: a little more of its own shade when dimmed.
-    s.shadeDimmed = 0.17f;
-    return s;
 }
 
 // The Apps folders' edge: bright along the top, fading down the sides.

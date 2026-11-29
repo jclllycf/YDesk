@@ -20,6 +20,7 @@ struct SettingDefinition {
 };
 inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {L"glass.mode", L"glass", L"mode", L"0", false},
+    {L"glass.material", L"glass", L"material", L"jelly_clear", false},  // 果冻玻璃 · 清澈 (jelly_clear) or · 立体 (jelly_volumetric); surfaces take it when made
     {L"glass.strength", L"glass", L"strength", L"100", true},
     {L"glass.adaptive", L"glass", L"adaptive", L"1", true},
     {L"glass.rainbow", L"glass", L"rainbow", L"100", true},
@@ -41,6 +42,7 @@ inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     // YDesk-owned Awake module (awake_module.h). Applies live, no restart.
     {L"awake.mode", L"awake", L"mode", L"passive", false},
     {L"awake.display", L"awake", L"display", L"0", false},
+    {L"skin.winalook", L"skin", L"winalook", L"ydesk", false},  // Win+A: YDesk's look, or the saved second theme (2026-11-06, loaded without Windhawk)
     {L"awake.minutes", L"awake", L"minutes", L"60", false},
     {L"awake.until", L"awake", L"until", L"", false},
     {L"fileexplorer.enabled", L"fileexplorer", L"enabled", L"0", false},
@@ -173,6 +175,8 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     }
     return value == L"0" || value == L"1";
 }
+    if (id == L"skin.winalook") return value == L"ydesk" || value == L"second";
+    if (id == L"glass.material") return value == L"jelly" || value == L"jelly_clear" || value == L"jelly_volumetric";
 
 class SettingsModel {
 public:

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "launchpad_material.h"
 #include "liquid_glass.h"
 
 namespace ydesk {
@@ -17,6 +18,13 @@ inline bool JellyVolume() {
 }
 
 inline LiquidStyle DockShelfStyle() {
+    if (VolumetricJelly()) {
+        // 果冻玻璃 · 立体 (Settings > Material): the panel glass for the shelf too, still with no shadow beneath it.
+        LiquidStyle style = ReadablePanelStyle(LiquidStyle{}.radius);
+        style.shadowOpacity = 0;
+        style.shadowOffset = 0;
+        return style;
+    }
     LiquidStyle style{};
     style.lens = 1.4f;
     style.shadowOpacity = 0;

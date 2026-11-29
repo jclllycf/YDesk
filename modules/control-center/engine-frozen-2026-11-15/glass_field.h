@@ -55,6 +55,7 @@ struct GlassFieldConstants {
     float shadow[4] = {};  // offset down, sigma, opacity, spread
     float misc[4] = {};    // view (0 glass, 1 transmission, 2 light, 3 lens map), edge antialias width, slope at the rim, output pad
     float origin[4] = {};  // sub-pixel origin of the shape in the effect's pixels (x, y), light rim width (0: the lens band), 0
+    float highlight[4] = {}; // transmission knee and slope above it (0 knee disables); ported from native/ydesk/src 2026-11-29
 };
 
 inline char const kGlassFieldHlsl[] = R"HLSL(
@@ -73,6 +74,7 @@ cbuffer constants : register(b0) {
     float4 shadow;
     float4 misc;
     float4 origin;
+    float4 highlight;
 };
 
 float sdRound(float2 p, float2 h, float r) {
@@ -133,6 +135,11 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     T = max(lerp(float3(luma, luma, luma), T, optics.z), 0.0);
     T = tone.x + (tone.y - tone.x) * T;
     T *= 1.0 - optics.w;
+    if (highlight.x > 0.0) {
+        float peak = max(T.r, max(T.g, T.b));
+        float rolled = highlight.x + (peak - highlight.x) * highlight.y;
+        if (peak > highlight.x) T *= rolled / peak;
+    }
     float3 lensOnly = T;
 
     // One surface, steepest at the rim and flat past the band.

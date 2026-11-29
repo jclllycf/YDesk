@@ -64,6 +64,14 @@ bool MacLook() {
     return mac;
 }
 
+// YDesk's material (Settings > Material, [glass] material; user, 2026-11-29: one material, one look everywhere):
+// 果冻玻璃 · 清澈 (default) or 果冻玻璃 · 立体 (jelly_volumetric).
+bool VolumetricJellyMaterial() {
+    wchar_t value[32]{};
+    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, ydesk::SettingsPath().c_str());
+    return !wcscmp(value, L"jelly_volumetric");
+}
+
 // Tile: a toggle's pill. Module: a card or row. Knob: a slider's thumb, clear glass over it.
 enum class Kind { Tile, Module, Knob };
 
@@ -299,19 +307,25 @@ bool Place(Host& host) {
     }
     while (host.pieces.size() < boxes.size()) {
         auto piece = std::make_unique<Piece>();
-        ydesk::LiquidStyle style;  // the dock's clear glass (Win+A's main card behind the controls)
-        // Win+A (user 12:25, after comparing with Win+N's frosted cards): the controls (tiles, slider
-        // rows, footer pills) on the frosted panel glass, and the main card behind them as clear as the
-        // tiles were. The media card shares the main card's material.
-        bool frosted = host.kind == Kind::Tile || (host.kind == Kind::Module && !host.clearCard);
-        if (frosted) {
+        // One material for every card, tile, slider row and pill (user, 2026-11-29):
+        //  - 果冻玻璃 · 清澈: the Dock's clear jelly (lens 1.4, near-white highlight compression); the tiles are the
+        //    clear jelly buttons of the saved second theme (2026-11-06), which the user liked.
+        //  - 果冻玻璃 · 立体: the panel glass (readable), the jelly's light blur.
+        bool volumetric = VolumetricJellyMaterial();
+        ydesk::LiquidStyle style;
+        if (volumetric) {
             style = ydesk::PanelStyle(host.radius);
-            style.blur = 3.0f;  // frosted enough that a page's own small text behind blurs away (11:45)
+            style.blur = 0.6f;
             if (host.kind == Kind::Tile || host.radius < 20) {
                 style.bezel = 22;  // (small capsules: the dock label's narrower edge band)
                 style.depth = 10;
             }
+        } else {
+            style.lens = 1.4f;
+            style.highlightKnee = 0.73f;
+            style.highlightSlope = 0.32f;
         }
+        bool frosted = volumetric;  // (which adaptive look: the panel's, or the dock's clear one)
         style.radius = host.radius;
         // Small controls close together: short, soft shadows (a panel's deep one under each row
         // made dark bands below them over a white window; user, 2026-11-06: "黑色阴影很明显很脏").

@@ -56,9 +56,8 @@ public:
         m_root = c.CreateContainerVisual();
         m_target.Root(m_root);
         m_behind = std::make_unique<BehindWindows>(gpu);
-        // The status panels' material: frosted (Windows' small text sits on it), at the cards' radius.
+        // YDesk's material at the cards' radius (user, 2026-11-29: one material, one look; it was frosted, blur 3.5).
         LiquidStyle style = PanelStyle(kRadius);
-        style.blur = 3.5f;
         for (int i = 0; i < kMaxCards; i++) {
             m_glass.push_back(std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), style, m_scale));
             m_root.Children().InsertAtTop(m_glass.back()->Visual());

@@ -7,9 +7,27 @@
 //    no blur over the whole card (frost only under words is the text frost's job).
 //  1 "frosted": the first look of the glass inside the panel (a frosted panel glass, blur 3). Kept for later; not used by default.
 namespace notification_material {
+// [glass] material=jelly_volumetric (果冻玻璃 · 立体, Settings): the former readable panel jelly; otherwise
+// 果冻玻璃 · 清澈 below. Read from the settings copy YDesk keeps in this host's temp folder, at each glass made.
+inline bool VolumetricJelly() {
+    wchar_t value[32]{};
+    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, ydesk::SettingsPath().c_str());
+    return !wcscmp(value, L"jelly_volumetric");
+}
 inline ydesk::LiquidStyle Jelly(float radius) {
-    ydesk::LiquidStyle style = ydesk::PanelStyle(radius);
-    style.blur = 0.6f;
+    if (VolumetricJelly()) {
+        ydesk::LiquidStyle style = ydesk::PanelStyle(radius);  // (the frozen engine's readable panel glass)
+        style.blur = 0.6f;
+        return style;
+    }
+    // The global compact jelly (user, 2026-11-29), as the Dock and Win+A's main card: compact role,
+    // lens 1.4, the Dock's near-white highlight compression, the panel's radius.
+    ydesk::LiquidStyle style{};
+    style.role = ydesk::GlassRole::Compact;
+    style.radius = radius;
+    style.lens = 1.4f;
+    style.highlightKnee = 0.73f;
+    style.highlightSlope = 0.32f;
     return style;
 }
 inline ydesk::LiquidStyle Frosted(float radius) {

@@ -100,7 +100,8 @@ public:
         // The dock's clear glass, as one thin strip across the top (user, 2026-11-06: "最上方的状态栏做成
         // 一整条细玻璃", and more refraction). Below the frosted threshold (2.0) now: at 2.5 it took the
         // frosted path, which all but hid its lens; its words keep their halo (Text).
-        LiquidStyle style{};
+        // YDesk's material (user, 2026-11-29): 清澈 is this strip's own clear jelly, 立体 the panel glass.
+        LiquidStyle style = VolumetricJelly() ? ReadablePanelStyle(0.5f) : LiquidStyle{};
         // One plain rectangle from the left edge to the right (user, 2026-11-07 10:20: "直接做成一长条玻璃，
         // 两边不要圆角了，就直接覆盖从左到右所有部分的矩形玻璃"): no rounded ends.
         style.radius = 0.5f;
