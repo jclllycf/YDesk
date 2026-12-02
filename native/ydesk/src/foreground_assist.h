@@ -5,36 +5,58 @@
 #pragma once
 #include <windows.h>
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
 #include <thread>
 
 namespace ydesk {
 namespace foreground_detail {
-inline bool IsPowerToysWindow(HWND hwnd) {
-    DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return false;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
-    wchar_t path[MAX_PATH]{}; DWORD size = MAX_PATH;
-    bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != 0;
-    CloseHandle(process);
-    if (!ok) return false;
-    std::wstring name = path; name = name.substr(name.find_last_of(L'\\') + 1);
-    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-    return name.rfind(L"powertoys.", 0) == 0 && name != L"powertoys.alwaysontop.exe";
-}
-inline bool Candidate(HWND hwnd) {
+// A process's executable name is stable while it is alive. Keep the identity
+// for this short-lived watcher; window ownership and eligibility can change on every poll.
+class ProcessNames {
+    using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+    struct Entry { Handle process; bool powerToys; };
+    std::map<DWORD, Entry> m_names;
+public:
+    bool PowerToysWindow(HWND hwnd) {
+        DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
+        if (!pid) return false;
+        auto previous = m_names.find(pid);
+        if (previous != m_names.end()) {
+            if (WaitForSingleObject(previous->second.process.get(), 0) == WAIT_TIMEOUT) return previous->second.powerToys;
+            m_names.erase(previous);
+        }
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+        bool canWait = bool(process);
+        if (!canWait) process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        wchar_t path[MAX_PATH]{};
+        DWORD size = MAX_PATH;
+        if (!process || !QueryFullProcessImageNameW(process.get(), 0, path, &size)) return false;
+        wchar_t const* leaf = wcsrchr(path, L'\\');
+        wchar_t const* name = leaf ? leaf + 1 : path;
+        bool matches = !_wcsnicmp(name, L"PowerToys.", 10) && _wcsicmp(name, L"PowerToys.AlwaysOnTop.exe") != 0;
+        if (canWait) m_names.emplace(pid, Entry{std::move(process), matches});
+        return matches;
+    }
+};
+inline bool Candidate(HWND hwnd, ProcessNames& names) {
     if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return false;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
     RECT r{}; GetWindowRect(hwnd, &r);
     if (r.right - r.left < 60 || r.bottom - r.top < 40) return false;
-    return IsPowerToysWindow(hwnd);
+    return names.PowerToysWindow(hwnd);
 }
-inline std::set<HWND> Visible() {
-    std::set<HWND> out;
-    EnumWindows([](HWND h, LPARAM p) -> BOOL { if (Candidate(h)) reinterpret_cast<std::set<HWND>*>(p)->insert(h); return TRUE; }, reinterpret_cast<LPARAM>(&out));
-    return out;
+inline std::set<HWND> Visible(ProcessNames& names) {
+    struct Scan { ProcessNames& names; std::set<HWND> windows; } scan{names, {}};
+    EnumWindows([](HWND h, LPARAM p) -> BOOL {
+        auto& scan = *reinterpret_cast<Scan*>(p);
+        if (Candidate(h, scan.names)) scan.windows.insert(h);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&scan));
+    return std::move(scan.windows);
 }
 inline void Raise(HWND hwnd) {
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
@@ -51,11 +73,12 @@ inline void Raise(HWND hwnd) {
 
 // Call right BEFORE starting/signalling the app. Returns at once; the watcher ends after the first raise or 15 s.
 inline void RaiseNewPowerToysWindow() {
-    auto before = foreground_detail::Visible();
-    std::thread([before = std::move(before)] {
+    foreground_detail::ProcessNames names;
+    auto before = foreground_detail::Visible(names);
+    std::thread([before = std::move(before), names = std::move(names)]() mutable {
         for (int i = 0; i < 150; ++i) {
             Sleep(100);
-            auto now = foreground_detail::Visible();
+            auto now = foreground_detail::Visible(names);
             for (HWND h : now) if (!before.count(h)) { Sleep(150); foreground_detail::Raise(h); return; }
         }
     }).detach();

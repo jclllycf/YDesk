@@ -6,6 +6,8 @@
 #include "effects.h"
 #include "wallpaper_source.h"
 
+#include <functional>
+#include <utility>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Composition.Desktop.h>
 #include <winrt/Windows.UI.h>
@@ -173,7 +175,7 @@ inline void SetTextHalo(wuc::SpriteVisual const& text, float opacity, float blur
     auto shadow = text.Shadow().try_as<wuc::DropShadow>();
     if (!shadow) {
         shadow = text.Compositor().CreateDropShadow();
-        shadow.Color(Argb(0xFF000000));
+        shadow.Color(Argb(BlackInk() ? 0xFFFFFFFF : 0xFF000000));  // (black words: a light glow)
         text.Shadow(shadow);
     }
     shadow.Mask(brush);
@@ -189,9 +191,10 @@ inline void SetTextHalo(wuc::SpriteVisual const& text, float opacity, float blur
 class OutsideClick {
 public:
     static constexpr WPARAM kMouseOutside = 1, kForegroundChanged = 2;
-    static void Watch(HWND popup, UINT message) {
+    static void Watch(HWND popup, UINT message, std::function<bool(POINT)> keepLeftClick = {}) {
         s_popup = popup;
         s_message = message;
+        s_keepLeftClick = std::move(keepLeftClick);
         if (!s_mouse) s_mouse = SetWindowsHookExW(WH_MOUSE_LL, &OutsideClick::Mouse, GetModuleHandleW(nullptr), 0);
         if (!s_front) s_front = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &OutsideClick::Front, 0, 0,
                                                 WINEVENT_OUTOFCONTEXT);
@@ -199,6 +202,7 @@ public:
     static void Stop(HWND popup) {
         if (s_popup != popup) return;
         s_popup = nullptr;
+        s_keepLeftClick = {};
         if (s_mouse) UnhookWindowsHookEx(s_mouse);
         if (s_front) UnhookWinEvent(s_front);
         s_mouse = nullptr;
@@ -210,7 +214,9 @@ private:
         if (code == HC_ACTION && s_popup && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN)) {
             RECT r{};
             GetWindowRect(s_popup, &r);
-            if (!PtInRect(&r, reinterpret_cast<MSLLHOOKSTRUCT*>(lp)->pt)) PostMessageW(s_popup, s_message, kMouseOutside, 0);
+            auto at = reinterpret_cast<MSLLHOOKSTRUCT const*>(lp)->pt;
+            if (!PtInRect(&r, at) && !(wp == WM_LBUTTONDOWN && s_keepLeftClick && s_keepLeftClick(at)))
+                PostMessageW(s_popup, s_message, kMouseOutside, 0);
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
@@ -221,6 +227,7 @@ private:
     static inline HWINEVENTHOOK s_front = nullptr;
     static inline HWND s_popup = nullptr;
     static inline UINT s_message = 0;
+    static inline std::function<bool(POINT)> s_keepLeftClick;
 };
 
 }  // namespace ydesk

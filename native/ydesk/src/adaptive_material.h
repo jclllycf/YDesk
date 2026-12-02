@@ -26,6 +26,7 @@
 #include "strings.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <vector>
@@ -39,7 +40,12 @@ struct Backdrop {
 
 inline float SrgbToLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
 inline float RelativeLuminance(uint32_t bgra) {
-    float r = SrgbToLinear(((bgra >> 16) & 0xFF) / 255.0f), g = SrgbToLinear(((bgra >> 8) & 0xFF) / 255.0f), b = SrgbToLinear((bgra & 0xFF) / 255.0f);
+    static const auto linear = [] {
+        std::array<float, 256> values{};
+        for (size_t i = 0; i < values.size(); ++i) values[i] = SrgbToLinear(static_cast<float>(i) / 255.0f);
+        return values;
+    }();
+    float r = linear[(bgra >> 16) & 255], g = linear[(bgra >> 8) & 255], b = linear[bgra & 255];
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 // WCAG contrast between two relative luminances.
@@ -211,6 +217,14 @@ inline GlassLook SolveGlass(Glass kind, Backdrop const& b, GlassMode mode, bool 
     // On dimmed glass the frost behind words smudged the dark text of a page
     // into grey haze: much less of it there (the halo does the work).
     look.frost *= 1 - 0.4f * look.depth;
+    if (BlackInk() && mode != GlassMode::Dark) {
+        // Black words: a dark backdrop is raised instead of a bright one dimmed.
+        float floorAt = 0.56f;
+        look.lo = std::clamp((floorAt - mean) / std::max(0.05f, 1 - mean), 0.02f, floorAt);
+        if (mode == GlassMode::Light) look.lo = std::max(look.lo, 0.40f);
+        look.hi = 1;
+        look.depth = 0;
+    }
     static wchar_t const* const kModeNames[] = {L"auto", L"light", L"dark"};
     if (trace) Log(L"glass %d (%ls): backdrop bright %.2f mean %.2f detail %.3f -> range %.2f..%.2f, text frost %.1f, halo %.2f, shadow x%.2f, dimmed %.2f",
         static_cast<int>(kind), kModeNames[static_cast<int>(mode)], bright, mean, b.busy, look.lo, look.hi, look.frost, look.halo, look.shadow, look.depth);

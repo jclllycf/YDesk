@@ -19,26 +19,6 @@ struct PtHostSpec {
     std::wstring dll;       // module interface DLL, relative to the PowerToys directory
 };
 
-// Resources of a process and all its descendants.
-inline ModuleUsage UsageOfTree(DWORD rootPid) {
-    ModuleUsage total;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return total;
-    std::map<DWORD, DWORD> parent;
-    PROCESSENTRY32W e{sizeof(e)};
-    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) parent[e.th32ProcessID] = e.th32ParentProcessID;
-    CloseHandle(snap);
-    std::set<DWORD> tree{rootPid};
-    for (bool grew = true; grew;) { grew = false; for (auto const& [pid, ppid] : parent) if (tree.count(ppid) && !tree.count(pid)) { tree.insert(pid); grew = true; } }
-    for (DWORD pid : tree) {
-        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
-        if (!h) continue;
-        auto u = UsageOfProcess(h); CloseHandle(h);
-        total.processes += u.processes; total.workingSet += u.workingSet; total.privateBytes += u.privateBytes; total.cpuMs += u.cpuMs;
-    }
-    return total;
-}
-
 class PtHostModule : public Module {
 public:
     PtHostModule(PtHostSpec spec, std::wstring hostExe, std::wstring ptDir) : m_spec(std::move(spec)), m_host(std::move(hostExe)), m_dir(std::move(ptDir)) {}
@@ -66,10 +46,15 @@ public:
         if (GetFileAttributesW(m_host.c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"module host not installed"; return false; }
         if (GetFileAttributesW((m_dir + L"\\" + m_spec.dll).c_str()) == INVALID_FILE_ATTRIBUTES) { error = L"module files not installed: " + m_spec.dll; return false; }
         if (!Launch(error)) return false;
-        if (!WaitFor([this] { return m_ready || m_failed; }, 20000) || m_failed) { error = m_error.empty() ? L"module did not start" : m_error; Terminate(); return false; }
+        if (!WaitFor([this] { return m_ready || m_failed || m_outputClosed; }, 20000) || !m_ready || m_failed) { error = m_error.empty() ? L"module did not start" : m_error; Terminate(); return false; }
         Send("enable");
-        if (m_persistent && !m_persistentConfig.empty()) { WaitFor([this] { return m_enabled.load(); }, 20000); Send("config " + m_persistentConfig); std::unique_lock<std::mutex> lk(m_state); m_cv.wait_for(lk, std::chrono::milliseconds(15000), [this] { return m_configDone; }); }
-        if (!WaitFor([this] { return m_enabled || m_failed || !Alive(); }, 20000) || !m_enabled) { error = L"module did not enable"; Terminate(); return false; }
+        if (!WaitFor([this] { return m_enabled || m_failed || m_outputClosed; }, 20000) || !m_enabled) { error = L"module did not enable"; Terminate(); return false; }
+        if (m_persistent && !m_persistentConfig.empty()) {
+            Send("config " + m_persistentConfig);
+            // Older hosts may omit this optional acknowledgement.
+            WaitFor([this] { return m_configDone || m_failed || !m_enabled; }, 15000);
+            if (!m_enabled || m_failed) { error = L"module stopped during configuration"; Terminate(); return false; }
+        }
         return true;
     }
     void Disable() override { StopHost(); }
@@ -124,7 +109,8 @@ public:
         Send(slot == L"ex" ? "hotkeyex" : "hotkey " + std::to_string(_wtoi(slot.c_str())));
     }
     ModuleState State() const override { return m_lazy || (Alive() && m_enabled) ? ModuleState::Running : ModuleState::Off; }
-    ModuleUsage Usage() const override { return m_pid ? UsageOfTree(m_pid) : ModuleUsage{}; }
+    ModuleUsage Usage() const override { ModuleProcessTree processes; return ReportUsage(processes); }
+    ModuleUsage ReportUsage(ModuleProcessTree& processes) const override { return processes.Usage(m_pid); }
     std::wstring Detail() const override { return m_failed ? m_error : m_forced ? L"stopped forcibly once" : L""; }
     bool Alive() const { return m_process && WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT; }
 
@@ -142,16 +128,22 @@ private:
         if (!ok) { error = L"host start failed, error " + std::to_wstring(GetLastError()); CloseHandle(inW); CloseHandle(outR); return false; }
         CloseHandle(pi.hThread);
         m_process = pi.hProcess; m_pid = pi.dwProcessId; m_in = inW; m_out = outR;
-        m_ready = m_enabled = m_failed = false; m_keys.clear(); m_ex = {}; m_error.clear();
+        m_ready = m_enabled = m_failed = m_configDone = m_outputClosed = false; m_keys.clear(); m_ex = {}; m_error.clear();
         m_reader = std::thread([this] { ReadLoop(); });
         return true;
     }
     void ReadLoop() {
-        std::string line; char c; DWORD got;
-        while (ReadFile(m_out, &c, 1, &got, nullptr) && got) {
-            if (c == '\n') { Parse(line); line.clear(); } else if (c != '\r') line += c;
+        std::string line;
+        char chunk[4096];
+        DWORD got;
+        while (ReadFile(m_out, chunk, sizeof(chunk), &got, nullptr) && got) {
+            for (DWORD i = 0; i < got; ++i) {
+                char c = chunk[i];
+                if (c == '\n') { Parse(line); line.clear(); }
+                else if (c != '\r') line += c;
+            }
         }
-        { std::lock_guard<std::mutex> lock(m_state); m_enabled = false; }
+        { std::lock_guard<std::mutex> lock(m_state); m_outputClosed = true; m_enabled = false; }
         m_cv.notify_all();
     }
     void Parse(std::string const& l) {
@@ -167,6 +159,7 @@ private:
             m_ex.modifiers = (a & 8 ? MOD_WIN : 0) | (a & 2 ? MOD_CONTROL : 0) | (a & 4 ? MOD_SHIFT : 0) | (a & 1 ? MOD_ALT : 0); m_ex.key = static_cast<UINT>(b);  // HotkeyEx mask: Alt=1 Ctrl=2 Shift=4 Win=8
         } else if (l == "enabled 1") m_enabled = true;
         else if (l == "enabled 0") m_enabled = false;
+        else if (l == "config-done") m_configDone = true;
         else if (l.rfind("error", 0) == 0) { m_failed = true; m_error = L"module host: " + std::wstring(l.begin(), l.end()); }
         m_cv.notify_all();
     }
@@ -197,8 +190,8 @@ private:
     std::condition_variable m_cv;
     std::vector<ChordSpec> m_keys;
     ChordSpec m_ex;
-    std::atomic<bool> m_enabled{false};
-    bool m_ready{}, m_failed{}, m_forced{}, m_lazy{}, m_persistent{}, m_configDone{};
+    std::atomic<bool> m_enabled{false}, m_failed{false};
+    bool m_ready{}, m_forced{}, m_lazy{}, m_persistent{}, m_configDone{}, m_outputClosed{};
     std::string m_persistentConfig;
     void CloseHandleSafe() { if (m_in) { CloseHandle(m_in); m_in = nullptr; } if (m_reader.joinable()) { if (m_out) CancelIoEx(m_out, nullptr); m_reader.join(); } if (m_out) { CloseHandle(m_out); m_out = nullptr; } if (m_process) { CloseHandle(m_process); m_process = nullptr; } m_pid = 0; m_enabled = false; }
     std::map<std::wstring, std::wstring> m_defaults;

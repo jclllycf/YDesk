@@ -29,6 +29,24 @@ int wmain() {
     chromeRun.appId = L"Chrome";
     chromeRun.targetPath = chromePin.targetPath;
     check(SameApp(chromePin, chromeRun), L"Chrome's pin: Chrome's window");
+    // A saved Steam WebHelper pin must repair itself from the same install
+    // without relying on a Steam process or rewriting the pins file.
+    auto steamRoot = std::filesystem::temp_directory_path() /
+        (L"YDesk-Steam-pin-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directory(steamRoot);
+    auto steamExe = steamRoot / L"steam.exe";
+    std::ofstream(steamExe).close();
+    AppEntry steam{L"Steam Client WebHelper"};
+    steam.appId = kSteamClientId;
+    steam.targetPath = steam.launchPath = steam.iconPath =
+        (steamRoot / L"bin\\cef\\cef.win64\\steamwebhelper.exe").wstring();
+    check(RepairSteamClient(steam) && steam.name == L"Steam" && steam.targetPath == Lower(steamExe.wstring()) &&
+          steam.iconPath == steam.targetPath && !Lower(steam.launchPath).ends_with(L"steamwebhelper.exe"),
+          L"legacy Steam WebHelper pin resolves to the installed client");
+    check(SteamClientImage((steamRoot / L"steamwebhelper.exe").wstring()).empty(),
+          L"unrelated helper outside the Steam layout is not reassigned");
+    std::filesystem::remove(steamExe);
+    std::filesystem::remove(steamRoot);
     // This machine: each running app matched by at most one pin, and listed.
     std::vector<AppEntry> pins;
     LoadDockPins(pins);

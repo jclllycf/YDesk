@@ -20,12 +20,107 @@
 #include <shellapi.h>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <thread>
 
 namespace ydesk {
 
 inline bool CoverNativeDesktop() { return GetPrivateProfileIntW(L"desktop", L"cover", 1, SettingsPath().c_str()) != 0; }
+
+class NativeDesktopIcons {
+public:
+    ~NativeDesktopIcons() { Restore(); }
+    static HWND DesktopView() { return FindView().def; }
+    static bool IconsVisible() { return IsWindowVisible(FindView().list) != FALSE; }
+
+    void Apply(bool available, bool visible) {
+        m_available = available;
+        m_visible = visible;
+        m_shell = GetShellWindow();
+        m_retry = false;
+        if (!available) { Restore(); return; }
+        auto view = FindView();
+        if (!view.list) { m_retry = true; return; }
+        bool current = IsWindowVisible(view.list) != FALSE;
+        if (current == visible) return;
+        auto old = ReadLease();
+        bool original = old && current == old->applied ? old->original : current;
+        if (!WriteLease(original, visible)) return;
+        if (SetVisible(view, visible)) {
+            if (visible == original) DeleteFileW(LeasePath().c_str());
+            Log(L"Desktop files: Windows icons %ls", visible ? L"shown" : L"hidden");
+        } else Log(L"Desktop files: Explorer did not confirm the icon visibility change");
+    }
+
+    void CheckShell() {
+        HWND shell = GetShellWindow();
+        if (shell && (shell != m_shell || m_retry)) Apply(m_available, m_visible);
+    }
+
+    static void Restore() {
+        auto saved = ReadLease();
+        if (!saved) return;
+        auto view = FindView();
+        if (!view.list) return;
+        bool visible = IsWindowVisible(view.list) != FALSE;
+        if (visible != saved->applied || SetVisible(view, saved->original)) DeleteFileW(LeasePath().c_str());
+    }
+
+private:
+    struct View { HWND def = nullptr, list = nullptr; DWORD process = 0; };
+    struct Lease { bool original, applied; };
+
+    static View FindView() {
+        View view;
+        GetWindowThreadProcessId(GetShellWindow(), &view.process);
+        if (!view.process) return view;
+        EnumWindows([](HWND window, LPARAM param) -> BOOL {
+            auto& result = *reinterpret_cast<View*>(param);
+            DWORD process = 0;
+            GetWindowThreadProcessId(window, &process);
+            if (process != result.process) return TRUE;
+            auto def = FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr);
+            auto list = def ? FindWindowExW(def, nullptr, L"SysListView32", nullptr) : nullptr;
+            if (!list) return TRUE;
+            result.def = def;
+            result.list = list;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&view));
+        return view;
+    }
+
+    static bool SetVisible(View const& view, bool visible) {
+        if ((IsWindowVisible(view.list) != FALSE) == visible) return true;
+        // Explorer's Desktop > View > Show desktop icons command. Explorer
+        // continues to own the background menu and New item creation.
+        constexpr WPARAM kShowDesktopIcons = 0x7402;
+        DWORD_PTR unused = 0;
+        return SendMessageTimeoutW(view.def, WM_COMMAND, kShowDesktopIcons, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &unused) &&
+            IsWindow(view.list) && (IsWindowVisible(view.list) != FALSE) == visible;
+    }
+
+    static std::filesystem::path LeasePath() { return YDeskDataDir() / L"native-desktop-icons.ini"; }
+
+    static std::optional<Lease> ReadLease() {
+        UINT value = GetPrivateProfileIntW(L"visibility", L"state", 4, LeasePath().c_str());
+        if (value > 3) return std::nullopt;
+        return Lease{(value & 1) != 0, (value & 2) != 0};
+    }
+
+    static bool WriteLease(bool original, bool applied) {
+        auto file = LeasePath();
+        auto pending = file;
+        pending += L".pending";
+        auto value = std::to_wstring(static_cast<int>(original) + static_cast<int>(applied) * 2);
+        return WritePrivateProfileStringW(L"visibility", L"state", value.c_str(), pending.c_str()) &&
+            MoveFileExW(pending.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
+
+    HWND m_shell = nullptr;
+    bool m_available = false, m_visible = true, m_retry = false;
+};
 
 class NativeCover {
 public:

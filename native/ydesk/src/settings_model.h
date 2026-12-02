@@ -20,7 +20,10 @@ struct SettingDefinition {
 };
 inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {L"glass.mode", L"glass", L"mode", L"0", false},
-    {L"glass.material", L"glass", L"material", L"jelly_clear", false},  // 果冻玻璃 · 清澈 (jelly_clear) or · 立体 (jelly_volumetric); surfaces take it when made
+    {L"glass.material", L"glass", L"material", L"jelly_clear", false},  // 果冻玻璃 · 澄澈/氤氲/朦胧, 光学玻璃 · 晶莹/剔透/柔雾 (launchpad_material.h, glass_studio.h)
+    {L"text.color", L"text", L"color", L"white", false},
+    {L"input.adapt", L"input", L"adapt", L"text", false},  // the input panels: the words adapt ("text", default), or the "glass" does
+    {L"input.theme", L"input", L"theme", L"light", false},  // the input panels: light (black words), or dark (white words)
     {L"glass.strength", L"glass", L"strength", L"100", true},
     {L"glass.adaptive", L"glass", L"adaptive", L"1", true},
     {L"glass.rainbow", L"glass", L"rainbow", L"100", true},
@@ -29,6 +32,8 @@ inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {L"dock.middleclose", L"dock", L"middleclose", L"1", false},
     {L"dock.middlekill", L"dock", L"middlekill", L"1", false},
     {L"dock.volumewheel", L"dock", L"volumewheel", L"1", false},
+    {L"browser.tabwheel", L"browser", L"tabwheel", L"0", false},
+    {L"browser.tabmiddleclose", L"browser", L"tabmiddleclose", L"1", false},
     {L"statusbar.enabled", L"statusbar", L"enabled", L"1", true},
     {L"statusbar.reserve", L"statusbar", L"reserve", L"1", true},
     {L"statusbar.tray", L"statusbar", L"tray", L"1", true},
@@ -36,13 +41,17 @@ inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {kNativeVoiceGlassId, kVoiceSettingsSection, kVoiceGlassKey, L"1", false},
     {L"start.own", L"start", L"own", L"1", true},
     {L"desktop.cover", L"desktop", L"cover", L"1", true},
+    {L"desktop.files_on_desktop", L"desktop", L"files_on_desktop", L"0", false},
+    {L"desktop.apps_on_desktop", L"desktop", L"apps_on_desktop", L"0", false},
+    {L"icons.source", L"icons", L"source", L"auto", false},
+    {L"apps.icon_plate", L"apps", L"icon_plate", L"auto", false},
+    {L"dock.icon_plate", L"dock", L"icon_plate", L"auto", false},
     {L"skin.quicksettings", L"skin", L"quicksettings", L"1", true},
     {L"ui.language", L"ui", L"language", L"en-US", true},
     {L"productivity.enabled", L"productivity", L"enabled", L"0", true},
     // YDesk-owned Awake module (awake_module.h). Applies live, no restart.
     {L"awake.mode", L"awake", L"mode", L"passive", false},
     {L"awake.display", L"awake", L"display", L"0", false},
-    {L"skin.winalook", L"skin", L"winalook", L"ydesk", false},  // Win+A: YDesk's look, or the saved second theme (2026-11-06, loaded without Windhawk)
     {L"awake.minutes", L"awake", L"minutes", L"60", false},
     {L"awake.until", L"awake", L"until", L"", false},
     {L"fileexplorer.enabled", L"fileexplorer", L"enabled", L"0", false},
@@ -116,7 +125,7 @@ inline constexpr SettingDefinition kBaseYDeskSettings[] = {
     {L"newplus.enabled", L"newplus", L"enabled", L"0", false},
     {L"cmdpal.enabled", L"cmdpal", L"enabled", L"0", false},
     {L"cmdpal.hotkey", L"cmdpal", L"hotkey", L"Win+Alt+Space", false},
-    {L"cmdpal.autostart", L"cmdpal", L"autostart", L"1", false},
+    {L"cmdpal.autostart", L"cmdpal", L"autostart", L"0", false},
     {L"classicmenu.enabled", L"classicmenu", L"enabled", L"0", false},
     {L"folderpicker.enabled", L"folderpicker", L"enabled", L"0", false},
     {L"resredirect.enabled", L"resredirect", L"enabled", L"0", false},
@@ -154,6 +163,9 @@ inline SettingDefinition const* FindYDeskSetting(std::wstring const& id) {
 }
 inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value) {
     if (!FindYDeskSetting(id)) return false;
+    if (id == L"text.color") return value == L"white" || value == L"black";
+    if (id == L"input.theme") return value == L"light" || value == L"dark";
+    if (id == L"input.adapt") return value == L"glass" || value == L"text";
     if (id == L"ui.language") return value == L"en-US" || value == L"zh-CN";
     if (id == L"awake.mode") return ValidAwakeMode(value);
     if (id == L"awake.minutes") return ValidAwakeMinutes(value);
@@ -166,7 +178,12 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     if (id == L"colorpicker.hotkey" || id == L"peek.hotkey" || id == L"cmdpal.hotkey") return ParseChordText(value).Valid() && FormatChord(ParseChordText(value)) == value;
     if (id == L"windowarrange.slowdown") return value == L"40" || value == L"28" || value == L"20" || value == L"14" || value == L"9";
     if (id == L"dock.maximized") return value == L"shrink" || value == L"keep";
+    if (id == L"icons.source") return value == L"auto" || value == L"shell";
+    if (id == L"apps.icon_plate" || id == L"dock.icon_plate")
+        return value == L"auto" || value == L"none" || value == L"light" || value == L"dark";
     if (id == L"glass.mode") return value == L"0" || value == L"1" || value == L"2";
+    if (id == L"glass.material") return value == L"jelly" || value == L"jelly_clear" || value == L"jelly_volumetric" || value == L"frosted" ||
+                                       value == L"optical_liquid" || value == L"optical_bright" || value == L"optical_soft";
     if (id == L"glass.strength" || id == L"glass.rainbow") {
         if (value.empty() || value.size() > 3 || (value.size() > 1 && value.front() == L'0')) return false;
         int n = 0;
@@ -175,12 +192,13 @@ inline bool ValidYDeskSetting(std::wstring const& id, std::wstring const& value)
     }
     return value == L"0" || value == L"1";
 }
-    if (id == L"skin.winalook") return value == L"ydesk" || value == L"second";
-    if (id == L"glass.material") return value == L"jelly" || value == L"jelly_clear" || value == L"jelly_volumetric";
 
 class SettingsModel {
 public:
-    explicit SettingsModel(std::wstring path) : m_path(std::move(path)) { Reload(); }
+    enum class Load { Now, OnFirstShow };
+    explicit SettingsModel(std::wstring path, Load load = Load::Now) : m_path(std::move(path)) {
+        if (load == Load::Now) Reload();
+    }
     void Reload() {
         m_saved.clear();
         for (auto const& setting : kYDeskSettings) m_saved[setting.id] = Read(m_path, setting);
@@ -194,6 +212,16 @@ public:
         m_draft[id] = std::move(value); return true;
     }
     bool Dirty() const { return m_saved != m_draft; }
+    // Whether `id` has an unsaved value, and how many have.
+    bool Changed(std::wstring const& id) const {
+        auto saved = m_saved.find(id), draft = m_draft.find(id);
+        return saved != m_saved.end() && draft != m_draft.end() && saved->second != draft->second;
+    }
+    int ChangedCount() const {
+        int n = 0;
+        for (auto const& [id, value] : m_draft) if (auto it = m_saved.find(id); it != m_saved.end() && it->second != value) ++n;
+        return n;
+    }
     void Discard() { m_draft = m_saved; }
     bool RestartNeeded() const {
         for (auto const& setting : kYDeskSettings)
@@ -256,7 +284,14 @@ public:
 private:
     static std::wstring Read(std::wstring const& path, SettingDefinition const& setting) {
         wchar_t value[1024]{};
-        GetPrivateProfileStringW(setting.section, setting.key, setting.fallback, value, 1024, path.c_str());
+        auto fallback = setting.fallback;
+        if (std::wstring_view(setting.key) == L"icon_plate") {
+            auto dock = GetPrivateProfileIntW(L"dock", L"unify_icons", 1, path.c_str());
+            auto on = std::wstring_view(setting.section) == L"dock" ? dock :
+                GetPrivateProfileIntW(L"apps", L"icon_frames", dock, path.c_str());
+            fallback = on ? L"auto" : L"none";
+        }
+        GetPrivateProfileStringW(setting.section, setting.key, fallback, value, ARRAYSIZE(value), path.c_str());
         return value;
     }
     std::wstring m_path;

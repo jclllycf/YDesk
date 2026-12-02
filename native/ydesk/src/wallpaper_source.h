@@ -17,13 +17,15 @@ namespace ydesk {
 
 class WallpaperSource {
 public:
-    explicit WallpaperSource(Gpu const& gpu) : m_gpu(gpu) {}
+    explicit WallpaperSource(Gpu const& gpu, bool useCompositionSurface = true)
+        : m_gpu(gpu), m_useCompositionSurface(useCompositionSurface) {}
     ~WallpaperSource() { Stop(); }
 
     // The surface all glass brushes sample; covers the captured window 1:1.
     wuc::CompositionDrawingSurface Surface() const { return m_surface; }
     // The same picture as a Direct2D bitmap (null until capture starts).
     ID2D1Bitmap1* Bitmap() const { return m_bitmap.get(); }
+    winrt::com_ptr<ID2D1Bitmap1> const& BitmapPtr() const { return m_bitmap; }
     // Screen position of the surface's top-left pixel.
     POINT Origin() const { return m_origin; }
     UINT64 Frames() const { return m_frames; }
@@ -52,7 +54,7 @@ public:
             winrt::check_hresult(itemInterop->CreateForWindow(
                 desktop, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(m_item)));
             auto size = m_item.Size();
-            m_surface = m_gpu.NewSurface(size.Width, size.Height);
+            if (m_useCompositionSurface) m_surface = m_gpu.NewSurface(size.Width, size.Height);
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = static_cast<UINT>(size.Width);
             desc.Height = static_cast<UINT>(size.Height);
@@ -79,7 +81,7 @@ public:
             m_session.StartCapture();
             return true;
         } catch (winrt::hresult_error const&) {
-            m_surface = m_gpu.NewSurface(1, 1);
+            if (m_useCompositionSurface) m_surface = m_gpu.NewSurface(1, 1);
             return false;
         }
     }
@@ -118,7 +120,7 @@ private:
 
         auto size = frame.ContentSize();
         D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.Width), static_cast<UINT>(size.Height), 1};
-        if (!m_surfaceUsers.empty() || m_frames == 0) {
+        if (m_surface && (!m_surfaceUsers.empty() || m_frames == 0)) {
             winrt::com_ptr<interop::ICompositionDrawingSurfaceInterop> surface;
             winrt::check_hresult(winrt::get_unknown(m_surface)->QueryInterface(interop::IID_ICompositionDrawingSurfaceInterop, surface.put_void()));
             winrt::com_ptr<IDXGISurface> target;
@@ -134,6 +136,7 @@ private:
     }
 
     Gpu const& m_gpu;
+    bool const m_useCompositionSurface;
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem m_item{nullptr};
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool m_pool{nullptr};
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession m_session{nullptr};

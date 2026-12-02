@@ -124,7 +124,8 @@ public:
     }
 
 protected:
-    StatusPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, wchar_t const* className, float widthDips)
+    StatusPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, wchar_t const* className, float widthDips,
+                bool useSharedPanelStyle = false)
         : m_gpu(gpu), m_widthDips(widthDips), m_wallpaperRef(wallpaper), m_open(StartTuning()) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &StatusPanel::StaticProc;
@@ -147,7 +148,7 @@ protected:
         // The one panel material of YDesk (Start, Win+N, Win+A, the menus): the panel glass with the jelly's light blur, dimmed by what is
         // behind it (SolveGlass Tinted), the same corners. (It was frosted, blur 3.5, and its own corner radius.)
         LiquidStyle style = PanelStyle(kRadius);
-        style.blur = 0.6f;
+        if (!useSharedPanelStyle) style.blur = 0.6f;
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         m_content = c.CreateContainerVisual();
@@ -186,6 +187,14 @@ protected:
     void MakeClear() {
         m_frost = std::make_unique<TextFrost>(m_gpu, m_scale);
     }
+
+    void RebuildConfiguredGlass() {
+        auto glass = std::make_unique<LiquidGlass>(m_gpu, m_wallpaperRef, m_behind.get(), PanelStyle(kRadius), m_scale);
+        m_root.Children().InsertAtBottom(glass->Visual());
+        m_root.Children().Remove(m_glass->Visual());
+        m_glass = std::move(glass);
+    }
+    GlassEngine PanelEngine() const { return m_glass->Engine(); }
 
     // ---- building blocks (dips in, px out) ----
     float Px(float d) const { return d * m_scale; }
@@ -614,7 +623,7 @@ private:
             float mh = 76;
             Plate(root, pad, y, w, mh, 20, kCard);
             float ax = pad + 12;
-            if (s.artSize > 0) Picture(root, s.art, s.artSize, ax, y + 12, 52, 11);
+            if (s.art) Picture(root, *s.art, s.artSize, ax, y + 12, 52, 11);
             else {
                 Plate(root, ax, y + 12, 52, 52, 11, 0x26FFFFFF);
                 Centre(Glyph(root, L"\xE8D6", 20, 0, 0, 0.8f), ax, y + 12, 52, 52);
@@ -708,7 +717,7 @@ private:
         Text(root, Ps().nowPlaying, 15, pad + 24, y + 2, 0.97f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         y += 46;
         float side = 208, ax = (m_widthDips - side) / 2;
-        if (s.media && s.artSize > 0) Picture(root, s.art, s.artSize, ax, y, side, 22);
+        if (s.media && s.art) Picture(root, *s.art, s.artSize, ax, y, side, 22);
         else {
             Plate(root, ax, y, side, side, 22, 0x22FFFFFF);
             Centre(Glyph(root, L"\xE8D6", 54, 0, 0, 0.7f), ax, y, side, side);

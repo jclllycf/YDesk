@@ -1,5 +1,0 @@
-<Solution>
-  <Project Path="src/YDesktop.Core/YDesktop.Core.csproj" />
-  <Project Path="src/YDesktop.Host/YDesktop.Host.csproj" />
-  <Project Path="tests/YDesktop.Core.Tests/YDesktop.Core.Tests.csproj" />
-</Solution>

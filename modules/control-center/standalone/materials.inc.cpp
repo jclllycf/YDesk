@@ -10,9 +10,7 @@ namespace notification_material {
 // [glass] material=jelly_volumetric (果冻玻璃 · 立体, Settings): the former readable panel jelly; otherwise
 // 果冻玻璃 · 清澈 below. Read from the settings copy YDesk keeps in this host's temp folder, at each glass made.
 inline bool VolumetricJelly() {
-    wchar_t value[32]{};
-    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, ydesk::SettingsPath().c_str());
-    return !wcscmp(value, L"jelly_volumetric");
+    return ydesk::YDeskMaterial() != L"jelly_clear";
 }
 inline ydesk::LiquidStyle Jelly(float radius) {
     if (VolumetricJelly()) {

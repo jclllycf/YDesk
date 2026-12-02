@@ -114,13 +114,10 @@ private:
         auto trayLoader = program + L"ShellGlass\\xamldump.exe";
         if (GetFileAttributesW(trayLoader.c_str()) == INVALID_FILE_ATTRIBUTES) trayLoader = panelLoader;
 
-        auto processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (processes == INVALID_HANDLE_VALUE) return;
-        DWORD session = 0;
-        ProcessIdToSessionId(GetCurrentProcessId(), &session);
         DWORD shellPids[3]{};
-        HWND windows[] = {FindWindowW(kQuickClass, nullptr), FindWindowW(kNotificationClass, L"Notification Center"),
-                          FindWindowW(kOverflowClass, nullptr)};
+        HWND windows[] = {m_panels ? FindWindowW(kQuickClass, nullptr) : nullptr,
+                          m_panels ? FindWindowW(kNotificationClass, L"Notification Center") : nullptr,
+                          m_tray ? FindWindowW(kOverflowClass, nullptr) : nullptr};
         for (size_t i = 0; i < std::size(windows); ++i) {
             if (i == 2 ? !m_tray : !m_panels) continue;
             if (windows[i] && OnScreen(windows[i])) GetWindowThreadProcessId(windows[i], &shellPids[i]);
@@ -132,17 +129,26 @@ private:
                     GetWindowThreadProcessId(windows[i] = m_observedOwner, &shellPids[i]);
             }
         }
-        PROCESSENTRY32W entry{sizeof(entry)};
-        for (BOOL more = Process32FirstW(processes, &entry); more; more = Process32NextW(processes, &entry)) {
-            int index = _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0 ? 0 :
-                        _wcsicmp(entry.szExeFile, L"ShellExperienceHost.exe") == 0 ? 1 :
-                        _wcsicmp(entry.szExeFile, L"explorer.exe") == 0 ? 2 : -1;
-            DWORD targetSession = 0;
-            if (index >= 0 && (index == 2 ? m_tray : m_panels) && !shellPids[index] &&
-                ProcessIdToSessionId(entry.th32ProcessID, &targetSession) && targetSession == session)
-                shellPids[index] = entry.th32ProcessID;
+        // The desktop shell already identifies the taskbar's Explorer even when
+        // the overflow is closed and standalone folder Explorer processes exist.
+        if (m_tray && !shellPids[2]) GetWindowThreadProcessId(GetShellWindow(), &shellPids[2]);
+        if ((m_panels && (!shellPids[0] || !shellPids[1])) || (m_tray && !shellPids[2])) {
+            auto processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (processes == INVALID_HANDLE_VALUE) return;
+            DWORD session = 0;
+            ProcessIdToSessionId(GetCurrentProcessId(), &session);
+            PROCESSENTRY32W entry{sizeof(entry)};
+            for (BOOL more = Process32FirstW(processes, &entry); more; more = Process32NextW(processes, &entry)) {
+                int index = _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0 ? 0 :
+                            _wcsicmp(entry.szExeFile, L"ShellExperienceHost.exe") == 0 ? 1 :
+                            _wcsicmp(entry.szExeFile, L"explorer.exe") == 0 ? 2 : -1;
+                DWORD targetSession = 0;
+                if (index >= 0 && (index == 2 ? m_tray : m_panels) && !shellPids[index] &&
+                    ProcessIdToSessionId(entry.th32ProcessID, &targetSession) && targetSession == session)
+                    shellPids[index] = entry.th32ProcessID;
+            }
+            CloseHandle(processes);
         }
-        CloseHandle(processes);
 
         auto now = GetTickCount64();
         for (size_t i = 0; i < std::size(shellPids); ++i) {
@@ -243,23 +249,28 @@ private:
         }
         // Quick Settings is in a shell z-band. Use the event handle and the
         // foreground window directly, even when ordinary enumeration omits it.
-        HWND candidates[]{GetForegroundWindow(), m_observedOwner, m_owner,
-                          FindWindowW(kQuickClass, nullptr), FindWindowW(kNotificationClass, L"Notification Center"),
-                          FindWindowW(kNotificationClass, L"通知中心"), FindWindowW(kOverflowClass, nullptr)};
-        for (auto window : candidates) {
-            if (!OnScreen(window)) continue;
+        auto candidate = [&](HWND window) -> Candidate {
+            if (!OnScreen(window)) return {};
             auto layout = shell_glass::Read(window, true);
             if (!layout.sequence) {
                 layout = shell_glass::Read(window);
-                if (layout.surface != shell_glass::Surface::TrayOverflow) continue;
+                if (layout.surface != shell_glass::Surface::TrayOverflow) return {};
             }
             RECT bounds{};
             if (!layout.sequence || !SurfaceEnabled(layout.surface) || !GetWindowRect(window, &bounds) ||
-                layout.size.cx != bounds.right - bounds.left || layout.size.cy != bounds.bottom - bounds.top) continue;
-            if ((window != m_owner || layout.surface != m_layout.surface) && !IsShellOwner(window, layout.surface)) continue;
+                layout.size.cx != bounds.right - bounds.left || layout.size.cy != bounds.bottom - bounds.top) return {};
+            if ((window != m_owner || layout.surface != m_layout.surface) && !IsShellOwner(window, layout.surface)) return {};
             return {window, layout, bounds};
+        };
+        for (auto window : {GetForegroundWindow(), m_observedOwner, m_owner}) {
+            if (auto found = candidate(window); found.owner) return found;
         }
-        return {};
+        if (m_panels) {
+            if (auto found = candidate(FindWindowW(kQuickClass, nullptr)); found.owner) return found;
+            for (auto title : {L"Notification Center", L"通知中心"})
+                if (auto found = candidate(FindWindowW(kNotificationClass, title)); found.owner) return found;
+        }
+        return m_tray ? candidate(FindWindowW(kOverflowClass, nullptr)) : Candidate{};
     }
 
     void ClearReady() {
@@ -272,9 +283,10 @@ private:
         m_firstPaintAt = 0;
     }
     void Hide() {
+        if (!m_owner) return;
         ClearReady();
-        if (m_owner) ShowWindow(m_window, SW_HIDE);
-        if (m_owner && m_pinyinCandidate) m_behind.Clear();
+        ShowWindow(m_window, SW_HIDE);
+        if (m_pinyinCandidate) m_behind.Clear();
         m_owner = nullptr;
         m_openedAt = m_anchorAt = 0;
     }
@@ -345,8 +357,9 @@ private:
             m_scale = scale;
         }
         while (m_pieces.size() < panel.layout.count) {
+            // Every shell surface: YDesk's material (user, 2026-11-29: one material, one look; others were frosted, blur 2).
             LiquidStyle style = PanelStyle(26);
-            style.blur = panel.layout.surface == shell_glass::Surface::Notifications ? 0.6f : 2.0f;
+            style.blur = 0.6f;
             if (panel.layout.surface == shell_glass::Surface::QuickSettings) {
                 style.blur = 0.5f;
                 style.shadowBlur = 12.0f;

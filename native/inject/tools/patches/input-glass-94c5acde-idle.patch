@@ -1,0 +1,123 @@
+YDesk native input renderer performance delta
+
+Applies to the release source of pinyin-glass-tap.dll SHA-256
+94C5ACDE3393EE1EC63EF893110599B883EDD092D19EEA71F90FE92C91C5B18B.
+Source root: .local/winx-and-expressive-2026-11-27/input/source
+Source file SHA-256: E54C12274245EFDD4A08DE53F533744300CB68ADD3026DE9FBA98860572D85BE
+Apply to a separate copy of the release source root.
+
+diff --git a/inject/tools/pinyin_glass_tap.cpp b/inject/tools/pinyin_glass_tap.cpp
+index e847893..264e42e 100644
+--- a/inject/tools/pinyin_glass_tap.cpp
++++ b/inject/tools/pinyin_glass_tap.cpp
+@@ -339,6 +339,8 @@ struct Session {
+     ULONGLONG retryAt = 0;
+     winrt::event_token rendering{};  // the per-frame pass (CompositionTarget::Rendering): the glass follows the bar every frame
+     bool renderingOn = false;
++    bool idle = false;
++    ULONGLONG prepareVoiceUntil = 0;
+     ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
+     UINT_PTR failedSequence = 0;
+     HRESULT lastError = S_OK;
+@@ -668,16 +670,22 @@ struct Session {
+ 
+     void RenderLease() {
+         if (voiceOnly && !ydesk::NativeVoiceGlassEnabled(receiver)) {
+-            Clear();
++            if (!idle) { Clear(); idle = true; }
+             return;
+         }
++        auto now = GetTickCount64();
+         auto frame = protocol::PinyinFrame(candidate, GetCurrentProcessId());
+         const bool visible = frame && ScreenVisible(frame) && ScreenVisible(candidate);
+-        const bool preparingVoice = voiceOnly && renderInside && !voiceWasVisible;
++        const bool preparingVoice = voiceOnly && renderInside && !voiceWasVisible && (visible || now < prepareVoiceUntil);
++        if (voiceOnly && visible) prepareVoiceUntil = now + ydesk::pinyin::VoiceFirstFrame::kMaximumHoldMs;
+         if (!frame || (!visible && !preparingVoice)) {
+-            Clear();
++            if (!idle) Clear();
++            // The original voice renderer prepares the next opening just after a close.
++            // Keep that short path, then stop requesting captures while the HWND is cloaked.
++            idle = !frame || !voiceOnly || now >= prepareVoiceUntil;
+             return;
+         }
++        idle = false;
+         RECT client{};
+         if (!preparingVoice && !protocol::PinyinClientBounds(candidate, client)) {
+             Clear();
+@@ -685,7 +693,6 @@ struct Session {
+         }
+         if (GetTickCount64() < retryAt) return;
+ 
+-        auto now = GetTickCount64();
+         auto pair = MaterialNodes();
+         if (preparingVoice) {
+             if (pair.dictation) HoldVoice(pair, now);
+@@ -1106,6 +1113,7 @@ private:
+         active->receiverPid = session->receiverPid;
+         active->renderInside = session->renderInside;
+         active->voiceOnly = pair.dictation;
++        if (pair.dictation) active->prepareVoiceUntil = GetTickCount64() + ydesk::pinyin::VoiceFirstFrame::kMaximumHoldMs;
+         active->roots = roots;
+         if (!pair.expressive && !pair.dictation) {
+             protocol::Put(session->receiver, protocol::kPinyinCandidateOwner, reinterpret_cast<UINT_PTR>(candidate));
+@@ -1133,6 +1141,21 @@ private:
+     struct ViewHook { std::weak_ptr<Session> session; winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr}; bool pending = false; };
+     static ViewHook& Hook() { static thread_local ViewHook hook; return hook; }
+ 
++    static void SetFrameRendering(std::shared_ptr<Session> const& session, bool enabled) {
++        if (enabled == session->renderingOn) return;
++        try {
++            if (enabled) {
++                session->rendering = media::CompositionTarget::Rendering([session](auto const&, auto const&) {
++                    if (!session->running || !IsWindow(session->candidate)) return;
++                    try { session->RenderLease(); } catch (...) {}
++                });
++            } else {
++                media::CompositionTarget::Rendering(session->rendering);
++            }
++            session->renderingOn = enabled;
++        } catch (...) {}
++    }
++
+     static void StartRenderTimer(std::shared_ptr<Session> const& session,
+                                  std::shared_ptr<Session> const& discovery = {}) {
+         if (session->timerStarted) return;
+@@ -1158,7 +1181,12 @@ private:
+                         reinterpret_cast<UINT_PTR>(session->candidate))
+                         RemovePropW(session->receiver, protocol::kPinyinCandidateOwner);
+                 }
+-                else session->RenderLease();
++                else {
++                    session->RenderLease();
++                    // A hidden voice dispatcher can park its timers. Keep its compositor
++                    // notification armed so reopening a retained window runs this pass immediately.
++                    SetFrameRendering(session, session->voiceOnly || !session->idle);
++                }
+             } catch (...) {
+                 auto status = static_cast<HRESULT>(winrt::to_hresult());
+                 if (session->renderInside && status != session->lastError) {
+@@ -1170,7 +1198,7 @@ private:
+             }
+             if (stopped) {
+                 session->timerStarted = false;
+-                if (session->renderingOn) { try { media::CompositionTarget::Rendering(session->rendering); } catch (...) {} session->renderingOn = false; }
++                SetFrameRendering(session, false);
+                 if (session->running && session->ReceiverAlive()) {
+                     session->candidate = nullptr;
+                     session->thread = 0;
+@@ -1183,13 +1211,7 @@ private:
+         });
+         // Once per frame, after layout and before the frame is drawn: the glass is the bar's size in the same frame (the 16 ms timer ran up to
+         // two frames late: each time the bar widened, its white words sat on the bare page for a moment).
+-        try {
+-            session->rendering = media::CompositionTarget::Rendering([session](auto const&, auto const&) {
+-                if (!session->running || !IsWindow(session->candidate)) return;
+-                try { session->RenderLease(); } catch (...) {}
+-            });
+-            session->renderingOn = true;
+-        } catch (...) {}
++        SetFrameRendering(session, true);
+         timer.Start();
+     }
+ 

@@ -1,5 +1,6 @@
 #pragma once
 #include "dock_pins.h"
+#include "window_motion_anchor.h"
 #include <iomanip>
 #include <set>
 #include <cmath>
@@ -109,7 +110,7 @@ public:
                rect.left<=mi.rcMonitor.left && rect.top<=mi.rcMonitor.top && rect.right>=mi.rcMonitor.right && rect.bottom>=mi.rcMonitor.bottom)
                 return false; // Full-screen games/video keep their own geometry.
         }
-        return IsWindow(h) && !GetWindow(h,GW_OWNER) && (style&WS_CAPTION)==WS_CAPTION && (style&WS_THICKFRAME) &&
+        return IsWindow(h) && !GetWindow(h,GW_OWNER) && !KeepsOwnWindowGeometry(h) && (style&WS_CAPTION)==WS_CAPTION && (style&WS_THICKFRAME) &&
             !(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE));
     }
     static RECT AvailableWork(HMONITOR monitor, RECT nativeWork) {

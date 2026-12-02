@@ -356,6 +356,8 @@ struct Session {
     ULONGLONG retryAt = 0;
     winrt::event_token rendering{};  // the per-frame pass (CompositionTarget::Rendering): the glass follows the bar every frame
     bool renderingOn = false;
+    bool frameVisible = false;
+    bool voiceView = false;
     ULONGLONG readyAt = 0;  // when the glass last showed: a moment without it (a new set of native nodes, a resize) keeps the backgrounds cleared
     UINT_PTR failedSequence = 0;
     HRESULT lastError = S_OK;
@@ -627,6 +629,7 @@ struct Session {
 
     void RenderLease() {
         auto frame = protocol::PinyinFrame(candidate, GetCurrentProcessId());
+        frameVisible = frame && ScreenVisible(frame) && ScreenVisible(candidate);
         RECT client{};
         if (!frame) {
             Clear();
@@ -636,11 +639,12 @@ struct Session {
 
         auto now = GetTickCount64();
         auto pair = MaterialNodes();
+        if (pair.outer) voiceView = pair.dictation;
         if (pair.dictation && !ydesk::NativeVoiceGlassEnabled(receiver)) {
             if (published.sequence) Clear();
             return;
         }
-        bool visible = ScreenVisible(frame) && ScreenVisible(candidate);
+        bool visible = frameVisible;
         bool candidatePanel = renderInside && pair.outer && !pair.expressive && !pair.dictation;
         bool sameNodes = pair.inner && savedInner.get() == pair.inner && savedOuter.get() == pair.outer;
         if (candidatePanel && PrepareCandidate(pair, visible && sameNodes && layer && layer->Attached())) {
@@ -1053,6 +1057,7 @@ private:
         if (IsWindow(owner)) return owner == session->receiver;
         if (!SetPropW(candidate, kInputGlassOwner, session->receiver)) return false;
         auto active = std::make_shared<Session>();
+        active->voiceView = pair.dictation;
         active->candidate = candidate;
         active->thread = thread;
         active->receiver = session->receiver;
@@ -1074,6 +1079,21 @@ private:
     // touching the tree from inside the change notification itself.
     struct ViewHook { std::weak_ptr<Session> session; winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr}; bool pending = false; };
     static ViewHook& Hook() { static thread_local ViewHook hook; return hook; }
+
+    static void SetFrameRendering(std::shared_ptr<Session> const& session, bool enabled) {
+        if (enabled == session->renderingOn) return;
+        try {
+            if (enabled) {
+                session->rendering = media::CompositionTarget::Rendering([session](auto const&, auto const&) {
+                    if (!session->running || !IsWindow(session->candidate)) return;
+                    try { session->RenderLease(); } catch (...) {}
+                });
+            } else {
+                media::CompositionTarget::Rendering(session->rendering);
+            }
+            session->renderingOn = enabled;
+        } catch (...) {}
+    }
 
     static void StartRenderTimer(std::shared_ptr<Session> const& session,
                                  std::shared_ptr<Session> const& discovery = {}) {
@@ -1101,7 +1121,12 @@ private:
                         reinterpret_cast<UINT_PTR>(session->candidate))
                         RemovePropW(session->receiver, protocol::kPinyinCandidateOwner);
                 }
-                else session->RenderLease();
+                else {
+                    // Candidate brushes still prepare in this timer. The retained voice
+                    // window keeps its compositor wakeup when its dispatcher goes idle.
+                    session->RenderLease();
+                    SetFrameRendering(session, session->voiceView || session->frameVisible);
+                }
             } catch (...) {
                 auto status = static_cast<HRESULT>(winrt::to_hresult());
                 if (session->renderInside && status != session->lastError) {
@@ -1113,7 +1138,7 @@ private:
             }
             if (stopped) {
                 session->timerStarted = false;
-                if (session->renderingOn) { try { media::CompositionTarget::Rendering(session->rendering); } catch (...) {} session->renderingOn = false; }
+                SetFrameRendering(session, false);
                 if (session->running && session->ReceiverAlive()) {
                     session->candidate = nullptr;
                     session->thread = 0;
@@ -1126,13 +1151,7 @@ private:
         });
         // Once per frame, after layout and before the frame is drawn: the glass is the bar's size in the same frame (the 16 ms timer ran up to
         // two frames late: each time the bar widened, its white words sat on the bare page for a moment).
-        try {
-            session->rendering = media::CompositionTarget::Rendering([session](auto const&, auto const&) {
-                if (!session->running || !IsWindow(session->candidate)) return;
-                try { session->RenderLease(); } catch (...) {}
-            });
-            session->renderingOn = true;
-        } catch (...) {}
+        SetFrameRendering(session, true);
         timer.Start();
     }
 

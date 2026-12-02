@@ -6,7 +6,8 @@
 #include <map>
 
 namespace ydesk {
-struct LauncherFolder { int tab, id; std::wstring name; bool enabled = true; int columns = 1, rows = 1; };
+struct LauncherFolder { int tab, id; std::wstring name; bool enabled = true; int columns = 1, rows = 1;
+    int place = -1; };  // among the loose apps and the other collections of its tab; -1: before them all
 struct LauncherItemLayout { int folder = -1, order = 1000000; std::wstring name; };
 class LauncherLayout {
 public:
@@ -15,7 +16,10 @@ public:
     std::vector<LauncherFolder> folders;
     std::map<std::pair<int, std::wstring>, LauncherItemLayout> items;
     LauncherLayout() {
-        for (int g = 0; g < kAppGroupCount; ++g) folders.push_back({0, g, Ui().appGroups[g]});
+        // A new PC starts with exactly the layout the user lives in (2026-11-30): these ten, sorted by themselves, and Files.
+        static constexpr wchar_t const* names[kAppGroupCount] = {L"Productivity", L"Internet & Social", L"AI", L"Developer Tools", L"Creative",
+            L"Music & Video", L"Games", L"Utilities", L"System", L"Other"};
+        for (int g = 0; g < kAppGroupCount; ++g) folders.push_back({0, g, names[g]});
         // Desktop app shortcuts start loose; only files/folders get automatic boxes.
         folders.push_back({1, kFilesFolder, LauncherText().files});
     }
@@ -57,7 +61,7 @@ public:
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out << "YDeskLauncher 1\n";
-        for (auto const& f : folders) out << "F " << f.tab << ' ' << f.id << ' ' << f.enabled << ' ' << std::quoted(Utf8(f.name)) << ' ' << f.columns << ' ' << f.rows << '\n';
+        for (auto const& f : folders) out << "F " << f.tab << ' ' << f.id << ' ' << f.enabled << ' ' << std::quoted(Utf8(f.name)) << ' ' << f.columns << ' ' << f.rows << ' ' << f.place << '\n';
         for (auto const& [key, item] : items)
             out << "I " << key.first << ' ' << std::quoted(Utf8(key.second)) << ' ' << item.folder << ' ' << item.order << ' ' << std::quoted(Utf8(item.name)) << '\n';
         out.flush();
@@ -85,6 +89,12 @@ public:
                     if (!(row >> columns >> rows) || columns < 1 || columns > 2 || rows < 1 || rows > 2) return false;
                     candidate.folders.back().columns = columns;
                     candidate.folders.back().rows = rows;
+                    row >> std::ws;  // (older files end here, and older builds stop reading here)
+                    if (!row.eof()) {
+                        int place;
+                        if (!(row >> place) || place < -1 || place > 100000) return false;
+                        candidate.folders.back().place = place;
+                    }
                 }
             } else if (type == 'I') {
                 std::string launch, name; LauncherItemLayout item;

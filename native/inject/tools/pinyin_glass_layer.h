@@ -9,6 +9,7 @@
 #include "../../ydesk/src/launchpad_material.h"
 #include "pinyin_glass_brushes.h"
 #include "expressive_glass_picture.h"
+#include "painted_backdrop_bitmap.h"
 
 namespace ydesk::pinyin {
 
@@ -52,14 +53,18 @@ public:
         auto age = static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - stamp);
         if (expressive && (age < 0 || age >= 350 || head->reserved[0] != HandleToULong(expectedFrame))) return false;
         size_t line = static_cast<size_t>(width) * 4;
-        m_pending.resize(line * height);
         auto const* rows = reinterpret_cast<uint8_t const*>(head + 1);
+        if (expressive && !ExpressiveBackdropHasDetail(rows, bounds, *expressive, stride)) {
+            MemoryBarrier();
+            if (head->seq == seq) seen = seq;
+            return false;
+        }
+        m_pending.resize(line * height);
         for (int y = 0; y < height; ++y)
             memcpy(m_pending.data() + static_cast<size_t>(y) * line, rows + static_cast<size_t>(y) * stride, line);
         MemoryBarrier();
         if (head->seq != seq) return false;  // (written over while copied: the next one)
         seen = seq;
-        if (expressive && !ExpressiveBackdropHasDetail(m_pending.data(), bounds, *expressive)) return false;
         pixels.swap(m_pending);
         place = bounds;
         tick = stamp;
@@ -238,10 +243,9 @@ public:
         bool newPicture = false;
         if (m_live.Take(m_seen, m_pixels, place, tick, frame, expressive ? &outer : nullptr)) {
             if (static_cast<int32_t>(tick - static_cast<uint32_t>(m_fillAt)) >= 0) {
-                winrt::com_ptr<ID2D1Bitmap1> bitmap;
                 int w = place.right - place.left, h = place.bottom - place.top;
-                auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-                if (SUCCEEDED(m_gpu->Dc()->CreateBitmap({static_cast<UINT32>(w), static_cast<UINT32>(h)}, m_pixels.data(), static_cast<UINT32>(w) * 4, &props, bitmap.put()))) {
+                if (auto bitmap = UploadBackdropBitmap(m_gpu->Dc(), m_wallpaper->Bitmap(),
+                    {static_cast<UINT32>(w), static_cast<UINT32>(h)}, m_pixels.data(), static_cast<UINT32>(w) * 4)) {
                     m_wallpaper->UseStill(bitmap, POINT{place.left, place.top});
                     m_place = place;
                     m_havePicture = true;

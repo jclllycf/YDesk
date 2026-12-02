@@ -17,6 +17,7 @@
 #include "log.h"
 #include "productivity_tools.h"
 #include "safe_mode.h"
+#include "soft_art.h"
 
 namespace ydesk {
 inline constexpr wchar_t kToolkitClass[] = L"YDeskToolkit";
@@ -94,9 +95,9 @@ inline LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 
 // ---- the window: one dark card drawn with Direct2D (no GPU service, no composition: it must open when YDesk is stuck) ----
 namespace toolkit_ui {
-struct Row { int id; wchar_t const* glyph; wchar_t const* en; wchar_t const* zh; wchar_t key; bool danger; };
+struct Row { int id; wchar_t const* art; wchar_t const* en; wchar_t const* zh; wchar_t key; bool danger; };
 struct State {
-    ID2D1Factory* d2d = nullptr; IDWriteFactory* dw = nullptr; ID2D1HwndRenderTarget* rt = nullptr;
+    ID2D1Factory* d2d = nullptr; IDWriteFactory* dw = nullptr; ID2D1HwndRenderTarget* rt = nullptr; IWICImagingFactory* wic = nullptr;
     IDWriteTextFormat *title = nullptr, *label = nullptr, *small = nullptr, *icon = nullptr, *keycap = nullptr;
     std::vector<Row> rows; int hover = -1, pressed = -1; bool trackingLeave = false, safe = false, closeHover = false;
     float dpi = 96;
@@ -127,12 +128,16 @@ inline void Draw(HWND hwnd, State& s) {
     s.rt->BeginDraw();
     // YDesk's look in plain Direct2D (no composition: this window has to open when YDesk's own renderer is stuck): the
     // soft grey glass plate of Settings, a sheen along the top, a hairline rim, rounded plates, the YDesk blue.
-    constexpr unsigned kBlue = 0x0A84FF;
     s.rt->Clear(Col(0x38383D));
     ID2D1SolidColorBrush* brush = nullptr; s.rt->CreateSolidColorBrush(Col(0xFFFFFF), &brush);
     auto fill = [&](D2D1_RECT_F r, float radius, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush); };
     auto rim = [&](D2D1_RECT_F r, float radius, D2D1_COLOR_F c, float w = 1.0f) { brush->SetColor(c); s.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush, w); };
     auto text = [&](IDWriteTextFormat* f, std::wstring const& t, D2D1_RECT_F r, D2D1_COLOR_F c) { brush->SetColor(c); s.rt->DrawText(t.c_str(), static_cast<UINT32>(t.size()), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE); };
+    auto art = [&](wchar_t const* name, float x, float y, float size) {
+        auto pixels = SoftArtPixels(s.wic, name, static_cast<int>(std::ceil(size * Scale(s))));
+        ID2D1Bitmap* bitmap = nullptr;
+        if (pixels && SUCCEEDED(s.rt->CreateBitmapFromWicBitmap(pixels.get(), nullptr, &bitmap))) { s.rt->DrawBitmap(bitmap, D2D1::RectF(x, y, x + size, y + size)); bitmap->Release(); }
+    };
     float height = TotalHeight(s);
     {   // the sheen: light from the top edge fading out
         D2D1_GRADIENT_STOP stops[2] = {{0.0f, Col(0xFFFFFF, 0.16f)}, {1.0f, Col(0xFFFFFF, 0.0f)}};
@@ -146,9 +151,7 @@ inline void Draw(HWND hwnd, State& s) {
     }
     rim(D2D1::RectF(0.5f, 0.5f, kWidth - 0.5f, height - 0.5f), 12, Col(0xFFFFFF, 0.22f));
     // Header: blue badge, title, close.
-    fill(D2D1::RectF(kPad, 16, kPad + 32, 48), 10, Col(kBlue));
-    rim(D2D1::RectF(kPad + 0.5f, 16.5f, kPad + 31.5f, 47.5f), 10, Col(0xFFFFFF, 0.35f));
-    text(s.icon, L"\xE713", D2D1::RectF(kPad, 16, kPad + 32, 48), Col(0xFFFFFF));
+    art(L"toolkit", kPad - 2, 14, 37);
     text(s.title, L"YDesk Toolkit", D2D1::RectF(kPad + 44, 10, kWidth - 60, 38), Col(0xFFFFFF));
     text(s.small, ToolText(L"Control and recovery", L"控制与恢复"), D2D1::RectF(kPad + 44, 36, kWidth - 60, 58), Col(0xFFFFFF, 0.62f));
     if (s.closeHover) fill(D2D1::RectF(kWidth - 52, 14, kWidth - 14, 50), 10, Col(0xFF453A, 0.9f));
@@ -166,12 +169,11 @@ inline void Draw(HWND hwnd, State& s) {
         auto const& row = s.rows[i];
         D2D1_RECT_F r = D2D1::RectF(kPad, RowTop(i), kWidth - kPad, RowTop(i) + kRowH);
         bool hot = s.hover == i, down = s.pressed == i;
-        D2D1_COLOR_F base = row.danger ? Col(0xFF453A, hot ? (down ? 0.34f : 0.26f) : 0.14f) : Col(0xFFFFFF, hot ? (down ? 0.26f : 0.19f) : 0.10f);
-        fill(r, 16, base);
-        rim(r, 16, row.danger ? Col(0xFF453A, hot ? 0.45f : 0.22f) : Col(0xFFFFFF, hot ? 0.30f : 0.14f));
+        D2D1_COLOR_F base = row.danger ? Col(0xFF9A90, hot ? (down ? 0.30f : 0.22f) : 0.12f) : Col(0xFFFFFF, hot ? (down ? 0.26f : 0.19f) : 0.10f);
+        fill(r, 20, base);
+        rim(r, 20, row.danger ? Col(0xFF9A90, hot ? 0.34f : 0.16f) : Col(0xFFFFFF, hot ? 0.30f : 0.14f));
         D2D1_RECT_F badge = D2D1::RectF(r.left + 11, r.top + 10, r.left + 43, r.top + 42);
-        fill(badge, 11, row.danger ? Col(0xFF453A, 0.30f) : Col(kBlue, 0.30f));
-        text(s.icon, row.glyph, badge, row.danger ? Col(0xFFB4AE) : Col(0xBFDDFF));
+        art(row.art, badge.left - 1, badge.top - 1, 34);
         text(s.label, ToolText(row.en, row.zh), D2D1::RectF(r.left + 58, r.top, r.right - 56, r.bottom), row.danger ? Col(0xFFD1CE) : Col(0xFFFFFF, 0.96f));
         D2D1_RECT_F cap = D2D1::RectF(r.right - 40, r.top + 15, r.right - 12, r.top + 37);
         fill(cap, 8, Col(0x000000, 0.22f)); rim(cap, 8, Col(0xFFFFFF, 0.14f));
@@ -228,25 +230,28 @@ inline LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 inline bool AskRunningYDesk() {
     HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);  // (StatusBar::kClassName)
     if (!bar) return false;
-    DWORD_PTR ignored = 0;
-    if (!SendMessageTimeoutW(bar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 700, &ignored)) return false;  // stuck: the plain window below
     DWORD pid = 0; GetWindowThreadProcessId(bar, &pid); AllowSetForegroundWindow(pid);
-    return PostMessageW(bar, WM_APP + 44 /*StatusBar::kShowPanelMessage*/, 8, 0) != FALSE;
+    DWORD_PTR accepted = 0;
+    return SendMessageTimeoutW(bar, WM_APP + 44 /*StatusBar::kShowPanelMessage*/, 8, 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 700, &accepted) && accepted != 0;
 }
 
-inline int RunToolkit(HINSTANCE instance) {
-    if (AskRunningYDesk()) return 0;
+inline int RunToolkit(HINSTANCE instance, bool forcePlain = false) {
+    if (!forcePlain && AskRunningYDesk()) return 0;
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\YDesk.Toolkit");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {  // already open: bring it to the front
         if (HWND open = FindWindowW(kToolkitClass, nullptr)) { ShowWindow(open, SW_SHOW); SetForegroundWindow(open); }
+        CloseHandle(single);
         return 0;
     }
     toolkit_ui::State state; state.safe = SafeModeActive(); state.dpi = static_cast<float>(GetDpiForSystem());
     using namespace toolkit_detail;
-    state.rows = {{kOpen, L"\xE713", L"Open YDesk settings", L"打开 YDesk 设置", L'O', false}, {kModules, L"\xE71D", L"Loaded modules", L"已加载的模块", L'M', false},
-                  {kSafe, state.safe ? L"\xE73E" : L"\xEA18", state.safe ? L"Leave safe mode" : L"Safe mode", state.safe ? L"退出安全模式" : L"安全模式", L'S', false},
-                  {kExit, L"\xE7E8", L"Exit YDesk", L"退出 YDesk", L'E', true}, {kClose, L"\xE711", L"Close Toolkit", L"关闭 Toolkit", L'C', false}};
+    state.rows = {{kOpen, L"settings", L"Open YDesk settings", L"打开 YDesk 设置", L'O', false}, {kModules, L"modules", L"Loaded modules", L"已加载的模块", L'M', false},
+                  {kSafe, L"safe", state.safe ? L"Leave safe mode" : L"Safe mode", state.safe ? L"退出安全模式" : L"安全模式", L'S', false},
+                  {kExit, L"power", L"Exit YDesk", L"退出 YDesk", L'E', true}, {kClose, L"close", L"Close Toolkit", L"关闭 Toolkit", L'C', false}};
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &state.d2d);
+    (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    (void)CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(&state.wic));
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&state.dw));
     auto format = [&](wchar_t const* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
         IDWriteTextFormat* f = nullptr; state.dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
@@ -269,11 +274,15 @@ inline int RunToolkit(HINSTANCE instance) {
     int corner = 2; DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE: round*/, &corner, sizeof(corner));
     COLORREF border = 0xFFFFFFFE; DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR: none, the rim is drawn*/, &border, sizeof(border));
     BOOL dark = TRUE; DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd);
+    ShowWindow(hwnd, SW_SHOW);
+    if (!IsWindowVisible(hwnd)) SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    SetForegroundWindow(hwnd);
+    Log(L"Toolkit: standalone recovery window");
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     if (state.rt) state.rt->Release();
     for (auto* f : {state.title, state.label, state.small, state.icon, state.keycap}) if (f) f->Release();
+    if (state.wic) state.wic->Release();
     if (state.dw) state.dw->Release();
     if (state.d2d) state.d2d->Release();
     CloseHandle(single);

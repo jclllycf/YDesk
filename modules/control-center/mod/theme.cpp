@@ -97,9 +97,8 @@ const Theme g_themeYDesk = {{
         L"Height=24"}},
     ThemeTargetStyles{L"Windows.UI.Xaml.Controls.Primitives.Thumb#HorizontalThumb > Windows.UI.Xaml.Controls.Border", {
         L"CornerRadius=12",
-        L"BorderThickness=0.5",
-        L"BorderBrush:=<SolidColorBrush Color=\"#26000000\"/>",
-        L"Background:=<SolidColorBrush Color=\"#FAFFFFFF\"/>"}},
+        L"BorderThickness=0",
+        L"Background:=<SolidColorBrush Color=\"#00FFFFFF\"/>"}},
     ThemeTargetStyles{L"Windows.UI.Xaml.Controls.Primitives.Thumb#HorizontalThumb > Windows.UI.Xaml.Controls.Border > Windows.UI.Xaml.Shapes.Ellipse#SliderInnerThumb", {
         L"Visibility=1"}},  // (1 = Collapsed, as upstream's themes write it)
     // Now Playing: rounded artwork, light text.

@@ -35,7 +35,6 @@
 #include "dock_material.h"
 #include "window_motion_anchor.h"
 #include "shell_minrect.h"
-#include "app_running_state.h"
 #include "window_motion_router.h"
 #include "tray_windows.h"
 #include "strip_reserver.h"
@@ -159,10 +158,12 @@ public:
         s_instance = this;
         DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         m_eventHooks[0] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
-        m_eventHooks[1] = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
+        m_eventHooks[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
         m_eventHooks[2] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
         // Minimized folders and documents go to the right end.
         m_eventHooks[3] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
+        m_eventHooks[4] = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
+        m_eventHooks[5] = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, &Dock::OnWindowEvent, 0, 0, flags);
         PlaceWindow();
         LoadPins();
         Rebuild();
@@ -278,15 +279,23 @@ public:
         SetTimer(m_hwnd, kSoonRefreshTimer, 150, nullptr);
         WakeAnimation();
     }
+    std::function<void()> onAppIconChanged;
+    void ReloadAppIcons() {
+        for (auto& entry : m_entries) if (!entry->leaving && (entry->app.kind == 0 || entry->app.kind == 6 || entry->app.kind == 8)) LoadIcon(*entry);
+        WakeAnimation();
+    }
     // YDesk's own Start (when set): the Windows tile and a lone Windows key open it.
-    std::function<void()> onStart;
+    std::function<void(bool fromWindowsKey)> onStart;
     // Windows' own Start came to the front (Ctrl+Esc, or a key Windows saw
     // after all): YDesk's Start takes its place, and Windows Start closes as
     // it loses the front, so only one Start is ever on screen.
     std::function<void()> onWindowsStart;
     std::function<void(unsigned)> onWinKey;  // a Win+key YDesk took (not X): main routes it
     std::function<void(bool)> onHidden;  // the dock hid for a full-screen app (or came back)
-    std::function<void()> onStageChecked;
+    std::function<void()> onWindowArrangementChanged;
+    bool HasWindowEvents() const {
+        return std::ranges::all_of(m_eventHooks, [](HWINEVENTHOOK hook) { return hook != nullptr; });
+    }
     std::function<void(int)> onVolumeStep;  // wheel over the dock: main routes it to the system volume
 
     // The Apps collection opened or closed: the dock shrinks while it is open.
@@ -302,10 +311,18 @@ public:
         QueueGlass();
     }
     void SetStartOpen(bool open) {
-        if (open && !m_startOpen) m_startStage = m_stage == Stage::Hidden ? Stage::Normal : m_stage;
+        if (open == m_startOpen) return;
+        if (open) m_startStage = m_stage == Stage::Hidden ? Stage::Normal : m_stage;
         m_startOpen = open;
+        PlayStartGlint(open);
         UpdateStage();
         if (open) Raise();
+    }
+    bool StartButtonContains(POINT screen) {
+        if (!InInteractiveZone(screen)) return false;
+        auto at = ToLayout(static_cast<float>(screen.x - m_windowRect.left), static_cast<float>(screen.y - m_windowRect.top));
+        auto* entry = EntryAt(at.x);
+        return entry && entry->app.kind == 1;
     }
 
     void Raise() {
@@ -367,6 +384,11 @@ private:
     static constexpr float kCompactShrink = 0.3f;  // compact dock: 70% size...
     static constexpr float kCompactGap = 4;        // ...resting this many dips above the bottom edge
     static constexpr UINT kRunningMessage = WM_APP + 1;
+    static constexpr UINT kAppActionMessage = WM_APP + 32;
+    static constexpr UINT kPlateMenuMessage = WM_APP + 33;
+    HWND m_platePrevious = nullptr;
+    AppEntry m_plateApp;
+    POINT m_plateAnchor{};
     static constexpr UINT kGlassMessage = WM_APP + 3;
     bool FollowGlassMode(bool poll = false) {
         int epoch = GlassModeEpoch();
@@ -669,6 +691,33 @@ private:
         return on;
     }
 
+    static std::wstring PlateIdentityOf(AppEntry const& app) {
+        if (app.kind == 0 && app.appId.empty() && app.launchPath.empty() && app.targetPath.empty()) return {};
+        return app.kind == 0 ? AppPlateIdentity(ResolveIconApp(app)) : L"dock:" + std::to_wstring(app.kind);
+    }
+    void PlateMenu(AppEntry app, POINT anchor, HWND previous) {
+        auto identity = PlateIdentityOf(app);
+        auto now = OwnIconPlate(identity);
+        std::vector<MenuItem> items{MenuItem::Header(app.name)};
+        for (int i = 0; i < 4; ++i)
+            if (i || app.kind == 0) items.push_back(MenuItem::Command(IconPlateName(i), i + 1, now == kIconPlates[i] || (app.kind != 0 && i == 3 && now == L"auto")));
+        anchor.y = ContextAnchor(0).y;
+        m_menu->ShowDockMenu(std::move(items), anchor, [this, identity](int command) {
+            if (command < 1 || command > 4 || !SetOwnIconPlate(m_hwnd, identity, kIconPlates[command - 1])) return;
+            ReloadAppIcons();
+            if (onAppIconChanged) onAppIconChanged();
+        });
+        // The window that had the keyboard before the first menu has it again after the second.
+        m_menu->OnClosed([this, previous] { if (!m_menu->DismissedByOutsideClick()) HandBack(m_menu->Hwnd(), previous); });
+    }
+    // A second menu where the first was, once that one has closed.
+    void PlateMenuNext(AppEntry app, POINT anchor, HWND previous) {
+        m_platePrevious = previous;
+        m_plateApp = std::move(app);
+        m_plateAnchor = anchor;
+        PostMessageW(m_hwnd, kPlateMenuMessage, 0, 0);
+    }
+
     // Sharp at full magnification: drawn at the largest size it is shown.
     void LoadIcon(Entry& e) {
         auto const& c = m_gpu.Compositor();
@@ -702,9 +751,14 @@ private:
         // A minimized document: the icon Windows gives its type.
         HBITMAP typeIcon = e.app.kind == 7 && e.app.iconPath.starts_with(L".") ? LoadFileTypeIcon(e.app.iconPath, 256) : nullptr;
         if (HBITMAP bitmap = typeIcon ? typeIcon : LoadAppIcon(e.app, 256)) {
-            // A bare glyph (circle, logo, folder) goes on the common plate; a tile stays as it is.
-            bool plate = DockUnifyIcons() && (e.app.kind == 0 || e.app.kind == 8) && !IsTileIcon(bitmap);
-            auto surface = m_gpu.SurfaceFromBitmap(bitmap, px, plate, plate && IsPaleGlyph(bitmap), 0.68f);
+            // The Recycle Bin and Downloads stand as they are, unless the user gives them a plate (right click).
+            auto plate = e.app.kind == 0 ? ChooseIconPlate(ReadIconPixels(bitmap), IconPlateChoice(true), AnyOwnIconPlates() ? OwnIconPlate(PlateIdentityOf(e.app)) : L"auto") :
+                         e.app.kind == 6 || e.app.kind == 8 ? ChooseIconPlate(ReadIconPixels(bitmap), L"none", OwnIconPlate(PlateIdentityOf(e.app))) : IconPlate::None;
+            RECT square{};
+            bool bare = e.app.kind == 0 && plate == IconPlate::None;
+            bool round = bare && SquareTile(ReadIconPixels(bitmap), square);
+            bool art = round || (bare && ArtBounds(ReadIconPixels(bitmap), square));
+            auto surface = m_gpu.SurfaceFromBitmap(bitmap, px, plate != IconPlate::None, plate == IconPlate::Dark, 0.68f, art ? &square : nullptr, 0.04f, round);
             DeleteObject(bitmap);
             auto brush = c.CreateSurfaceBrush(surface);
             brush.Stretch(wuc::CompositionStretch::Uniform);
@@ -858,17 +912,24 @@ private:
     }
 
     // ---- layout -------------------------------------------------------------
+    // Neither question is put to the shell with SHAppBarMessage: from this process that request goes to the tray
+    // bridge's stand-in Shell_TrayWnd, which passes it to Explorer's taskbar and waits up to 4 s for it. While Explorer
+    // starts (a material switch, a restart) that wait froze the Dock for the whole 4 s (log 2026-12-01 03:25 and 03:35:
+    // "Dock message 0x8001 took 4000 ms", user: "dock栏突然卡住了"). Both answers are read without any message.
+    // Auto-hide: the flag Explorer keeps for its taskbar (StuckRects3 Settings, byte 8, bit 0).
     static bool TaskbarAutoHidden() {
-        APPBARDATA abd{sizeof(abd)};
-        Busy busy(L"SHAppBarMessage(ABM_GETSTATE)");
-        return (SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0;
+        BYTE settings[64]{};
+        DWORD size = sizeof(settings);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3", L"Settings",
+                         RRF_RT_REG_BINARY, nullptr, settings, &size) != ERROR_SUCCESS || size < 9) return false;
+        return (settings[8] & 0x01) != 0;
     }
 
-    // The Windows taskbar moved to the top of the screen (a menu bar).
+    // The Windows taskbar moved to the top of the screen (a menu bar): where Explorer's own taskbar window is.
     static bool TaskbarAtTop() {
         APPBARDATA abd{sizeof(abd)};
-        Busy busy(L"SHAppBarMessage(ABM_GETTASKBARPOS) in dock");
-        if (!SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) return false;
+        HWND taskbar = ExplorerTaskbar();
+        if (!taskbar || !GetWindowRect(taskbar, &abd.rc)) return false;
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(MonitorFromRect(&abd.rc, MONITOR_DEFAULTTOPRIMARY), &mi);
         return abd.rc.bottom <= (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 && abd.rc.right - abd.rc.left > abd.rc.bottom - abd.rc.top;
@@ -952,7 +1013,9 @@ private:
         LONG top = m_windowRect.top + static_cast<LONG>(std::lround(PillTop() + height - height * scale + drop));
         // Native Win+X anchors to the existing Start tile, not the status bar.
         auto start = ToScreen(RestLeft() + Px(m_metrics.pad + m_metrics.icon / 2), PillTop());
-        SetPropW(m_hwnd, L"YDesk.StartAnchorX", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(std::lround(start.x))));
+        auto anchor = static_cast<LONG>(std::lround(start.x));
+        if (anchor != m_publishedStartAnchor && SetPropW(m_hwnd, L"YDesk.StartAnchorX", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(anchor))))
+            m_publishedStartAnchor = anchor;
         if (top == m_publishedDockTop || !m_hwnd) return;
         if (!SetPropW(m_hwnd, MAKEINTATOM(kDockTopProperty), reinterpret_cast<HANDLE>(static_cast<INT_PTR>(top)))) return;
         m_publishedDockTop = top;
@@ -1119,6 +1182,11 @@ private:
     }
     D2D1_POINT_2F ToLayout(LPARAM lp) const { return ToLayout(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp))); }
 
+    POINT ContextAnchor(float x, float gap = 14.0f) const {
+        auto at = ToScreen(x, m_pill.y - Px(gap));
+        return {std::lround(at.x), std::lround(at.y)};
+    }
+
     // Where the glass really is on screen (shrunk or not), with a little
     // room for the blur: only windows under it are captured.
     RECT BehindBand() const {
@@ -1232,7 +1300,6 @@ private:
             if (!hide) QueueGlass();  // what is behind changed while the dock was away
             if (onHidden) onHidden(hide);
         }
-        if (onStageChecked) onStageChecked();
         float target = stage == Stage::Compact ? 1.0f : 0.0f;
         if (m_compact.target == target) return;
         m_compact.target = target;
@@ -1249,23 +1316,41 @@ private:
     }
 
     int m_wheel = 0, m_wheelDir = 0, m_wheelOpposite = 0; ULONGLONG m_wheelAt = 0;
+    std::wstring m_middleAppKey;
+    float m_middleDownX = 0;
+    bool m_middleCtrl = false;
 
     // Middle click closes the app's windows; Ctrl + middle click ends its process (never Explorer, Windows or YDesk: AppTaskTargets).
     void OnMiddleClick(float x, bool ctrl) {
-        if (SafeModeActive()) return;
+        auto pressed = std::exchange(m_middleAppKey, {});
+        ctrl |= std::exchange(m_middleCtrl, false);
+        if (pressed.empty() || SafeModeActive()) return;
         Entry* e = EntryAt(x);
-        if (!e || e->app.kind != 0) return;
+        // Hover magnification can move the slots between press and release.
+        if (!e || pressed != KeyOf(e->app)) {
+            if (std::abs(x - m_middleDownX) >= Px(12)) return;
+            auto it = std::ranges::find_if(m_entries, [&](auto const& slot) {
+                return !slot->leaving && slot->app.kind == 0 && KeyOf(slot->app) == pressed;
+            });
+            if (it == m_entries.end()) return;
+            e = it->get();
+        }
         AppEntry app = e->app;
         std::erase_if(app.windows, [](HWND w) { return !IsWindow(w); });
-        if (app.windows.empty()) return;
         if (ctrl) {
             if (GetPrivateProfileIntW(L"dock", L"middlekill", 1, SettingsPath().c_str()) == 0) return;
-            auto targets = AppTaskTargets::Capture(app.targetPath);
-            if (targets->Empty()) { Log(L"Dock: Ctrl+middle click on %ls: protected app, nothing ended", app.name.c_str()); return; }
-            Log(L"Dock: Ctrl+middle click ends %ls", app.name.c_str());
-            targets->End();
+            const HWND dock = m_hwnd;
+            std::thread([app = std::move(app), dock] {
+                HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if (FAILED(initialized)) return;
+                auto targets = AppTaskTargets::Capture(app);
+                if (targets->Empty()) Log(L"Dock: Ctrl+middle on %ls: no eligible process", app.name.c_str());
+                else Log(L"Dock: Ctrl+middle on %ls: %u process(es) could not be ended", app.name.c_str(), targets->End());
+                CoUninitialize();
+                PostMessageW(dock, kAppActionMessage, 0, 0);
+            }).detach();
         } else {
-            if (GetPrivateProfileIntW(L"dock", L"middleclose", 1, SettingsPath().c_str()) == 0) return;
+            if (app.windows.empty() || GetPrivateProfileIntW(L"dock", L"middleclose", 1, SettingsPath().c_str()) == 0) return;
             Log(L"Dock: middle click closes %ls", app.name.c_str());
             CloseApp(app);
         }
@@ -1321,9 +1406,10 @@ private:
     static LRESULT CALLBACK MouseHitTest(int code, WPARAM wp, LPARAM lp) {
         Dock* self = s_instance;
         if (code == HC_ACTION && self) {
-            if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN)
+            bool buttonDown = wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN;
+            if (buttonDown)
                 PostMessageW(self->m_hwnd, kPointerDownMessage, 0, 0);  // (the jump-list hold timer belongs to the UI thread)
-            if (wp == WM_MOUSEMOVE || wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
+            if (wp == WM_MOUSEMOVE || buttonDown) {
                 Zone z;
                 {
                     std::lock_guard lock(self->m_zoneMutex);
@@ -1377,19 +1463,24 @@ private:
         auto began = GetTickCount64();
         m_activationUntil = began + (m_activationTarget ? 1600 : 8000);
         m_activationAlternateAt = began + 250;
+        m_activationTriedHandoff = false;
         LASTINPUTINFO input{sizeof(input)};
         GetLastInputInfo(&input); m_activationInput = input.dwTime;
         if (m_activationTarget) {
-            m_launchPending.erase(WindowAppKey(app));
+            m_launchPending.erase(KeyOf(app));
+            if (IsIconic(m_activationTarget) && IsSettingsWindow(m_activationTarget) && RestoreSettingsWindow(m_activationTarget)) {
+                m_activationTarget = nullptr;
+                SetTimer(m_hwnd, kSoonRefreshTimer, 250, nullptr);
+                return;
+            }
             m_placement.Remember(m_activationTarget);
-            PrepareWindowMotion(m_activationTarget);
             m_placement.FitExisting(m_activationTarget);
             GetWindowThreadProcessId(m_activationTarget, &m_activationPid);
-            if (BringToFront(m_activationTarget)) { m_placement.FitExisting(m_activationTarget); Log(L"Dock activate: foreground confirmed"); return; }
+            if (BringToFront(m_activationTarget, false)) { m_placement.FitExisting(m_activationTarget); Log(L"Dock activate: foreground confirmed"); return; }
         } else {
             m_activationPid = 0;
             if (!LaunchFromDock(app)) { Log(L"Dock launch: request failed"); return; }
-            if (auto pending = m_launchPending.find(WindowAppKey(app)); pending != m_launchPending.end())
+            if (auto pending = m_launchPending.find(KeyOf(app)); pending != m_launchPending.end())
                 m_activationUntil = pending->second;
             Refresh();
         }
@@ -1399,17 +1490,24 @@ private:
     void RetryActivation() {
         HWND front = GetForegroundWindow();
         LASTINPUTINFO input{sizeof(input)}; GetLastInputInfo(&input);
-        if (GetTickCount64() >= m_activationUntil ||
+        auto now = GetTickCount64();
+        if (m_activationTarget && WindowIdentity::Read(m_activationTarget).pid == m_activationPid &&
+            IsActivationForeground(m_activationTarget, front)) {
+            FinishActivation();
+            return;
+        }
+        if (now >= m_activationUntil ||
             (input.dwTime != m_activationInput && front != m_activationOrigin && front != m_hwnd && front != m_activationTarget)) {
-            Log(L"Dock activate: stopped retry (%ls)", GetTickCount64() >= m_activationUntil ? L"deadline" : L"new user selection");
-            KillTimer(m_hwnd, kActivationTimer); return;
+            StopActivation(now >= m_activationUntil ? L"deadline" : L"new user selection");
+            return;
         }
         if (!m_activationTarget) {
             for (auto const& running : m_running) if (SameApp(m_activationApp, running) || SameProgram(m_activationApp, running)) {
                 m_activationTarget = AppActivationTarget(running);
                 if (m_activationTarget) {
                     GetWindowThreadProcessId(m_activationTarget, &m_activationPid);
-                    m_launchPending.erase(WindowAppKey(m_activationApp));
+                    m_launchPending.erase(KeyOf(m_activationApp));
+                    m_activationAlternateAt = now + 250;
                 }
                 break;
             }
@@ -1417,20 +1515,40 @@ private:
         }
         DWORD pid = 0; GetWindowThreadProcessId(m_activationTarget, &pid);
         if (pid != m_activationPid || !IsWindow(m_activationTarget)) {
-            if (!TryAlternateActivation()) {
-                Log(L"Dock activate: target closed");
-                KillTimer(m_hwnd, kActivationTimer);
-            }
+            if (!TryAlternateActivation()) StopActivation(L"target closed");
         } else {
-            PrepareWindowMotion(m_activationTarget);
-            if (BringToFront(m_activationTarget)) {
-                m_placement.FitExisting(m_activationTarget);
-                Log(L"Dock activate: foreground confirmed after retry");
-                KillTimer(m_hwnd, kActivationTimer);
-            } else if (GetTickCount64() >= m_activationAlternateAt) {
-                TryAlternateActivation();
+            if (BringToFront(m_activationTarget, false)) {
+                FinishActivation();
+            } else if (now >= m_activationAlternateAt) {
+                if (m_activationTriedHandoff) TryAlternateActivation();
+                else TryForegroundHandoff();
             }
         }
+    }
+
+    void FinishActivation() {
+        m_placement.FitExisting(m_activationTarget);
+        Log(L"Dock activate: foreground confirmed after retry");
+        KillTimer(m_hwnd, kActivationTimer);
+    }
+
+    void StopActivation(wchar_t const* reason) {
+        KillTimer(m_hwnd, kActivationTimer);
+        if (GetForegroundWindow() == m_hwnd && IsWindowVisible(m_activationOrigin) && !IsIconic(m_activationOrigin))
+            SetForegroundWindow(m_activationOrigin);
+        Log(L"Dock activate: stopped retry (%ls)", reason);
+    }
+
+    void TryForegroundHandoff() {
+        // A click can reach the no-activate Dock without giving it the
+        // foreground. Hand it off once without joining another input queue.
+        m_activationTriedHandoff = true;
+        m_activationAlternateAt = GetTickCount64() + 250;
+        if (IsHungAppWindow(m_activationTarget)) return;
+        Log(L"Dock activate: foreground handoff for %ls", m_activationApp.name.c_str());
+        if (IsWindowVisible(m_hwnd)) SetForegroundWindow(m_hwnd);
+        if (BringToFront(m_activationTarget, false)) FinishActivation();
+        else SwitchToThisWindow(m_activationTarget, TRUE);
     }
 
     bool TryAlternateActivation() {
@@ -1442,13 +1560,9 @@ private:
             m_activationTarget = candidate.hwnd;
             m_activationPid = candidate.pid;
             m_activationAlternateAt = GetTickCount64() + 250;
+            m_activationTriedHandoff = false;
             Log(L"Dock activate: trying another window of %ls", m_activationApp.name.c_str());
-            PrepareWindowMotion(m_activationTarget);
-            if (BringToFront(m_activationTarget)) {
-                m_placement.FitExisting(m_activationTarget);
-                Log(L"Dock activate: foreground confirmed after retry");
-                KillTimer(m_hwnd, kActivationTimer);
-            }
+            if (BringToFront(m_activationTarget, false)) FinishActivation();
             return true;
         }
         return false;
@@ -1478,7 +1592,17 @@ private:
 
     // ---- live window events: what is in front, and what moved behind -------
     static void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (!s_instance || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+        if (!s_instance) return;
+        if (event == EVENT_SYSTEM_DESKTOPSWITCH ||
+            (event == EVENT_OBJECT_REORDER && idObject == OBJID_CLIENT && idChild == CHILDID_SELF && hwnd == GetDesktopWindow())) {
+            if (s_instance->onWindowArrangementChanged) s_instance->onWindowArrangementChanged();
+            return;
+        }
+        if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+        // A destroyed window may already have lost its root. Its removal can expose any corner.
+        bool topLevel = event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd;
+        if (topLevel && s_instance->onWindowArrangementChanged) s_instance->onWindowArrangementChanged();
+        if (event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED) return;
         if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND || event == EVENT_SYSTEM_FOREGROUND) {
             s_instance->m_placement.Remember(hwnd);
             SetTimer(s_instance->m_hwnd, kPlacementTimer, 500, nullptr);
@@ -1496,13 +1620,17 @@ private:
         }
         if (event == EVENT_SYSTEM_FOREGROUND) {
             s_instance->m_lastForeground = hwnd;
-            if (IsStartWindow(hwnd)) s_instance->PlayStartGlint();
+            const bool nativeStart = IsStartWindow(hwnd);
+            if (!s_instance->onStart && nativeStart != s_instance->m_nativeStartOpen) {
+                s_instance->m_nativeStartOpen = nativeStart;
+                s_instance->PlayStartGlint(nativeStart);
+            }
             // Windows Start hands the keyboard to its search box, so what comes
             // to the front may be titled "Search": whether it is Start is
             // decided by Start's own window being on screen.
-            if (s_instance->onWindowsStart && IsStartWindow(hwnd)) PostMessageW(s_instance->m_hwnd, kWindowsStartMessage, 0, 0);
+            if (s_instance->onWindowsStart && nativeStart) PostMessageW(s_instance->m_hwnd, kWindowsStartMessage, 0, 0);
             s_instance->UpdateStage();
-        } else if (GetAncestor(hwnd, GA_ROOT) == hwnd) {
+        } else if (topLevel) {
             // A window moved, appeared, hid or changed z-order: the glass follows at once.
             s_instance->QueueBehind();
             if (hwnd == s_instance->m_lastForeground) s_instance->UpdateStage();
@@ -1741,34 +1869,34 @@ private:
         SendInput(4, keys, sizeof(INPUT));
     }
 
-    // Start opening (from the button or the Windows key): the Windows logo's
-    // press, as the Start button does it: the four panes draw in towards the
-    // middle, then spring back out with a small overshoot, one after another,
-    // on the compositor.
-    void PlayStartGlint() {
-        auto now = Clock::now();
-        if (!m_startPanes[0] || !MotionAllowed() || now - m_lastGlint < std::chrono::milliseconds(700)) return;
-        m_lastGlint = now;
+    // The four panes draw toward the middle, then spring back out in order.
+    void PlayStartGlint(bool opening) {
+        if (!m_startPanes[0]) return;
         auto const& c = m_gpu.Compositor();
         auto parent = m_startPanes[0].Parent();
         if (!parent) return;
+        if (!MotionAllowed()) {
+            for (auto& pane : m_startPanes) { pane.StopAnimation(L"Scale"); pane.Scale({1, 1, 1}); }
+            return;
+        }
         auto size = parent.Size();
         auto in = c.CreateCubicBezierEasingFunction({0.4f, 0.0f}, {0.6f, 1.0f});
         auto out = c.CreateCubicBezierEasingFunction({0.2f, 0.9f}, {0.3f, 1.25f});
-        constexpr int kOrder[4] = {0, 1, 3, 2};  // around the logo, clockwise
+        auto settle = c.CreateCubicBezierEasingFunction({0.4f, 0.0f}, {0.4f, 1.0f});
         for (int step = 0; step < 4; step++) {
-            int pane = kOrder[step];
+            int pane = StartMotionPane(opening, step);
             auto& v = m_startPanes[pane];
-            // Each pane shrinks towards the logo's centre, not its own.
             float px = StartPaneCenter(pane, false) * size.x, py = StartPaneCenter(pane, true) * size.y;
             v.CenterPoint({(px + size.x / 2) / 2, (py + size.y / 2) / 2, 0});
+            auto glint = StartPaneGlint(step);
             auto press = c.CreateVector3KeyFrameAnimation();
-            press.InsertKeyFrame(0.0f, {1, 1, 1});
-            press.InsertKeyFrame(0.32f, {0.78f, 0.78f, 1}, in);
-            press.InsertKeyFrame(0.72f, {1.07f, 1.07f, 1}, out);
-            press.InsertKeyFrame(1.0f, {1, 1, 1});
-            press.Duration(std::chrono::milliseconds(520));
-            press.DelayTime(std::chrono::milliseconds(28 * step));
+            // Reversing mid-animation starts from the current pane scale.
+            press.InsertExpressionKeyFrame(0.0f, L"this.StartingValue");
+            if (glint.delayMs) press.InsertExpressionKeyFrame(glint.KeyFrame(0.0f), L"this.StartingValue");
+            press.InsertKeyFrame(glint.KeyFrame(0.32f), {glint.inwardScale, glint.inwardScale, 1}, in);
+            press.InsertKeyFrame(glint.KeyFrame(0.72f), {glint.outwardScale, glint.outwardScale, 1}, out);
+            press.InsertKeyFrame(1.0f, {1, 1, 1}, settle);
+            press.Duration(std::chrono::milliseconds(glint.TotalMs()));
             v.StartAnimation(L"Scale", press);
         }
     }
@@ -1818,6 +1946,7 @@ private:
         for (auto const& e : m_entries) {
             if (e->leaving || (e->app.kind != 0 && e->app.kind != 7)) continue;
             for (HWND window : e->app.windows) {
+                if (!AllowsDockMinimizeTarget(window)) continue;
                 if (std::any_of(targets.begin(), targets.end(), [window](auto const& t) { return t.window == window; })) continue;
                 DWORD pid = 0;
                 if (auto rect = IconRectFor(window); rect && GetWindowThreadProcessId(window, &pid))
@@ -1831,28 +1960,63 @@ private:
         if (m_trayWindows.Restore(WindowAppKey(app))) return true;
         auto now = GetTickCount64();
         std::erase_if(m_launchPending, [now](auto const& item) { return item.second <= now; });
-        auto key = WindowAppKey(app);
+        auto key = KeyOf(app);
         bool hasWindow = std::any_of(app.windows.begin(), app.windows.end(), [](HWND h) {
             return IsWindow(h) && (IsWindowVisible(h) || IsIconic(h));
         });
         if (hasWindow) m_launchPending.erase(key);
-        // Repeated clicks while a new process is creating its first window
+        // Repeated clicks while the first window is opening
         // continue the existing activation attempt, without relaunch or bounce.
-        if (m_launchPending.contains(key)) return true;
-        auto running = hasWindow ? std::optional<bool>(true) : IsAppRunning(app.targetPath, app.appId);
-        bool launched = LaunchApp(app);
-        if (!launched) return false;
+        if (m_launchRequests.contains(key) || m_launchPending.contains(key)) return true;
+        if (app.launchPath.empty()) return false;
+        auto result = std::make_shared<std::atomic<LaunchResult>>(LaunchResult::Pending);
+        const HWND dock = m_hwnd;
+        m_launchRequests.emplace(key, result);
+        try {
+            std::thread([app, hasWindow, result, now, dock] {
+                LaunchResult outcome = LaunchResult::Failed;
+                HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if (SUCCEEDED(initialized)) {
+                    // A resident process is not necessarily an open app window.
+                    if (LaunchApp(app, true)) outcome = hasWindow ? LaunchResult::Opened : LaunchResult::FirstWindowRequest;
+                    CoUninitialize();
+                }
+                Log(L"Dock launch: %ls %ls after %llu ms", app.name.c_str(),
+                    outcome == LaunchResult::Failed ? L"failed" : L"submitted", GetTickCount64() - now);
+                result->store(outcome);
+                PostMessageW(dock, kAppActionMessage, 0, 0);
+            }).detach();
+        } catch (std::system_error const&) {
+            m_launchRequests.erase(key);
+            return false;
+        }
         if (!hasWindow) m_launchPending[key] = now + 8000;
-        if (ShouldStartDockLaunchBounce(launched, running.value_or(true), false, MotionAllowed())) {
-            for (auto const& entry : m_entries) {
-                if (!entry->leaving && entry->app.kind == 0 && WindowAppKey(entry->app) == key) {
-                    entry->bounceT = 0;
-                    WakeAnimation();
-                    break;
+        return true;
+    }
+
+    void FinishAppActions() {
+        for (auto it = m_launchRequests.begin(); it != m_launchRequests.end();) {
+            auto const& [key, result] = *it;
+            auto outcome = result->load();
+            if (outcome == LaunchResult::Pending) { ++it; continue; }
+            if (outcome == LaunchResult::Failed) {
+                m_launchPending.erase(key);
+                if (!m_activationTarget && KeyOf(m_activationApp) == key) KillTimer(m_hwnd, kActivationTimer);
+            }
+            if (ShouldStartDockLaunchBounce(outcome != LaunchResult::Failed, outcome != LaunchResult::FirstWindowRequest,
+                                            false, MotionAllowed())) {
+                for (auto const& entry : m_entries) {
+                    if (!entry->leaving && entry->app.kind == 0 && entry->key == key) {
+                        entry->bounceT = 0;
+                        WakeAnimation();
+                        Log(L"Dock launch bounce: %ls", entry->app.name.c_str());
+                        break;
+                    }
                 }
             }
+            it = m_launchRequests.erase(it);
         }
-        return true;
+        Refresh();
     }
 
     // Native Start or Search on screen; hidden/cloaked shells are not active UI.
@@ -1904,8 +2068,7 @@ private:
     void OnClick(Entry* e) {
         if (!e || e->app.kind == 3) return;
         if (e->app.kind == 1) {
-            PlayStartGlint();
-            if (onStart) onStart();
+            if (onStart) onStart(false);
             else OpenStart();
             return;
         }
@@ -1966,8 +2129,10 @@ private:
         return false;
     }
 
-    void ShowAppContext(AppEntry app, POINT anchor, JumpListSnapshot list) {
-        enum { kLaunch = 1, kPin, kClose, kEndTask, kMinimizeToTray, kKeepBars, kDestination = 1000 };
+    void ShowAppContext(Entry const& entry, JumpListSnapshot list) {
+        AppEntry app = entry.app;
+        POINT anchor = ContextAnchor(entry.x + entry.width / 2);
+        enum { kLaunch = 1, kPin, kClose, kEndTask, kMinimizeToTray, kKeepBars, kChooseIcon, kResetArtwork, kPlates, kDestination = 1000 };
         std::vector<MenuItem> items;
         std::vector<JumpDestination> destinations;
         for (auto& group : list.groups) {
@@ -1990,17 +2155,27 @@ private:
         if (!app.windows.empty()) items.push_back(MenuItem::Command(trayReachable ? ToolText(L"Minimize to tray", L"缩小到托盘") :
             ToolText(L"Minimize to tray (enable system tray)", L"缩小到托盘（需启用托盘）"), kMinimizeToTray, false, trayReachable));
         if (!app.windows.empty()) items.push_back(MenuItem::Command(app.windows.size() > 1 ? Ui().closeAllWindows : Ui().closeWindow, kClose));
-        auto targets = AppTaskTargets::Capture(app.targetPath);
+        auto targets = AppTaskTargets::Capture(app);
         if (!targets->Empty()) items.push_back(MenuItem::Command(ToolText(L"End task", L"结束任务"), kEndTask));
         auto appKey = WindowAppKey(app);
         bool cover = m_maximizePreferences.CoversBars(appKey);
         items.push_back(MenuItem::Separator());
+        items.push_back(MenuItem::Command(ToolText(L"Choose icon…", L"选择图标…"), kChooseIcon));
+        if (!AppIconOverride(ResolveIconApp(app)).empty()) items.push_back(MenuItem::Command(ToolText(L"Undo the chosen icon", L"撤销自选图标"), kResetArtwork));
+        items.push_back(MenuItem::Command(ToolText(L"Icon plate ›", L"图标底板 ›"), kPlates));
         items.push_back(MenuItem::Command(ToolText(L"Keep Dock and status bar when maximized", L"最大化时保留 Dock 和状态栏"), kKeepBars, !cover));
         Log(L"Dock menu: %ls, %zu group(s), %zu destination(s), read=%llu ms", app.name.c_str(), list.groups.size(), destinations.size(), GetTickCount64()-m_jumpStarted);
         HWND previous = GetForegroundWindow();
-        m_menu->ShowAbove(std::move(items), anchor, [this, app, appKey, cover, previous, targets, destinations = std::move(destinations)](int command) {
+        m_menu->ShowDockMenu(std::move(items), anchor, [this, app, anchor, appKey, cover, previous, targets, destinations = std::move(destinations)](int command) {
+            if (command == kPlates) return PlateMenuNext(app, anchor, previous);
             if (command == kPin) SetKept(app, !app.pinned);
             else if (command == kClose) CloseApp(app);
+            else if (command == kChooseIcon || command == kResetArtwork) {
+                if (PickAppIcon(m_hwnd, ResolveIconApp(app), command == kResetArtwork)) {
+                    ReloadAppIcons();
+                    if (onAppIconChanged) onAppIconChanged();
+                }
+            }
             else if (command == kKeepBars) {
                 if (!m_maximizePreferences.Set(appKey, !cover)) {
                     MessageBoxW(m_hwnd, ToolText(L"Could not save the maximize preference.", L"无法保存最大化显示选项。"),
@@ -2029,7 +2204,7 @@ private:
                 if (!InvokeJumpDestination(destinations[command-kDestination], m_hwnd)) Log(L"Dock menu: Shell destination invocation failed");
             }
             SetTimer(m_hwnd, kSoonRefreshTimer, 400, nullptr);
-        }, false);
+        });
     }
 
     void FinishAppContext() {
@@ -2042,7 +2217,10 @@ private:
         // A late Shell reply must not open over the user's next action.
         HWND foreground = GetForegroundWindow();
         if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (foreground != m_jumpForeground && foreground != m_hwnd)) return;
-        ShowAppContext(m_jumpApp, m_jumpAnchor, std::move(list));
+        auto entry = std::ranges::find_if(m_entries, [&](auto const& slot) {
+            return !slot->leaving && slot->key == m_jumpEntryKey;
+        });
+        if (entry != m_entries.end() && !m_hiddenForFullscreen) ShowAppContext(**entry, std::move(list));
     }
 
     // App actions and destinations; taskbar-wide controls live on the empty shelf.
@@ -2067,11 +2245,9 @@ private:
         AppEntry app = e ? e->app : AppEntry{};
         bool isApp = e && app.kind == 0;
         if (isApp) {
+            m_jumpEntryKey = e->key;
             m_menu->Close();
             if (onBeforeActivate) onBeforeActivate();
-            m_jumpApp = app;
-            auto at = ToScreen(e->x + e->width / 2, m_pill.y);
-            m_jumpAnchor = {static_cast<LONG>(at.x), static_cast<LONG>(at.y - Px(14))};
             m_jumpStarted = GetTickCount64();
             m_jumpForeground = GetForegroundWindow();
             m_jumpRequest.Start(app);
@@ -2081,7 +2257,7 @@ private:
         enum { kQuit = 4, kShrinkMaximized, kKeepMaximized };
         std::vector<MenuItem> items;
         // The right end: Downloads, the Recycle Bin, a minimized window.
-        enum { kFolderOpen = 200, kBinOpen, kBinEmpty, kWindowRestore, kWindowClose };
+        enum { kFolderOpen = 200, kBinOpen, kBinEmpty, kWindowRestore, kWindowClose, kEndPlates };
         if (e && (app.kind == 6 || app.kind == 7 || app.kind == 8)) {
             items.push_back(MenuItem::Header(app.name));
             if (app.kind == 6) items.push_back(MenuItem::Command(Ui().openInExplorer, kFolderOpen));
@@ -2089,6 +2265,7 @@ private:
                 items.push_back(MenuItem::Command(Ui().open, kBinOpen));
                 items.push_back(MenuItem::Command(Ui().emptyTrash, kBinEmpty, false, m_trashFull));
             }
+            if (app.kind != 7) items.push_back(MenuItem::Command(ToolText(L"Icon plate ›", L"图标底板 ›"), kEndPlates));
             if (app.kind == 7) {
                 items.push_back(MenuItem::Command(Ui().restoreWindow, kWindowRestore));
                 items.push_back(MenuItem::Command(Ui().closeWindow, kWindowClose));
@@ -2107,8 +2284,10 @@ private:
             items.push_back(MenuItem::Command(Ui().quitYDesk, kQuit));
         }
         if (items.empty()) return;
-        POINT anchor{screen.x, static_cast<LONG>(ToScreen(0, m_pill.y).y - Px(14))};
-        m_menu->ShowAbove(std::move(items), anchor, [this, app](int cmd) {
+        POINT anchor{screen.x, ContextAnchor(0).y};
+        HWND previous = GetForegroundWindow();
+        m_menu->ShowDockMenu(std::move(items), anchor, [this, app, anchor, previous](int cmd) {
+            if (cmd == kEndPlates) return PlateMenuNext(app, anchor, previous);
             if (cmd == 20) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
             if (cmd == 21) ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
             if (cmd == kFolderOpen) ShellExecuteW(nullptr, L"open", app.launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -2127,7 +2306,7 @@ private:
             }
             if (cmd == kQuit) PostQuitMessage(0);
             SetTimer(m_hwnd, kSoonRefreshTimer, 600, nullptr);
-        }, false);
+        });
     }
 
     // Win+X: Windows' quick link menu, YDesk's own, above the Windows button.
@@ -2165,8 +2344,7 @@ private:
                 break;
             }
         }
-        auto at = ToScreen(x, m_pill.y);
-        m_menu->ShowAbove(std::move(items), {static_cast<LONG>(at.x), static_cast<LONG>(at.y - Px(8))}, [this](int id) { RunWinX(id); }, false);
+        m_menu->ShowDockMenu(std::move(items), ContextAnchor(x, 8), [this](int id) { RunWinX(id); });
     }
 
     void SendWinXChord(WORD key) {
@@ -2239,6 +2417,7 @@ private:
                 if (m_motionRouterReady) return 0;
                 HWND window{};
                 std::memcpy(&window, reinterpret_cast<void const*>(lp), sizeof(window));
+                if (!AllowsDockMinimizeTarget(window)) return 0;
                 auto* coordinates = reinterpret_cast<unsigned char*>(lp) + sizeof(HWND);
                 RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
                 desktop.right = desktop.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -2282,7 +2461,14 @@ private:
                 return 0;
             }
             case WM_LBUTTONUP: OnRelease(ToLayout(lp).x); return 0;
-            case WM_MBUTTONUP: OnMiddleClick(ToLayout(lp).x, (GetKeyState(VK_CONTROL) & 0x8000) != 0); return 0;
+            case WM_MBUTTONDOWN: {
+                m_middleDownX = ToLayout(lp).x;
+                auto* entry = EntryAt(m_middleDownX);
+                m_middleAppKey = entry && entry->app.kind == 0 ? KeyOf(entry->app) : std::wstring{};
+                m_middleCtrl = (wp & MK_CONTROL) != 0;
+                return 0;
+            }
+            case WM_MBUTTONUP: OnMiddleClick(ToLayout(lp).x, (wp & MK_CONTROL) != 0); return 0;
             case WM_MOUSEWHEEL: {
                 // Taskbar Volume Control, on the Dock: the wheel over it steps the system volume (2 % a notch, like the status bar).
                 if (SafeModeActive() || !onVolumeStep || GetPrivateProfileIntW(L"dock", L"volumewheel", 1, SettingsPath().c_str()) == 0) return 0;
@@ -2366,8 +2552,7 @@ private:
             }
             case kStartMessage:
                 Log(L"Launcher route: Win -> YDesk");
-                PlayStartGlint();
-                if (onStart) onStart();
+                if (onStart) onStart(true);
                 return 0;
             case kWindowsStartMessage:
                 m_windowsStartChecks = 4;
@@ -2386,6 +2571,8 @@ private:
                 if (!m_hiddenForFullscreen) m_behind->Update(m_hwnd, BehindBand());
                 return 0;
             }
+            case kAppActionMessage: FinishAppActions(); return 0;
+            case kPlateMenuMessage: PlateMenu(m_plateApp, m_plateAnchor, m_platePrevious); return 0;
             case kRunningMessage: {
                 std::unique_ptr<RunningSnapshot> snapshot(reinterpret_cast<RunningSnapshot*>(lp));
                 m_running = std::move(snapshot->apps);
@@ -2456,11 +2643,11 @@ private:
     bool m_launcherOpen = false, m_startOpen = false, m_exclusiveFullscreen = false, m_shrinkWhenMaximized = true;
     ShellNotificationProbe m_notificationProbe;
     Stage m_stage = Stage::Normal;
-    LONG m_publishedDockTop = LONG_MIN;
+    LONG m_publishedDockTop = LONG_MIN, m_publishedStartAnchor = LONG_MIN;
     wuc::SpriteVisual m_startPanes[4]{nullptr, nullptr, nullptr, nullptr};
     std::unique_ptr<GlassMenu> m_menu;
     std::unique_ptr<WinKeyHook> m_winKeys;
-    Clock::time_point m_lastGlint{};
+    bool m_nativeStartOpen = false;
     Stage m_tracedStage = Stage::Normal;
     HWND m_tracedWindow = nullptr;
     float m_viewScale = 1, m_viewDrop = 0;
@@ -2485,9 +2672,12 @@ private:
     AppEntry m_activationApp;
     HWND m_activationTarget = nullptr, m_activationOrigin = nullptr;
     DWORD m_activationPid = 0, m_activationInput = 0;
+    bool m_activationTriedHandoff = false;
     ULONGLONG m_activationUntil = 0, m_activationAlternateAt = 0;
     std::vector<WindowIdentity> m_activationAlternates;
     std::map<std::wstring, ULONGLONG> m_launchPending;
+    enum class LaunchResult { Pending, Failed, Opened, FirstWindowRequest };
+    std::map<std::wstring, std::shared_ptr<std::atomic<LaunchResult>>> m_launchRequests;
     HHOOK m_mouseHook = nullptr;
     std::thread m_mouseThread;
     std::atomic<DWORD> m_mouseThreadId{0};
@@ -2504,7 +2694,7 @@ private:
     bool m_animating = true;
     bool m_hiddenForFullscreen = false;
     HWND m_lastForeground = nullptr;
-    HWINEVENTHOOK m_eventHooks[4]{};
+    HWINEVENTHOOK m_eventHooks[6]{};
     DockWindowCycle m_windowCycle;
     WindowPlacementMemory m_placement;
     AppMaximizePreferences m_maximizePreferences;
@@ -2524,8 +2714,7 @@ private:
     TrayWindowManager m_trayWindows;
     bool m_motionRouterReady = false, m_motionTargetsDirty = true;
     JumpListRequest m_jumpRequest;
-    AppEntry m_jumpApp;
-    POINT m_jumpAnchor{};
+    std::wstring m_jumpEntryKey;
     HWND m_jumpForeground = nullptr;
     ULONGLONG m_jumpStarted = 0;
     UINT m_pollInterval = 33;

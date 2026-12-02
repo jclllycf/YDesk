@@ -82,14 +82,23 @@ inline bool IsLaunchableApp(std::wstring const& id, std::wstring const& target) 
 
 // What an app is for, from its name and where it lives. A best guess from
 // well-known names; anything unknown goes to Other.
+inline int NamedGroupOf(std::wstring const& n);
 inline int AppGroupOf(std::wstring const& name, std::wstring const& id, std::wstring const& target) {
     std::wstring n = Lower(name), all = n + L"|" + Lower(id) + L"|" + Lower(target);
-    if (HasAny(all, {L"steam://", L"com.epicgames.launcher://", L"\\steamapps\\", L"\\epic games\\", L"\\riot games\\", L"\\games\\"}) ||
-        HasAny(n, {L"game", L"steam", L"epic games", L"battle.net", L"ubisoft", L"ea app", L"xbox", L"gog galaxy", L"riot client",
+    // A game store's tools (OBS, ShareX, Wallpaper Engine) are sorted by what they are; only what no name places is a game for
+    // coming from a store.
+    bool fromStore = HasAny(all, {L"steam://", L"com.epicgames.launcher://", L"\\steamapps\\", L"\\epic games\\", L"\\riot games\\", L"\\games\\"});
+    if (HasAny(n, {L"game", L"steam", L"epic games", L"battle.net", L"ubisoft", L"ea app", L"xbox", L"gog galaxy", L"riot client",
                    L"league of legends", L"genshin", L"honkai", L"minecraft", L"terraria", L"balatro", L"palworld", L"civilization",
                    L"counter-strike", L"persona", L"女神异闻录", L"游戏", L"r2modman", L"mod manager", L"mod管理", L"cheat engine", L"完美世界",
-                   L"wegame", L"sogame", L"mtool", L"sam.picker", L"openspeedy"}))
+                   L"wegame", L"sogame", L"mtool", L"sam.picker", L"openspeedy", L"依盖之书", L"book of yog", L"pico park", L"tmodloader",
+                   L"vpet", L"stardew", L"雀魂", L"mahjong", L"原神", L"崩坏", L"明日方舟", L"王者", L"英雄联盟"}))
         return kGames;
+    if (int known = NamedGroupOf(n); known >= 0) return known;
+    return fromStore ? kGames : kOtherApps;
+}
+// The groups other than games, by name alone (-1: none of them).
+inline int NamedGroupOf(std::wstring const& n) {
     if (HasAny(n, {L"chatgpt", L"openai", L"claude", L"copilot", L"gemini", L"codex", L"perplexity", L"lm studio", L"ollama", L"deepseek",
                    L"kimi", L"豆包", L"通义", L"文心", L"cherry studio", L"ai router"}))
         return kAi;
@@ -105,7 +114,7 @@ inline int AppGroupOf(std::wstring const& name, std::wstring const& id, std::wst
                    L"krita", L"gimp", L"inkscape", L"davinci", L"resolve", L"blackmagic", L"obs studio", L"audacity", L"clip studio",
                    L"figma", L"affinity", L"paint", L"画图", L"clipchamp", L"capcut", L"剪映", L"upscayl", L"video2x", L"sharex", L"snipaste",
                    L"voicemeeter", L"fl studio", L"ableton", L"reaper", L"cubase", L"topaz", L"handbrake", L"shotcut", L"kdenlive",
-                   L"spleeter", L"ultimate vocal", L"soundpad", L"recordly", L"iopaint", L"graphic eq", L"output matrix", L"camera",
+                   L"spleeter", L"ultimate vocal", L"soundpad", L"obs", L"wallpaper engine", L"壁纸引擎", L"recordly", L"iopaint", L"graphic eq", L"output matrix", L"camera",
                    L"photos", L"snipping tool", L"pixpin"}))
         return kCreative;
     if (HasAny(n, {L"spotify", L"网易云", L"cloudmusic", L"qq音乐", L"qqmusic", L"酷狗", L"kugou", L"foobar", L"potplayer", L"vlc",
@@ -142,12 +151,127 @@ inline int AppGroupOf(std::wstring const& name, std::wstring const& id, std::wst
                    L"narrator", L"magnifier", L"windows backup", L"get help", L"tips", L"microsoft store", L"accessibility",
                    L"windows "}))
         return kSystem;
-    return kOtherApps;
+    return -1;
+}
+
+// What Steam has installed, from its own files: each library's appmanifest_<id>.acf.
+struct SteamGame { std::wstring id, name, folder; ULONGLONG installed = 0; };
+struct SteamLibrary {
+    bool read = false;  // false: nothing could be read, so nothing is taken as uninstalled
+    std::vector<SteamGame> games;
+    bool Has(std::wstring const& id) const { return std::any_of(games.begin(), games.end(), [&](auto const& g) { return g.id == id; }); }
+};
+inline std::wstring SteamField(std::string const& text, char const* key) {
+    std::string quoted = std::string("\"") + key + "\"";
+    size_t at = text.find(quoted);
+    if (at == std::string::npos) return {};
+    size_t open = text.find('"', at + quoted.size()), close = open == std::string::npos ? open : text.find('"', open + 1);
+    if (close == std::string::npos) return {};
+    std::string value = text.substr(open + 1, close - open - 1);
+    for (size_t i = 0; (i = value.find("\\\\", i)) != std::string::npos; ++i) value.erase(i, 1);
+    return Wide(value);
+}
+inline SteamLibrary ReadSteamLibrary() {
+    SteamLibrary library;
+    wchar_t steam[MAX_PATH]{};
+    DWORD size = sizeof(steam);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, steam, &size) != ERROR_SUCCESS) return library;
+    std::ifstream folders(std::filesystem::path(steam) / L"steamapps" / L"libraryfolders.vdf", std::ios::binary);
+    if (!folders) return library;
+    std::string text((std::istreambuf_iterator<char>(folders)), {});
+    std::vector<std::filesystem::path> roots;
+    for (size_t at = 0; (at = text.find("\"path\"", at)) != std::string::npos; at += 6) roots.push_back(SteamField(text.substr(at), "path"));
+    if (roots.empty()) return library;
+    library.read = true;
+    for (auto const& root : roots) {
+        std::error_code ec;
+        for (auto const& entry : std::filesystem::directory_iterator(root / L"steamapps", ec)) {
+            auto file = entry.path().filename().wstring();
+            if (!file.starts_with(L"appmanifest_") || entry.path().extension() != L".acf") continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            std::string acf((std::istreambuf_iterator<char>(in)), {});
+            SteamGame game{SteamField(acf, "appid"), SteamField(acf, "name"), (root / L"steamapps" / L"common" / SteamField(acf, "installdir")).wstring(),
+                           CatalogDate(entry.path().wstring())};
+            if (!game.id.empty() && std::filesystem::is_directory(game.folder, ec)) library.games.push_back(std::move(game));
+        }
+    }
+    return library;
+}
+inline std::wstring SteamId(std::wstring const& text) {
+    auto lower = Lower(text);
+    size_t at = lower.find(L"steam://rungameid/");
+    if (at == std::wstring::npos) return {};
+    std::wstring id;
+    for (size_t i = at + 18; i < lower.size() && iswdigit(lower[i]); ++i) id.push_back(lower[i]);
+    return id;
+}
+// Each Steam game's own artwork and name, from its shortcuts (Start and the Desktop): Steam writes the icon file in them.
+struct SteamShortcut { std::wstring name, icon; };
+inline std::map<std::wstring, SteamShortcut> SteamShortcuts() {
+    std::map<std::wstring, SteamShortcut> found;
+    std::vector<std::filesystem::path> roots;
+    for (auto id : {FOLDERID_Programs, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_PublicDesktop}) {
+        PWSTR base = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &base))) roots.emplace_back(base);
+        CoTaskMemFree(base);
+    }
+    for (auto const& root : roots) {
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
+             it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) break;
+            if (Lower(it->path().extension().wstring()) != L".url") continue;
+            wchar_t url[256]{}, icon[MAX_PATH]{};
+            GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", url, ARRAYSIZE(url), it->path().c_str());
+            auto id = SteamId(url);
+            if (id.empty()) continue;
+            GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"", icon, ARRAYSIZE(icon), it->path().c_str());
+            auto& entry = found[id];
+            if (entry.name.empty()) entry.name = it->path().stem().wstring();
+            if (entry.icon.empty() && GetFileAttributesW(icon) != INVALID_FILE_ATTRIBUTES) entry.icon = icon;
+        }
+    }
+    return found;
+}
+// A game without a shortcut: the program in its folder most like it (its own name, else the largest).
+inline std::wstring SteamGameProgram(SteamGame const& game) {
+    std::error_code ec;
+    std::filesystem::path best;
+    uintmax_t most = 0;
+    auto folder = Lower(std::filesystem::path(game.folder).filename().wstring());
+    for (auto it = std::filesystem::recursive_directory_iterator(game.folder, std::filesystem::directory_options::skip_permission_denied, ec);
+         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
+        if (Lower(it->path().extension().wstring()) != L".exe") continue;
+        auto stem = Lower(it->path().stem().wstring());
+        if (stem.find(L"unins") != std::wstring::npos || stem.find(L"crash") != std::wstring::npos || stem.find(L"redist") != std::wstring::npos ||
+            stem.find(L"setup") != std::wstring::npos || stem.find(L"helper") != std::wstring::npos || stem.find(L"vc_") == 0) continue;
+        auto bytes = it->file_size(ec) + (stem == folder || folder.find(stem) != std::wstring::npos ? (1ull << 40) : 0);
+        if (bytes > most) { most = bytes; best = it->path(); }
+    }
+    return best.wstring();
+}
+
+// The sharpest of Steam's icon for a game and its program's own (Steam's are often 32 px).
+inline std::wstring SteamIcon(std::wstring const& icon, SteamGame const* game) {
+    auto size = [](std::wstring const& path) {
+        HBITMAP bitmap = path.empty() ? nullptr : LoadNativeIconArtwork(path);
+        int pixels = IconResolution(bitmap);
+        if (bitmap) DeleteObject(bitmap);
+        return pixels;
+    };
+    int have = size(icon);
+    if (have >= 128 || !game) return icon;
+    auto program = SteamGameProgram(*game);
+    return size(program) > have ? program : icon;
 }
 
 // The shell's Apps folder (FOLDERID_AppsFolder): what Start's "All apps" lists.
 inline std::vector<CatalogItem> LoadInstalledApps() {
     std::vector<CatalogItem> items;
+    auto steam = ReadSteamLibrary();
+    auto shortcuts = SteamShortcuts();
     winrt::com_ptr<IShellItem> folder;
     if (FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(folder.put())))) return items;
     winrt::com_ptr<IEnumShellItems> children;
@@ -164,17 +288,46 @@ inline std::vector<CatalogItem> LoadInstalledApps() {
                 if (SUCCEEDED(item2->GetString(kLinkTargetParsingPath, &t)) && t) target = t;
                 CoTaskMemFree(t);
             }
+            auto game = SteamId(id);
+            // A shortcut Steam left behind for a game no longer installed.
+            if (!game.empty() && steam.read && !steam.Has(game)) {
+                CoTaskMemFree(name);
+                CoTaskMemFree(id);
+                child = nullptr;
+                continue;
+            }
             if (IsLaunchableApp(id, target)) {
                 std::wstring parsing = std::wstring(L"shell:AppsFolder\\") + id;
+                std::wstring icon = parsing;
+                if (!game.empty()) {
+                    auto known = shortcuts.find(game);
+                    auto installed = std::find_if(steam.games.begin(), steam.games.end(), [&](auto const& g) { return g.id == game; });
+                    auto sharp = SteamIcon(known != shortcuts.end() ? known->second.icon : L"", installed != steam.games.end() ? &*installed : nullptr);
+                    if (!sharp.empty()) icon = sharp;
+                }
                 FILETIME created{};
                 if (auto item2 = child.try_as<IShellItem2>()) item2->GetFileTime(PKEY_DateCreated, &created);
                 auto added = CatalogDate(created);
-                items.push_back({name, parsing, parsing, AppGroupOf(name, id, target), added ? added : CatalogDate(target)});
+                const wchar_t* label = (!_wcsicmp(id, kSettingsAppId) || IsSettingsAppPath(target)) ? kSettingsDisplayName : name;
+                items.push_back({label, parsing, icon, AppGroupOf(label, id, target), added ? added : CatalogDate(target)});
             }
         }
         CoTaskMemFree(name);
         CoTaskMemFree(id);
         child = nullptr;
+    }
+    // Installed Steam games with no Start entry (Steam makes one only when asked).
+    for (auto const& game : steam.games) {
+        if (game.id == L"228980") continue;  // (Steamworks' shared runtimes)
+        auto known = shortcuts.find(game.id);
+        std::wstring name = known != shortcuts.end() ? known->second.name : game.name;
+        bool listed = std::any_of(items.begin(), items.end(), [&](CatalogItem const& item) {
+            return SteamId(item.launch) == game.id || Lower(item.name) == Lower(name) || Lower(item.name) == Lower(game.name);
+        });
+        if (listed) continue;
+        std::wstring icon = SteamIcon(known != shortcuts.end() ? known->second.icon : L"", &game);
+        std::wstring launch = L"steam://rungameid/" + game.id;
+        items.push_back({name, launch, icon.empty() ? launch : icon, AppGroupOf(name, launch, game.folder), game.installed});
     }
     return items;
 }
@@ -195,7 +348,11 @@ inline int DesktopGroupOf(std::filesystem::path const& path, bool directory) {
     if (ext == L".lnk") {
         std::wstring target = ShortcutTarget(path);
         DWORD attributes = target.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(target.c_str());
-        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) ? kFolders : kShortcuts;
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) return kFolders;
+        // A shortcut to a document or a picture is a file, not an app.
+        if (attributes != INVALID_FILE_ATTRIBUTES && Lower(std::filesystem::path(target).extension().wstring()) != L".lnk")
+            if (int group = DesktopGroupOf(target, false); group == kDocuments || group == kPictures || group == kArchives) return group;
+        return kShortcuts;
     }
     if (IsAny(ext, {L".url", L".exe", L".appref-ms", L".website", L".msc", L".cpl"})) return kShortcuts;
     if (IsAny(ext, {L".doc", L".docx", L".xls", L".xlsx", L".xlsm", L".csv", L".ppt", L".pptx", L".pdf", L".txt", L".md", L".rtf",
@@ -259,6 +416,11 @@ inline std::vector<CatalogItem> LoadDesktopItems(std::vector<std::wstring> const
             if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
             std::wstring ext = Lower(entry.path().extension().wstring());
             std::wstring name = (ext == L".lnk" || ext == L".url") ? entry.path().stem().wstring() : entry.path().filename().wstring();
+            if (ext == L".lnk" && !_wcsicmp(name.c_str(), kSettingsDisplayName)) {
+                auto shortcut = PinFromShortcut(entry.path());
+                if (!_wcsicmp(shortcut.appId.c_str(), kSettingsAppId) || IsSettingsAppPath(shortcut.targetPath))
+                    name = kSettingsDisplayName;
+            }
             items.push_back({name, entry.path().wstring(), entry.path().wstring(),
                              DesktopGroupOf(entry.path(), (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0),
                              CatalogDate(entry.path().wstring())});
@@ -356,6 +518,17 @@ inline HBITMAP LoadShellIcon(std::wstring const& parsingName, int size) {
     return bitmap;
 }
 
+// A stack represents files, with transparent native artwork rather than app tiles.
+inline HBITMAP LoadStackIcon(std::wstring const& path, int size) {
+    auto& cache = SharedAppIconCache();
+    auto key = L"stack-v1|" + IconDiskCache::Key(path, size);
+    if (auto bitmap = cache.Read(key)) return bitmap;
+    auto bitmap = LoadFileIconArtwork(path);
+    if (!bitmap) bitmap = LoadUnifiedShellIcon(path, size);
+    if (bitmap) cache.Write(key, bitmap);
+    return bitmap;
+}
+
 inline std::filesystem::path SteamShortcutIconExecutable(std::wstring const& shortcut) {
     if (Lower(std::filesystem::path(shortcut).extension().wstring()) != L".url") return {};
     constexpr std::wstring_view run = L"steam://rungameid/";
@@ -424,6 +597,7 @@ inline bool MatchesShortcutArtwork(HBITMAP original, HBITMAP highResolution) {
 
 inline HBITMAP LoadLauncherIcon(std::wstring const& source, int size) {
     auto original = LoadShellIcon(source, size);
+    if (!PreferNativeIconArtwork()) return original;
     int resolution = IconResolution(original);
     if (resolution < 16 || resolution > 48) return original;
     auto exe = SteamShortcutIconExecutable(source);

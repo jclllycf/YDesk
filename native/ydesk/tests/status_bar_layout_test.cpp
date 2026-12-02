@@ -7,10 +7,10 @@
 int wmain() {
     using namespace ydesk;
     StatusBarLayout defaults;
-    assert(defaults.Items(BarLane::Left).front() == BarWidget::Menu);
+    assert(defaults.Items(BarLane::Left).front() == BarWidget::App);
     assert(defaults.Items(BarLane::Right).back() == BarWidget::Clock);
     defaults.Move(BarWidget::Cpu, BarLane::Center, BarWidget::Count);
-    defaults.Move(BarWidget::Clock, BarLane::Left, BarWidget::Menu);
+    defaults.Move(BarWidget::Clock, BarLane::Left, BarWidget::App);
     defaults.Move(BarWidget::Download, BarLane::Center, BarWidget::Cpu);
     StatusBarLayout restored(defaults.Serialize());
     assert(restored.Serialize() == defaults.Serialize());
@@ -19,7 +19,8 @@ int wmain() {
 
     StatusBarLayout old(L"menu,missing,menu|upload|upload,clock");
     auto serialized = old.Serialize();
-    assert(serialized.starts_with(L"menu,taskmgr"));
+    assert(serialized.starts_with(L"app,taskmgr"));
+    assert(StatusBarLayout(L"menu,taskmgr,desktop,app||clock").Serialize().starts_with(L"app,taskmgr,desktop|"));  // (the Y's place)
     assert(old.Items(BarLane::Center) == std::vector{BarWidget::Upload});
     assert(std::find(old.Items(BarLane::Right).begin(), old.Items(BarLane::Right).end(), BarWidget::Memory) != old.Items(BarLane::Right).end());
 
@@ -49,6 +50,19 @@ int wmain() {
     assert(plan.slots[0].front().left >= 9 - 0.01f && plan.slots[2].back().right <= 480 - 9 + 0.01f);
     assert(plan.lanes[0].right + 18 <= plan.lanes[1].left + 0.01f && plan.lanes[1].right + 18 <= plan.lanes[2].left + 0.01f);
     assert(same(plan.slots[0][0].ink - plan.slots[0][0].left, 6 * plan.scale));
+    // The date uses the standard gap from the battery. Weekday and time have tighter gaps.
+    lanes = {};
+    lanes[2] = {{56, 8}, {42, 8}, {27, 8, 2}, {64, 8, 2}};
+    for (float width : {2560.0f, 160.0f}) {
+        plan = PlanBar(lanes, width, 8, 6, 12, 3.5f);
+        auto const& row = plan.slots[2];
+        float scale = plan.scale;
+        assert(same(row[1].left - row[0].right, 6 * scale));
+        assert(same(row[2].left - row[1].right, 2 * scale));
+        assert(same(row[3].left - row[2].right, 2 * scale));
+        assert(same(row.back().right, width - 8));
+        assert(same(plan.lanes[2].right, row.back().right));
+    }
     // The battery label sits outside the group. The three glyph centres remain evenly spaced.
     lanes = {};
     for (bool reverse : {false, true}) {

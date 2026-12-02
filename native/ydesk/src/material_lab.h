@@ -896,6 +896,12 @@ public:
             style.lens = 1.4f;  // (the Dock's)
             LiquidGlass glass(m_gpu, m_wallpaper, nullptr, style, scale, e);
             glass.SetOffscreen(true);
+            wchar_t tone[64]{};  // YDESK_SHOT_TONE=lo,hi,depth: the tone a surface would ask for
+            float lo = 0, hi = 0, depth = 0;
+            if (GetEnvironmentVariableW(L"YDESK_SHOT_TONE", tone, 64) && swscanf_s(tone, L"%f,%f,%f", &lo, &hi, &depth) == 3) {
+                glass.SetAdaptive(lo, hi, 1);
+                glass.SetDepth(depth);
+            }
             auto target = NewTarget(static_cast<int>(size.width), static_cast<int>(size.height));
             m_dc->SetTarget(target.get());
             m_dc->BeginDraw();

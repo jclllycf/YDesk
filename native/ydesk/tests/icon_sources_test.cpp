@@ -26,6 +26,7 @@ void WriteIco(std::filesystem::path const& path,std::vector<int> sizes,uint32_t 
 int wmain() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     auto root=YDeskDataDir();auto icon=root/L"quality-fixture.ico";
+    LabSettingsPath() = (root / L"icon-test-settings.ini").wstring();
     WriteIco(icon,{16,256,48},0x8000FF00);
     auto b=LoadNativeIconArtwork(icon.wstring());assert(IconResolution(b)==256);
     auto px=ReadIconPixels(b);auto center=px.At(128,128);DeleteObject(b);
@@ -44,6 +45,23 @@ int wmain() {
     auto broken=root/L"broken.ico";{std::ofstream out(broken);out<<"not an image";}
     assert(!LoadNativeIconArtwork(broken.wstring()));
     WriteIco(icon,{256},0xFFFFFFFF);b=LoadNativeIconArtwork(icon.wstring());px=ReadIconPixels(b);assert(px.At(16,16)==0xFFFFFFFF);DeleteObject(b);
+    auto custom = root / L"custom-fixture.ico";
+    WriteIco(custom, {48, 256}, 0xFF00FFFF);
+    auto keyName = AppIconOverrideKey(app);
+    assert(WritePrivateProfileStringW(L"artwork", keyName.c_str(), custom.c_str(), AppIconOverridePath().c_str()));
+    for (auto iconSource : {L"auto", L"shell"}) {
+        assert(WritePrivateProfileStringW(L"icons", L"source", iconSource, SettingsPath().c_str()));
+        b = LoadAppIcon(app, 256);
+        assert(IconResolution(b) == 256);
+        px = ReadIconPixels(b); DeleteObject(b);
+        assert(px.At(128, 128) == 0xFF00FFFF);
+    }
+    assert(WritePrivateProfileStringW(L"artwork", keyName.c_str(), nullptr, AppIconOverridePath().c_str()));
+    assert(WritePrivateProfileStringW(L"icons", L"source", L"auto", SettingsPath().c_str()));
+    b = LoadAppIcon(app, 256);
+    px = ReadIconPixels(b); DeleteObject(b);
+    assert(px.At(128, 128) == 0xFFFFFFFF);
     puts("PASS original largest ICO frame, premultiplied alpha, explicit shortcut artwork, shared provider, source-change invalidation, malformed input, legitimate white artwork");
+    puts("PASS user artwork overrides both source modes and reset returns to automatic artwork");
     winrt::uninit_apartment();
 }

@@ -15,3 +15,6 @@ Copy-Item -LiteralPath (Join-Path $root 'native\ydesk\ydesk.exe.manifest') -Dest
 & (Join-Path $PSScriptRoot 'Build-ShellGlassPreview.ps1') -OutputDirectory (Join-Path $OutputDirectory 'ShellPanels/HardwareOsd') -HardwareConfirmator
 
 & (Join-Path $PSScriptRoot 'Build-PinyinGlassPreview.ps1') -OutputDirectory (Join-Path $OutputDirectory 'ShellPanels/InputGlass')
+& (Join-Path $PSScriptRoot 'Build-PtGlass.ps1') -OutputDirectory (Join-Path $OutputDirectory 'ShellPanels/PtGlass')
+& (Join-Path $PSScriptRoot 'Build-PtSettingsShim.ps1') -OutputDirectory (Join-Path $OutputDirectory 'Modules/PowerToys')
+Copy-Item -LiteralPath (Join-Path $dir 'Modules/PowerToys/PowerToys.exe') -Destination (New-Item -ItemType Directory -Force (Join-Path $dir 'Modules/ColorPicker')).FullName -Force

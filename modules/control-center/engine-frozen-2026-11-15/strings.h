@@ -89,6 +89,20 @@ inline std::wstring SettingsPath() {
     return path;
 }
 
+// [text] color=white (default) | black: the words and symbols of every YDesk surface (Settings > Appearance).
+inline bool BlackInk() {
+    static thread_local int cached = -1;
+    static thread_local ULONGLONG readAt = 0;
+    ULONGLONG now = GetTickCount64();
+    if (cached < 0 || now - readAt > 400) {
+        wchar_t value[16]{};
+        GetPrivateProfileStringW(L"text", L"color", L"white", value, 16, SettingsPath().c_str());
+        cached = !wcscmp(value, L"black");
+        readAt = now;
+    }
+    return cached == 1;
+}
+
 // Whether YDesk's Start replaces Windows Start ([start] own=1, the default).
 inline bool OwnStartEnabled() { return GetPrivateProfileIntW(L"start", L"own", 1, SettingsPath().c_str()) != 0; }
 

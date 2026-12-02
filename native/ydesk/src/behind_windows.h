@@ -16,9 +16,32 @@
 #include <functional>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ydesk {
+
+// How long Explorer (the shell) has been running, in ms.
+inline ULONGLONG ShellAgeMs() {
+    static thread_local DWORD known = 0;
+    static thread_local ULONGLONG born = 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &pid);
+    if (!pid) return 0;
+    if (pid != known) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        FILETIME created{}, exited{}, kernel{}, user{};
+        bool ok = process && GetProcessTimes(process, &created, &exited, &kernel, &user);
+        if (process) CloseHandle(process);
+        if (!ok) return ~0ull;
+        known = pid;
+        born = (static_cast<ULONGLONG>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    }
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    ULONGLONG at = (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    return at > born ? (at - born) / 10000 : 0;
+}
 
 class BehindWindows {
 public:
@@ -63,15 +86,20 @@ public:
         if (requireAnchor && (!above || below == stack.end())) {
             // EnumWindows can omit an ApplicationFrameWindow for a packaged
             // input surface. Keep its actual stack position as the anchor.
-            if (!SnapshotBelow(above, stack)) return false;
-            below = stack.begin();
+                // Should that walk fail, the panel still lies above every window listed here: never the bare wallpaper under it.
+                std::vector<HWND> under;
+                if (SnapshotBelow(above, under)) stack = std::move(under);
+                else if (!above || !IsWindow(above)) return false;
+                below = stack.begin();
         } else if (above && below != stack.end()) ++below;
         else if (above && m_skipQuickSettings) below = stack.begin();
         std::vector<std::pair<HWND, RECT>> found;  // front to back
         for (; below != stack.end() && found.size() < kMaxWindows; ++below) {
             HWND h = *below;
             RECT r{}, overlap{};
-            if (!Counts(h, m_skipQuickSettings) || !GetWindowRect(h, &r) || !IntersectRect(&overlap, &r, &band)) continue;
+            if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &r) || !IntersectRect(&overlap, &r, &band)) continue;
+            // Only windows touching the band need a compositor query and class lookup.
+            if (!Counts(h, m_skipQuickSettings)) continue;
             DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r));  // without the invisible resize borders
             if (!IntersectRect(&overlap, &r, &band)) continue;
             found.push_back({h, r});
@@ -97,6 +125,9 @@ public:
         }
         if (order != m_order) changed = true;
         m_order = std::move(order);
+        // While Explorer starts, Windows can keep the first window capture waiting for 8 s, and the Dock with it (2026-11-30): the
+        // glass shows the wallpaper until then.
+        if (startBudget && ShellAgeMs() < 18000) startBudget = 0;
         for (auto* capture : m_order) {
             if (!startBudget) break;
             if (capture->attempted) continue;
@@ -120,6 +151,13 @@ public:
 
     // For diagnostics: windows under the band now, and how many of them have a picture yet.
     size_t Count() const { return m_order.size(); }
+    // How many of them overlap rea (screen px) by at least minArea square px (the band reaches a little past it).
+    size_t Overlapping(RECT const& area, long long minArea = 1) const {
+        return static_cast<size_t>(std::count_if(m_order.begin(), m_order.end(), [&](Capture const* c) {
+            RECT o{};
+            return IntersectRect(&o, &c->bounds, &area) && 1LL * (o.right - o.left) * (o.bottom - o.top) >= minArea;
+        }));
+    }
     size_t Ready() const { return static_cast<size_t>(std::count_if(m_order.begin(), m_order.end(), [](Capture const* c) { return c->bitmap != nullptr; })); }
     bool HasUnstarted() const {
         return std::any_of(m_order.begin(), m_order.end(), [](auto const* c) { return !c->attempted; });
@@ -173,7 +211,6 @@ private:
     // Ordinary visible windows; not the desktop, the (hidden) taskbar, our own
     // windows, click-through overlays, or windows on other virtual desktops.
     static bool Counts(HWND h, bool skipQuickSettings) {
-        if (!IsWindowVisible(h) || IsIconic(h)) return false;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
         if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT) return false;
@@ -271,10 +308,13 @@ private:
     static bool SnapshotBelow(HWND anchor, std::vector<HWND>& stack) {
         stack.clear();
         if (!IsWindow(anchor)) return false;
-        constexpr size_t windowLimit = 512;
+        // (Only against a walk without end. 512 was too few: with many apps open Windows has some 800 top-level windows, and every
+        // panel showed the bare wallpaper; user, 2026-11-30.)
+        constexpr size_t windowLimit = 16384;
+        std::unordered_set<HWND> seen;
         for (auto next = GetWindow(anchor, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
             if (next == anchor || stack.size() == windowLimit || !IsWindow(next) ||
-                std::find(stack.begin(), stack.end(), next) != stack.end()) return false;
+                !seen.insert(next).second) return false;
             stack.push_back(next);
         }
         return !stack.empty() && IsWindow(anchor);

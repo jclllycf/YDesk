@@ -43,6 +43,7 @@ public:
         LiquidStyle style = SurfaceStyle(Material::Dock, 200);
         style.bezel = 22;  // (the dock label's small capsule)
         style.depth = 10;
+        style.shadowOpacity = 0;  // (its window ends at the capsule)
         m_behind = std::make_unique<BehindWindows>(gpu);
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());

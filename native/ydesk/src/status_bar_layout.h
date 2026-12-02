@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,7 +11,7 @@ namespace ydesk {
 
 enum class BarLane { Left, Center, Right };
 enum class BarWidget {
-    Menu, TaskManager, Desktop, App, Tray, Media, Input, Network, Volume, Battery, Cpu, Memory, Upload, Download, Clock, Count
+    App, TaskManager, Desktop, Tray, Media, Input, Network, Volume, Battery, Cpu, Memory, Upload, Download, Clock, Count
 };
 
 struct BarWidgetSpec {
@@ -23,10 +24,9 @@ struct BarWidgetSpec {
 };
 
 inline constexpr BarWidgetSpec kBarWidgets[] = {
-    {L"statusbar.menu",     L"menu",     L"YDesk menu",        L"YDesk 菜单",     BarLane::Left,  true},
+    {L"statusbar.app",      L"app",      L"Active app",        L"当前应用",       BarLane::Left,  true},
     {L"statusbar.taskmgr",  L"taskmgr",  L"Task Manager",      L"任务管理器",     BarLane::Left,  true},
     {L"statusbar.desktop",  L"desktop",  L"Desktop folder",    L"桌面文件夹",     BarLane::Left,  true},
-    {L"statusbar.app",      L"app",      L"Active app",        L"当前应用",       BarLane::Left,  true},
     {L"statusbar.showtray", L"showtray", L"Tray icons",        L"托盘图标",       BarLane::Right, true},
     {L"statusbar.media",    L"media",    L"Now playing",       L"正在播放",       BarLane::Right, false},
     {L"statusbar.input",    L"input",    L"Input method",      L"输入法",         BarLane::Right, true},
@@ -52,6 +52,7 @@ public:
             while (!names.empty()) {
                 auto comma = names.find(L',');
                 auto name = names.substr(0, comma);
+                if (name == L"menu") name = L"app";  // (the Y of earlier layouts: the app in front took its place, 2026-11-30)
                 for (size_t i = 0; i < used.size(); ++i) {
                     if (!used[i] && name == kBarWidgets[i].key) {
                         used[i] = true;
@@ -96,8 +97,11 @@ private:
     std::array<std::vector<BarWidget>, 3> m_lanes;
 };
 
-// One slot in the bar, in px: how wide its ink is and the room it keeps on each side.
-struct BarSlot { float ink = 0, pad = 0; };
+// A slot's visible width, side padding and optional gap before it, in px.
+struct BarSlot {
+    float ink = 0, pad = 0;
+    std::optional<float> gapBefore;
+};
 // Where a slot went: its plate (the hover/selection shape) and where its ink starts.
 struct BarSlotPlace { float left = 0, right = 0, ink = 0; };
 struct BarSpan { float left = 0, right = 0; };
@@ -107,18 +111,18 @@ struct BarPlan {
     float scale = 1;  // ink and room scaled down when even the tight room does not fit
 };
 
-// The bar's one rhythm (user 2026-11-24, after the Mac menu bar): in every lane the
-// plates sit `gap` apart, each slot's ink centred in its own room. The left lane starts
-// `inset` from the left edge, the right lane ends `inset` from the right one, the centre
-// lane is centred unless the others push it. When it all does not fit, rooms shrink to
-// `minPad`, then everything scales down evenly.
+// The left and right lanes are inset from the edges and the centre lane moves to avoid
+// them. When space runs short, padding shrinks to minPad, then the slots scale down.
 inline BarPlan PlanBar(std::array<std::vector<BarSlot>, 3> const& lanes, float width, float inset, float gap, float separation, float minPad) {
     BarPlan plan;
+    auto gapBefore = [gap](BarSlot const& slot, size_t index) {
+        return index ? slot.gapBefore.value_or(gap) : 0.0f;
+    };
     auto measure = [&](float padCap) {
         std::array<float, 3> w{};
         for (size_t n = 0; n < lanes.size(); ++n)
             for (size_t k = 0; k < lanes[n].size(); ++k)
-                w[n] += lanes[n][k].ink + 2 * std::min(lanes[n][k].pad, padCap) + (k ? gap : 0.0f);
+                w[n] += lanes[n][k].ink + 2 * std::min(lanes[n][k].pad, padCap) + gapBefore(lanes[n][k], k);
         return w;
     };
     float available = std::max(1.0f, width - 2 * inset - 2 * separation);
@@ -129,7 +133,11 @@ inline BarPlan PlanBar(std::array<std::vector<BarSlot>, 3> const& lanes, float w
         // does not collapse all the spacing at once.
         float ink = 0, gaps = 0, count = 0;
         for (auto const& lane : lanes)
-            for (size_t k = 0; k < lane.size(); ++k) ink += lane[k].ink, gaps += k ? gap : 0.0f, count += 1;
+            for (size_t k = 0; k < lane.size(); ++k) {
+                ink += lane[k].ink;
+                gaps += gapBefore(lane[k], k);
+                count += 1;
+            }
         padCap = std::max(minPad, (available - ink - gaps) / std::max(1.0f, 2 * count));
         w = measure(padCap);
     }
@@ -140,10 +148,12 @@ inline BarPlan PlanBar(std::array<std::vector<BarSlot>, 3> const& lanes, float w
     std::array<float, 3> left{inset, std::clamp((width - w[1]) / 2, minCenter, std::max(minCenter, maxCenter)), width - inset - w[2]};
     for (size_t n = 0; n < lanes.size(); ++n) {
         float x = left[n];
-        for (auto const& slot : lanes[n]) {
+        for (size_t k = 0; k < lanes[n].size(); ++k) {
+            auto const& slot = lanes[n][k];
+            x += gapBefore(slot, k) * plan.scale;
             float pad = std::min(slot.pad, padCap) * plan.scale, ink = slot.ink * plan.scale;
             plan.slots[n].push_back({x, x + ink + 2 * pad, x + pad});
-            x += ink + 2 * pad + gap * plan.scale;
+            x += ink + 2 * pad;
         }
         plan.lanes[n] = {left[n], left[n] + w[n]};
     }

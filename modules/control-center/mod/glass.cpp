@@ -67,9 +67,7 @@ bool MacLook() {
 // YDesk's material (Settings > Material, [glass] material; user, 2026-11-29: one material, one look everywhere):
 // 果冻玻璃 · 清澈 (default) or 果冻玻璃 · 立体 (jelly_volumetric).
 bool VolumetricJellyMaterial() {
-    wchar_t value[32]{};
-    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, ydesk::SettingsPath().c_str());
-    return !wcscmp(value, L"jelly_volumetric");
+    return ydesk::YDeskMaterial() != L"jelly_clear";  // (立体, 磨砂, 光学: the panel glass; the engine and frost follow on their own)
 }
 
 // Tile: a toggle's pill. Module: a card or row. Knob: a slider's thumb, clear glass over it.
@@ -133,7 +131,6 @@ struct ThreadState {
     std::vector<std::pair<winrt::weak_ref<wux::Controls::ScrollViewer>, winrt::event_token>> scrollers;
     wuc::CompositionColorBrush tintBrush{nullptr};
     wuc::CompositionColorBrush glowBrush{nullptr};
-    wuc::CompositionBrush knobBrush{nullptr};   // the slider knobs' sheen over their clear glass
     wuc::CompositionColorBrush fillBrush{nullptr};  // the sliders' fill colour (kSliderFill), for the knobs' tails
     wuc::CompositionBrush plateBrush{nullptr};  // the hover plate (Start's)
     winrt::Windows::UI::Color accent{255, 10, 132, 255};
@@ -358,7 +355,7 @@ bool Place(Host& host) {
         }
         piece->shape = c.CreateRoundedRectangleGeometry();
         piece->tint = c.CreateSpriteVisual();
-        piece->tint.Brush(host.kind == Kind::Knob && State().knobBrush ? State().knobBrush : State().tintBrush);
+        piece->tint.Brush(host.kind == Kind::Knob ? c.CreateColorBrush({0x1C, 255, 255, 255}).as<wuc::CompositionBrush>() : State().tintBrush.as<wuc::CompositionBrush>());
         piece->tint.Clip(c.CreateGeometricClip(piece->shape));
         piece->frame.Children().InsertAtTop(piece->tint);
         piece->glow = c.CreateSpriteVisual();
@@ -944,6 +941,10 @@ std::array<Colour, kRoles> MakePalette(Palette look, Colour accent) {
         p[kHoverOff] = {0x16, 255, 255, 255}, p[kPressedOff] = {0x0A, 255, 255, 255}, p[kTrack] = {0x40, 255, 255, 255}, p[kText] = {0xF2, 255, 255, 255};
         p[kSliderFill] = {0xF5, 255, 255, 255};  // (the theme's placeholder: HorizontalDecreaseRect)
     }
+    if (look == Palette::YDesk && ydesk::BlackInk()) {  // Settings > Text colour: black
+        p[kOff] = {0xFC, 12, 12, 14}, p[kOffPressed] = {0xE3, 12, 12, 14}, p[kText] = {0xF0, 12, 12, 14};
+        p[kOn] = {0xFB, 12, 12, 14};
+    }
     p[kCard] = {0x01, 0x10, 0x10, 0x10};  // (Win+N's cards: the theme's placeholder; SetPalette gives the look's)
     return p;
 }
@@ -1029,7 +1030,7 @@ void TakeColour(RECT where, bool live = false) {
     // White (user, 2026-11-07 10:20: "win+a里的字色改为白色"). Over a white page they vanished (11:15);
     // since 11:45 the main card has its own glass behind them (AttachNow, ControlCenterRegion), as the
     // pages do, so YDesk's style keeps them white; macOS' still flips to dark over a light backdrop.
-    Colour label = s.mac && s.light ? Colour{0xDB, 0, 0, 0} : Colour{0xF2, 255, 255, 255};
+    Colour label = !s.mac && ydesk::BlackInk() ? Colour{0xF2, 12, 12, 14} : s.mac && s.light ? Colour{0xDB, 0, 0, 0} : Colour{0xF2, 255, 255, 255};
     if (!s.labelBrush) s.labelBrush = wux::Media::SolidColorBrush(label);
     else s.labelBrush.Color(label);
     if (s.fillBrush) s.fillBrush.Color(s.palette[kSliderFill]);
@@ -1503,6 +1504,7 @@ void Shown() {
     // has not laid them out yet, and a moment later its own content is on screen.
     if (notifications) {
         ApplyBeacon();  // (YDesk's reading first: the real work area)
+        if (column.right > column.left) SolveLooks(column, false);  // (dimmed from its first frame)
     } else {
         QuickSettingsAtAnchor();
         if (window) GetWindowRect(window, &column);
@@ -1751,7 +1753,6 @@ void EnsureShared(wuc::Compositor const& compositor) {
     });
     s.tintBrush = compositor.CreateColorBrush({30, 255, 255, 255});
     s.glowBrush = compositor.CreateColorBrush({0x1C, 255, 255, 255});
-    s.knobBrush = ydesk::TopLit(compositor, 0x30FFFFFF, 0x0AFFFFFF);  // (a knob reads as a button: lit from above)
     s.fillBrush = compositor.CreateColorBrush({0xF3, 0xE0, 0xA0, 0x8F});
     // (No hover plate: the user wants the tile itself to grow and float, as the dock's icons, 00:44.)
     for (auto range : {std::pair{EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE}, std::pair{EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED}}) {
@@ -1848,6 +1849,18 @@ void ShowLater() {
             if (!s->shown) {
                 ydesk::Log(L"YDesk: controls met while open: shown now");
                 Shown();
+                // The tiles' own colours come with their templates, in the next passes: Windows' placeholder white is not shown
+                // for longer than a frame.
+                static int passes = 0;
+                static void (*again)() = nullptr;
+                passes = 6;
+                again = [] {
+                    auto* s = t_state;
+                    if (!s || !s->shown || passes-- <= 0) return;
+                    for (auto& h : s->hosts) if (h->kind == Kind::Tile) ColourToggles(*h);
+                    Later([] { try { again(); } catch (...) {} });
+                };
+                again();
                 return;
             }
             for (auto& h : s->hosts) {
@@ -2153,6 +2166,12 @@ void AttachModules(wux::Controls::Panel const& panel, std::function<std::vector<
     if (AddHost(panel, Kind::Module, std::move(targets))) ShowLater();
 }
 
+// A slider's knob is always YDesk's glass, at rest and held (user, 2026-11-29: "还是做成光学玻璃的材质，不要这个渐变效果了"):
+// Windows' own thumb is clear (theme.cpp), and held the glass swells a little.
+void KnobHeld(Piece* piece, bool held) {
+    if (piece && piece->frame) SpringVisual(piece->frame, held ? 1.22f : 1.0f, held ? 420.0f : 260.0f);
+}
+
 // The sliders' knobs: clear glass capsules over them (in a layer above the sliders, which lets the
 // pointer through to Windows' own knob, so dragging is Windows' as ever), following them as they move.
 void AttachKnobs(wux::Controls::Panel const& panel, winrt::weak_ref<wux::FrameworkElement> group) {
@@ -2176,7 +2195,7 @@ void AttachKnobs(wux::Controls::Panel const& panel, winrt::weak_ref<wux::Framewo
                 auto* s = t_state;
                 if (!s || std::none_of(s->hosts.begin(), s->hosts.end(), [&](auto const& h) { return h.get() == host; })) return;
                 if (!down) {
-                    for (auto& p : host->pieces) SpringVisual(p->frame, 1.0f, 260);
+                    for (auto& piece : host->pieces) KnobHeld(piece.get(), false);
                     return;
                 }
                 wux::FrameworkElement thumb{nullptr};
@@ -2186,7 +2205,7 @@ void AttachKnobs(wux::Controls::Panel const& panel, winrt::weak_ref<wux::Framewo
                 if (!thumb || !panel) return;
                 auto knobs = host->targets(panel);
                 for (size_t i = 0; i < knobs.size() && i < host->pieces.size(); i++)
-                    if (knobs[i] == thumb) SpringVisual(host->pieces[i]->frame, 1.18f, 420);
+                    if (knobs[i] == thumb) KnobHeld(host->pieces[i].get(), true);
             } catch (...) {
             }
         });

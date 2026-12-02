@@ -13,11 +13,6 @@
 #include "provider_status.h"
 
 namespace ydesk {
-inline wchar_t const* ToolText(wchar_t const* en, wchar_t const* zh) {
-    wchar_t language[32]{};
-    GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, 32, SettingsPath().c_str());
-    return _wcsnicmp(language, L"zh", 2) == 0 ? zh : en;
-}
 struct ProductivityTool {
     wchar_t const *id, *en, *zh, *page, *event;
     int group; // 1 text, 2 windows/mouse, 3 files, 4 system

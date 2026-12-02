@@ -48,12 +48,14 @@ inline GlassEngine ParseGlassEngine(wchar_t const* value, GlassEngine otherwise)
     return otherwise;
 }
 inline GlassEngine ConfiguredGlassEngine() {
-    static GlassEngine const engine = [] {
+    static GlassEngine const chosen = [] {
         wchar_t value[16]{};
         GetPrivateProfileStringW(L"glass", L"engine", L"field", value, 16, SettingsPath().c_str());
         return ParseGlassEngine(value, GlassEngine::Field);
     }();
-    return engine;
+    // 光学玻璃 (Settings > Material): every surface on Studio's optics; followed live (the material is read again).
+    if (OpticalMaterial() && chosen != GlassEngine::Classic) return GlassEngine::Studio;
+    return chosen;
 }
 // Interaction branch baseline (user 2026-11-09): keep the original jelly field.
 // [glass] dock=field (default)|studio|classic|repaired. engine=classic still turns
@@ -73,6 +75,7 @@ inline GlassEngine DockGlassEngine() {
 inline GlassEngine ConfiguredDockGlassEngine() {
     static GlassEngine const engine = [] {
         if (ConfiguredGlassEngine() == GlassEngine::Classic) return GlassEngine::Classic;
+        if (OpticalMaterial()) return GlassEngine::Studio;  // (光学玻璃: the Dock too)
         wchar_t value[16]{};
         GetPrivateProfileStringW(L"glass", L"dock", L"field", value, 16, SettingsPath().c_str());
         return ParseGlassEngine(value, GlassEngine::Field);
@@ -87,6 +90,8 @@ struct LiquidStyle {
     GlassRole role = GlassRole::Compact;
     bool transparentBody = false;  // use the desktop compositor for the centre
     float radius = 26;          // dips
+    float radiusPercent = 0;    // >0: the corner as Liquid Glass Studio sizes it, this share of half the shorter side (radius used otherwise)
+    float cornerSmoothing = -1; // 0..1: Studio's current "Smoothing (%)" continuous corner on the Studio engine (<0: the preset's superellipse)
     float lens = 1.0f;          // the glass field's bent band and its depth, as a share of the role's own (the dock and the bar: 1.4, "折射感再增加一些", 2026-11-06)
     float bezel = 28;           // dips: width of the bent band along the edge
     float depth = 12;           // dips: how far inward the edge looks at most (under bezel / 2, so it never folds)
@@ -139,6 +144,8 @@ public:
     LiquidGlass(Gpu const& gpu, WallpaperSource const& wallpaper, BehindWindows const* behind, LiquidStyle const& style, float scale,
                 GlassEngine engine = ConfiguredGlassEngine())
         : m_gpu(gpu), m_wallpaper(wallpaper), m_behind(behind), m_style(style), m_scale(scale), m_engine(engine) {
+        // 磨砂玻璃 (Settings > Material): the panel glass frosted, as the saved Win+N look (blur 3), wherever it is made.
+        if (FrostedMaterial() && m_style.role == GlassRole::Readable && m_style.blur < 2.0f) m_style.blur = 3.0f;
         m_visual = gpu.Compositor().CreateSpriteVisual();
         m_baseShadow = style.shadowOpacity;
         if (engine == GlassEngine::Repaired) {
@@ -322,12 +329,25 @@ public:
         return true;
     }
 
+    // How much what is behind is softened (dips; 2 and more is the frosted look). A reading window (Settings) turns it
+    // up while another window is behind it, whose words would read through, and back down over the bare desktop.
+    // True when it changed (the caller redraws).
+    bool SetBlur(float blur) {
+        blur = std::max(0.0f, blur);
+        if (std::fabs(blur - m_style.blur) < 0.05f) return false;
+        m_style.blur = blur;
+        m_runtimeBlur = true;
+        if (m_soften) m_soften->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, Px(blur));
+        ApplyDepth();
+        return true;
+    }
+
     void SetWallpaperOnly(bool enabled) { m_wallpaperOnly = enabled; }
 
     void SetAdaptive(float lo, float hi, float shadowShare) {
         float shadowOpacity = m_baseShadow * std::clamp(shadowShare, 0.3f, 2.0f);
-        lo = std::clamp(lo, 0.0f, 0.4f);
-        hi = std::clamp(hi, lo + 0.2f, 1.0f);
+        lo = std::clamp(lo, 0.0f, 0.7f);  // (raised for black words)
+        hi = std::clamp(hi, std::min(1.0f, lo + 0.2f), 1.0f);
         if (std::fabs(lo - m_lo) > 0.002f || std::fabs(hi - m_hi) > 0.002f) {
             m_lo = lo;
             m_hi = hi;
@@ -484,7 +504,7 @@ private:
         c.optics[1] = Px(2.2f);
         c.optics[2] = std::clamp(m_style.saturation, 1.0f, 1.25f);
         c.optics[3] = dark * (readable ? 0.30f : 0.22f);
-        c.tone[0] = readable ? m_lo : 0.0f;  // (the dock: no lift of the darks, what is behind as it is)
+        c.tone[0] = readable || m_lo > 0.1f ? m_lo : 0.0f;  // (the dock: no lift of the darks, what is behind as it is)
         c.tone[1] = m_hi;
         c.tone[2] = readable ? mix(0.22f, 0.26f) : mix(0.30f, 0.32f);  // the dock: a crisp, brighter hairline...
         c.tone[3] = mix(0.70f, 0.78f);
@@ -536,7 +556,20 @@ private:
         c.shape[1] = m_h / m_scale;
         c.shape[2] = Radius() / m_scale;
         c.shape[3] = s.shapeRoundness;
-        c.refr[0] = s.refThickness;
+        // 光学玻璃: every surface's corner is a plain round arc at its own radius, so it lies exactly on what is drawn around it
+        // (Windows' cards and tiles, rims, hover plates; user, 2026-11-29: "不契合玻璃的形状"). Only the Dock asks for smoothing.
+        float smooth = m_style.cornerSmoothing >= 0 ? m_style.cornerSmoothing : OpticalMaterial() ? 0.0f : -1.0f;
+        if (smooth >= 0) {
+            // Studio's continuous corner (its page now has "Smoothing (%)" instead of the superellipse we ported on 11-07): the
+            // curve starts (1 + smoothing) radii from the corner and eases into the edge; a superellipse over that span, its
+            // exponent chosen to meet the round arc at 45 degrees (2: a plain arc at 0 %, ~4.4 at 100 %).
+            float sm = std::clamp(smooth, 0.0f, 1.0f);
+            c.shape[2] = std::min(c.shape[2] * (1 + sm), std::min(c.shape[0], c.shape[1]) * 0.5f);
+            c.shape[3] = 2.0f + 2.37f * sm;
+        }
+        // Studio's bent edge is 20 dips wide whatever the size: on a bar 37 dips tall (the input candidates) it was all edge and bent
+        // everything into a milky white. At most 18 % of the shorter side, so the middle stays clear (user, 2026-11-29: "全透").
+        c.refr[0] = std::min(s.refThickness, 0.18f * std::min(c.shape[0], c.shape[1]));
         c.refr[1] = s.refFactor;
         c.refr[2] = s.refDistance;
         c.refr[3] = s.refDispersion * RainbowScale();
@@ -552,12 +585,32 @@ private:
         c.glare2[1] = s.glareAngle * 3.14159265f / 180;
         c.glare2[2] = s.blurEdge ? 1.0f : 0.0f;
         c.glare2[3] = m_view == 3 ? 1.0f : 0.0f;
+        // (光学玻璃 follows YDesk's light/dark tone as every material: user, 2026-11-29 "我们的明暗模式也加到光学玻璃中".)
         for (int i = 0; i < 3; i++) c.tint[i] = s.tint[i] / 255 * (1 - dark);
+        // The volume and brightness flyout's darkness, on every surface (user, 2026-11-29: "目前音量/亮度面板的暗度比较好"): at most
+        // 24 % black, as dark as the tone asks. Words keep their halo and frost. (The shader applies 0.8 of this alpha.)
         c.tint[3] = std::max(s.tint[3], 0.3f * dark);
+        if (m_lo > 0.1f) {  // black words: towards white instead
+            for (int i = 0; i < 3; i++) c.tint[i] = 1;
+            c.tint[3] = std::max(s.tint[3], std::min(1.0f, m_lo / 0.8f));
+        }
         c.shadow[0] = s.shadowPosition[0];
         c.shadow[1] = -s.shadowPosition[1];  // Studio's y is up
         c.shadow[2] = s.shadowExpand;
-        c.shadow[3] = s.shadowFactor / 100;
+        // As strong as the surface's own shadow asks: none on labels, tips and edge-to-edge panels (it was cut off by their
+        // surface's rectangle and lay around them as a grey box; user, 2026-11-29).
+        c.shadow[3] = s.shadowFactor / 100 * (OpticalMaterial() ? std::clamp(m_style.shadowOpacity / 0.18f, 0.0f, 1.0f) : 1.0f);
+        if (OpticalMaterial() && !BrightOpticalMaterial() && !s.loaded) {
+            // A fine line of light: Studio's 30-dip ranges light a band that on small controls is the whole edge
+            // (user, 2026-11-29: "边缘亮度都很厚重"). Thinner, softer, less on small shapes and in the dark.
+            float small = std::clamp((std::min(c.shape[0], c.shape[1]) - 24) / 136, 0.0f, 1.0f);
+            float calm = (0.75f + 0.25f * small) * (1 - 0.15f * dark);
+            c.fresnel[0] = 19 + 2 * small;
+            c.fresnel[2] = 0.18f * calm;
+            c.glare[0] = 19 + 2 * small;
+            c.glare[2] = 0.70f * calm;
+            c.refr[2] *= 0.35f + 0.65f * small;  // (a small shape looks in no further than itself)
+        }
         c.frame[0] = fx;
         c.frame[1] = fy;
         c.frame[2] = m_scale;
@@ -573,7 +626,9 @@ private:
         HRESULT set;
         if (m_engine == GlassEngine::Studio) {
             auto c = StudioConstants(fx, fy);
-            m_fieldSoft->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, ActiveStudioPreset().blurRadius / 3.0f);  // Studio: sigma = radius / 3 device px
+            float sigma = ActiveStudioPreset().blurRadius / 3.0f;  // Studio: sigma = radius / 3 device px
+            if (m_runtimeBlur && m_style.blur >= 2.0f) sigma = std::max(sigma, Px(m_style.blur));  // (softened by SetBlur: a reading window over another)
+            m_fieldSoft->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sigma);
             set = m_field->SetValue(0, D2D1_PROPERTY_TYPE_BLOB, reinterpret_cast<BYTE const*>(&c), sizeof(c));
         } else {
             auto c = FieldConstants(fx, fy);
@@ -752,7 +807,10 @@ private:
     }
 
     float Px(float dips) const { return dips * m_scale; }
-    float Radius() const { return std::min(Px(m_style.radius), m_h / 2); }
+    float Radius() const {
+        if (m_style.radiusPercent > 0) return std::min(m_w, m_h) / 2 * std::clamp(m_style.radiusPercent, 1.0f, 100.0f) / 100;
+        return std::min(Px(m_style.radius), m_h / 2);
+    }
     int Pad() const { return static_cast<int>(std::ceil(3 * Px(m_style.shadowBlur) + Px(m_style.shadowOffset))) + 2; }
     int Cap() const { return static_cast<int>(std::ceil(std::max(Radius(), Px(m_style.bezel)))) + 1; }
     // The shade follows the glass's size: about 3.5% of its smaller side wide (5..16
@@ -1148,6 +1206,7 @@ private:
         winrt::com_ptr<ID2D1SolidColorBrush> inner;
     } m_light;
     float m_lo = 0, m_hi = 1;  // the backdrop's brightness range, as asked by the backdrop
+    bool m_runtimeBlur = false;  // SetBlur has set the softening (the Studio engine follows it too)
     float m_depth = 0;          // how much the glass dims what is behind (SetDepth): 0 the clear look, 1 the dimmed one
     float m_dispersion = 0;     // the colour fringe as built (before the look scales it)
     bool m_shadowDirty = false;

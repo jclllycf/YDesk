@@ -14,6 +14,10 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -36,18 +40,8 @@ inline std::wstring AppSyncPath() {
 inline bool AppSyncEnabled() { return GetPrivateProfileIntW(L"desktop", L"syncnew", 1, SettingsPath().c_str()) != 0; }
 
 // When the app was installed, as far as the machine says: the creation time of its Start menu shortcut or of its program.
-inline ULONGLONG AppInstalledAt(CatalogItem const& item) {
-    auto fileTime = [](std::wstring const& path) -> ULONGLONG {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0;
-        return (static_cast<ULONGLONG>(data.ftCreationTime.dwHighDateTime) << 32) | data.ftCreationTime.dwLowDateTime;
-    };
-    ULONGLONG newest = 0;
-    constexpr wchar_t kPrefix[] = L"shell:AppsFolder\\";
-    if (item.launch.rfind(kPrefix, 0) == 0) {
-        std::wstring target = ResolveAppIdPath(item.launch.substr(wcslen(kPrefix)));
-        if (!target.empty()) newest = std::max(newest, fileTime(target));
-    }
+inline std::map<std::wstring, ULONGLONG> StartShortcutDates() {
+    std::map<std::wstring, ULONGLONG> dates;
     for (auto folderId : {FOLDERID_CommonPrograms, FOLDERID_Programs}) {
         PWSTR base = nullptr;
         if (FAILED(SHGetKnownFolderPath(folderId, 0, nullptr, &base))) continue;
@@ -57,9 +51,20 @@ inline ULONGLONG AppInstalledAt(CatalogItem const& item) {
         for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
              it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
             if (ec) break;
-            if (Lower(it->path().extension().wstring()) == L".lnk" && Lower(it->path().stem().wstring()) == Lower(item.name)) newest = std::max(newest, fileTime(it->path().wstring()));
+            if (Lower(it->path().extension().wstring()) != L".lnk") continue;
+            auto& date = dates[Lower(it->path().stem().wstring())];
+            date = std::max(date, CatalogDate(it->path().wstring()));
         }
     }
+    return dates;
+}
+
+inline ULONGLONG AppInstalledAt(CatalogItem const& item, std::map<std::wstring, ULONGLONG> const& dates) {
+    auto match = dates.find(Lower(item.name));
+    ULONGLONG newest = match == dates.end() ? 0 : match->second;
+    constexpr wchar_t kPrefix[] = L"shell:AppsFolder\\";
+    if (item.launch.rfind(kPrefix, 0) == 0)
+        newest = std::max(newest, CatalogDate(ResolveAppIdPath(item.launch.substr(wcslen(kPrefix)))));
     return newest;
 }
 
@@ -88,13 +93,12 @@ public:
         if (apps.empty()) return 0;  // a failed scan must not look like "everything was uninstalled"
         Load();
         int fresh = 0;
-        std::set<std::wstring> present;
-        for (auto const& app : apps) present.insert(Lower(app.launch));
         if (!m_loaded) {  // the first time: all seen; the recent ones come to the Desktop
             ULONGLONG cutoff = NowFileTime() - 30ULL * 24 * 3600 * 10000000ULL;
+            auto dates = StartShortcutDates();
             for (auto const& app : apps) {
                 m_known.insert(Lower(app.launch));
-                if (!SkipForDesktop(app) && AppInstalledAt(app) >= cutoff) { m_synced.insert(Lower(app.launch)); ++fresh; Log(L"Apps: on the Desktop (recent): %ls", app.name.c_str()); }
+                if (!SkipForDesktop(app) && AppInstalledAt(app, dates) >= cutoff) { m_synced.insert(Lower(app.launch)); ++fresh; Log(L"Apps: on the Desktop (recent): %ls", app.name.c_str()); }
             }
             m_loaded = true;
             Save();
@@ -104,7 +108,9 @@ public:
                 std::wstring key = Lower(app.launch);
                 if (m_known.insert(key).second) {
                     changed = true;
-                    if (!SkipForDesktop(app)) { m_synced.insert(key); ++fresh; Log(L"Apps: new app on the Desktop: %ls", app.name.c_str()); }
+                    // Seen for the first time, but installed long ago (a store's games found by a newer scan): not new.
+                    bool old = app.addedAt && app.addedAt < NowFileTime() - 30ULL * 24 * 3600 * 10000000ULL;
+                    if (!old && !SkipForDesktop(app)) { m_synced.insert(key); ++fresh; Log(L"Apps: new app on the Desktop: %ls", app.name.c_str()); }
                 }
             }
             if (changed) Save();
@@ -113,18 +119,75 @@ public:
             for (auto const& app : apps) changed |= m_known.insert(Lower(app.launch)).second;
             if (changed) Save();
         }
-        if (!AppSyncEnabled()) return fresh;
+        // What the user took off the Desktop view (Apps, editing); the files themselves stay where they are.
+        m_hiddenItems.clear();
+        std::set<std::wstring> taken;  // (its shortcut taken off: the app itself does not step in for it)
+        std::erase_if(desktop, [&](CatalogItem const& item) {
+            if (!m_hidden.count(Lower(item.launch))) return false;
+            taken.insert(Lower(item.name));
+            m_hiddenItems.push_back(item);
+            return true;
+        });
         // What already sits on the desktop, by name or by shortcut target.
         std::set<std::wstring> onDesktop;
         for (auto const& item : desktop) { onDesktop.insert(Lower(item.launch)); onDesktop.insert(Lower(item.name)); }
+        // Files the user picked (Apps, editing > Add > Choose files): as long as they are there.
+        for (auto const& [key, path] : m_files) {
+            if (onDesktop.count(key) || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            desktop.push_back(FileItem(path));
+            onDesktop.insert(key);
+            onDesktop.insert(Lower(desktop.back().name));
+        }
         for (auto const& app : apps) {
             std::wstring key = Lower(app.launch);
-            if (!m_synced.count(key) || onDesktop.count(key) || onDesktop.count(Lower(app.name))) continue;
+            bool mine = m_added.count(key) != 0;  // put there by the user: whatever the setting says
+            if (m_hidden.count(key) || (!mine && taken.count(Lower(app.name))) || (!mine && (!AppSyncEnabled() || !m_synced.count(key))) || onDesktop.count(key) || onDesktop.count(Lower(app.name))) continue;
             CatalogItem entry = app;
             entry.group = kShortcuts;
             desktop.push_back(std::move(entry));
         }
         return fresh;
+    }
+
+    // By the user's hand (Apps, editing): on the Desktop view, or off it. Nothing is installed, moved or deleted.
+    void Show(std::wstring const& launch) {
+        std::lock_guard lock(m_mutex);
+        Load();
+        ++m_generation;
+        m_hidden.erase(Lower(launch));
+        if (Lower(launch).starts_with(L"shell:appsfolder\\")) m_added.insert(Lower(launch));
+        Save();
+    }
+    static CatalogItem FileItem(std::wstring const& path) {
+        std::filesystem::path p(path);
+        auto ext = Lower(p.extension().wstring());
+        bool folder = (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool bare = ext == L".lnk" || ext == L".url" || ext == L".exe" || ext == L".appref-ms";
+        return {bare ? p.stem().wstring() : p.filename().wstring(), path, path, DesktopGroupOf(p, folder), CatalogDate(path)};
+    }
+    void AddFile(std::wstring const& path) {
+        std::lock_guard lock(m_mutex);
+        Load();
+        ++m_generation;
+        m_hidden.erase(Lower(path));
+        m_files[Lower(path)] = path;
+        Save();
+    }
+    void Hide(CatalogItem const& item) {
+        std::lock_guard lock(m_mutex);
+        Load();
+        ++m_generation;
+        m_added.erase(Lower(item.launch));
+        m_files.erase(Lower(item.launch));
+        m_hidden.insert(Lower(item.launch));
+        m_hiddenItems.push_back(item);
+        Save();
+    }
+    // Goes up with each Show and Hide: a list read before one of them is out of date.
+    unsigned Generation() const { return m_generation.load(); }
+    std::vector<CatalogItem> HiddenItems() {
+        std::lock_guard lock(m_mutex);
+        return m_hiddenItems;
     }
 
     // "Sync now": everything the scan finds that was not seen is new (a rescan without waiting for the next change).
@@ -156,7 +219,8 @@ private:
             std::wstring line = text.substr(at, end - at);
             at = end + 1;
             if (line.size() < 3) continue;
-            (line[0] == L'S' ? m_synced : m_known).insert(line.substr(2));
+            if (line[0] == L'F') { m_files[Lower(line.substr(2))] = line.substr(2); continue; }
+            (line[0] == L'S' ? m_synced : line[0] == L'A' ? m_added : line[0] == L'H' ? m_hidden : m_known).insert(line.substr(2));
         }
         m_loaded = !m_known.empty();
     }
@@ -167,6 +231,9 @@ private:
         std::wstring text;
         for (auto const& k : m_known) text += L"K " + k + L"\n";
         for (auto const& k : m_synced) text += L"S " + k + L"\n";
+        for (auto const& k : m_added) text += L"A " + k + L"\n";
+        for (auto const& [k, path] : m_files) text += L"F " + path + L"\n";
+        for (auto const& k : m_hidden) text += L"H " + k + L"\n";
         std::string bytes(WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr), '\0');
         WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), bytes.data(), static_cast<int>(bytes.size()), nullptr, nullptr);
         HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -176,8 +243,41 @@ private:
         CloseHandle(file);
     }
     std::mutex m_mutex;
-    std::set<std::wstring> m_known, m_synced;
+    std::set<std::wstring> m_known, m_synced, m_added, m_hidden;
+    std::map<std::wstring, std::wstring> m_files;
+    std::vector<CatalogItem> m_hiddenItems;
+    std::atomic<unsigned> m_generation{0};
     bool m_loaded = false;
 };
+
+using MenuCatalog = std::pair<std::vector<CatalogItem>, std::vector<CatalogItem>>;
+
+// Apps and Start share the initial Shell enumeration. In the desktop host,
+// begin it alongside graphics initialization so icon prewarming starts sooner.
+inline std::shared_future<MenuCatalog> InitialMenuCatalog(bool startEarly = false) {
+    auto scan = [] {
+        MenuCatalog catalog(LoadInstalledApps(), LoadDesktopItems());
+        AppSync::Get().Merge(catalog.second, catalog.first);
+        return catalog;
+    };
+    if (!startEarly) return std::async(std::launch::deferred, scan).share();
+    return std::async(std::launch::async, [scan] {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        return scan();
+    }).share();
+}
+
+// The worker keeps servicing icon jobs if the Shell throws during its first enumeration.
+// A null result lets the UI retry without publishing a partial catalog or its default pins.
+inline std::unique_ptr<MenuCatalog> TakeInitialMenuCatalog(std::shared_future<MenuCatalog> initial) {
+    try {
+        return std::make_unique<MenuCatalog>(initial.get());
+    } catch (...) {
+        Log(L"Menu catalog: initial enumeration failed; will retry");
+        return {};
+    }
+}
 
 }  // namespace ydesk

@@ -4,17 +4,37 @@
 
 namespace ydesk {
 
-// Launching an app that is not running gets two slow, complete hops. Existing
-// window activation, switching, minimization and restore must not start this.
+inline int StartMotionPane(bool opening, int step) {
+    constexpr int clockwise[] = {0, 1, 3, 2};
+    return clockwise[opening ? step : (4 - step) % 4];
+}
+
+struct StartGlint {
+    int durationMs;
+    int delayMs;
+    float inwardScale;
+    float outwardScale;
+
+    int TotalMs() const { return durationMs + delayMs; }
+    float KeyFrame(float phase) const { return (delayMs + phase * durationMs) / TotalMs(); }
+};
+
+inline StartGlint StartPaneGlint(int step) {
+    return {520, 28 * step, 0.78f, 1.07f};
+}
+
+// Opening the first window from the Dock gets two slow, complete hops even
+// if the app has a background process. Switching, minimizing and restoring
+// an existing window must not start this.
 // These are logical pixels; the Dock applies DPI and its compact scale once.
 // Callers omit the motion when Windows' reduced-motion preference is enabled.
 inline constexpr float DockLaunchBounceDurationSeconds = 1.50f;
 
-// The caller supplies its pre-launch running/pending state and actual launch
+// The caller supplies its pre-launch window/pending state and actual launch
 // result. A second click during startup must not reset the two-hop sequence.
-inline bool ShouldStartDockLaunchBounce(bool launchSucceeded, bool wasRunning,
+inline bool ShouldStartDockLaunchBounce(bool launchSucceeded, bool hadWindow,
                                         bool launchPending, bool motionAllowed) {
-    return launchSucceeded && !wasRunning && !launchPending && motionAllowed;
+    return launchSucceeded && !hadWindow && !launchPending && motionAllowed;
 }
 
 inline float DockLaunchBounceLift(float seconds) {

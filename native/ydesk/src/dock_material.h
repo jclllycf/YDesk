@@ -18,6 +18,16 @@ inline bool JellyVolume() {
 }
 
 inline LiquidStyle DockShelfStyle() {
+    if (OpticalMaterial()) {
+        // 光学玻璃 on the Dock (user, 2026-11-29: "圆角和材质都使用我们参考项目的默认玻璃（右边这个方形玻璃）"): Studio's
+        // default glass with its own corner, Radius 50 % of half the shelf's height and its superellipse, as on liquid-glass.yinchao.dev.
+        LiquidStyle style = ReadablePanelStyle(LiquidStyle{}.radius);
+        style.radiusPercent = 50;
+        style.cornerSmoothing = 1.0f;  // Studio's Smoothing 100 %, as on the user's reference
+        style.shadowOpacity = 0;
+        style.shadowOffset = 0;
+        return style;
+    }
     if (VolumetricJelly()) {
         // 果冻玻璃 · 立体 (Settings > Material): the panel glass for the shelf too, still with no shadow beneath it.
         LiquidStyle style = ReadablePanelStyle(LiquidStyle{}.radius);

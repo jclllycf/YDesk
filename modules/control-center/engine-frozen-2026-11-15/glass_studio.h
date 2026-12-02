@@ -179,18 +179,57 @@ inline std::wstring StudioPresetPath() {
     return (slash == std::wstring::npos ? std::wstring() : settings.substr(0, slash + 1)) + L"glass-studio.json";
 }
 
-// The preset in use (read once at start; restart YDesk after changing it).
+// YDesk's material ([glass] material, Settings > Material; user, 2026-11-29: one material, one look everywhere):
+// jelly_clear (果冻玻璃 · 清澈, default; old value "jelly"), jelly_volumetric (果冻玻璃 · 立体), frosted (磨砂玻璃),
+// optical_liquid (光学玻璃: Claude's 2026-11-07 Studio port) or optical_soft (光学玻璃 · 柔雾: the same, softened).
+// Read again at most every 400 ms, so a window that makes its glass again after a change (Settings) takes the new one.
+inline std::wstring YDeskMaterial() {
+    static thread_local std::wstring cached;
+    static thread_local ULONGLONG readAt = 0;
+    ULONGLONG now = GetTickCount64();
+    if (cached.empty() || now - readAt > 400) {
+        wchar_t value[32]{};
+        GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, SettingsPath().c_str());
+        std::wstring m = value;
+        cached = m == L"jelly_volumetric" || m == L"frosted" || m == L"optical_liquid" || m == L"optical_bright" || m == L"optical_soft" ? m : L"jelly_clear";
+        readAt = now;
+    }
+    return cached;
+}
+inline bool OpticalMaterial() { auto m = YDeskMaterial(); return m == L"optical_liquid" || m == L"optical_bright" || m == L"optical_soft"; }
+// 光学玻璃 · 剔透: the same glass with Studio's own bright, wide edge light (光学玻璃 · 晶莹, optical_liquid, has a fine line).
+inline bool BrightOpticalMaterial() { return YDeskMaterial() == L"optical_bright"; }
+inline bool FrostedMaterial() { return YDeskMaterial() == L"frosted"; }
+
+// The preset in use (the file read once at start; restart YDesk after changing it), with the material's variant.
 inline StudioPreset const& ActiveStudioPreset() {
-    static StudioPreset const preset = [] {
+    static StudioPreset const base = [] {
         StudioPreset p;
         std::wstring path = StudioPresetPath();
         if (ReadStudioPreset(path, p)) Log(L"Studio glass: preset %ls", path.c_str());
         else Log(L"Studio glass: Studio's default controls (no preset at %ls)", path.c_str());
         int gain = GetPrivateProfileIntW(L"glass", L"studio_gain", 100, SettingsPath().c_str());
         p.normalGain = std::clamp(gain / 100.0f, 0.2f, 3.0f);
+        // 光学玻璃 is Claude's 2026-11-07 Studio port as it was: Studio's own superellipse corners at each surface's radius.
+        // 光学玻璃 · 柔雾: the same optics, the clear body softened (user, 2026-11-29: "把原本全透明的感觉换成模糊柔和").
         return p;
     }();
-    return preset;
+    // On YDesk's surfaces (many, close together, over windows) Studio's under-glass shadow read as a heavy dark ring
+    // (user, 2026-11-29): a lighter, tighter one for both 光学玻璃 materials.
+    static StudioPreset const clear = [] {
+        StudioPreset p = base;
+        if (!p.loaded) { p.shadowFactor = 6; p.shadowExpand = 14; p.shadowPosition[1] = -4; }
+        return p;
+    }();
+    // 光学玻璃 · 柔雾: the same optics, the clear body softened into a light mist (blur and a faint white veil).
+    static StudioPreset const soft = [] {
+        StudioPreset p = clear;
+        p.blurRadius = std::max(p.blurRadius, 18.0f);
+        p.tint[0] = p.tint[1] = p.tint[2] = 255;
+        p.tint[3] = std::max(p.tint[3], 0.10f);
+        return p;
+    }();
+    return YDeskMaterial() == L"optical_soft" ? soft : clear;
 }
 
 // {9A2E4C71-3B5D-4E8F-A1C6-7D0B2E9F5A31} and its pixel shader.
@@ -351,7 +390,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         gaf = saturate(pow(max(gaf, 0.0), 0.1 + glare.w * 2.0));
         float3 gLch = SrgbToLch(saturate(lerp(under, tintC, tint.a * 0.5)));
         gLch.x = clamp(gLch.x + 150.0 * gaf * gg, 0.0, 120.0);
-        gLch.y += 30.0 * gaf * gg;
+        gLch.y += 30.0 * gaf * gg * saturate(gLch.y / 30.0);  // (a grey has no hue of its own: adding colour to it made speckles)
         color = lerp(color, LchToSrgb(gLch), gaf * gg * nl);
 
         if (view > 0.5) color = float3(saturate(edge), saturate(fr * nl), saturate(gaf * gg * nl));

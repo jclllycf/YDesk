@@ -12,6 +12,7 @@
 #include "material_lab.h"
 #include "menu_bar.h"
 #include "native_desktop.h"
+#include "desktop_icon_view.h"
 #include "recovery.h"
 #include "toolkit.h"
 #include "start_panel.h"
@@ -24,8 +25,10 @@
 #include "backdrop_snapshot.h"
 #include "live_backdrop_feed.h"
 #include "hardware_osd_glass.h"
+#include "glass_osd.h"
 #include "input_glass_loader.h"
 #include "notification_glass.h"
+#include "pt_glass.h"
 #include "shell_glass.h"
 #include "control_center_loader.h"
 #include "settings_app.h"
@@ -35,6 +38,10 @@
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.System.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <mutex>
 
 namespace {
 
@@ -161,8 +168,8 @@ int StatusProbe(std::wstring const& file) {
         auto s = services.Snapshot();
         static wchar_t const* const nets[] = {L"unknown", L"none", L"wifi", L"ethernet", L"cellular"};
         wchar_t line[512];
-        swprintf_s(line, L"clock: %ls %ls\nvolume: %d muted=%d\nbattery: %d charging=%d saver=%d\nnetwork: %ls bars=%d internet=%d\ninput: %ls\n",
-                   s.date.c_str(), s.time.c_str(), s.volume, s.muted, s.battery, s.charging, s.saver, nets[static_cast<int>(s.net)], s.bars, s.internet,
+        swprintf_s(line, L"clock: %ls %ls %ls\nvolume: %d muted=%d\nbattery: %d charging=%d saver=%d\nnetwork: %ls bars=%d internet=%d\ninput: %ls\n",
+                   s.date.c_str(), s.weekday.c_str(), s.time.c_str(), s.volume, s.muted, s.battery, s.charging, s.saver, nets[static_cast<int>(s.net)], s.bars, s.internet,
                    s.input.c_str());
         out += line;
         swprintf_s(line, L"media: %d playing=%d title_chars=%zu artist_chars=%zu\napp: %ls\nchange events: %d\n", s.media, s.playing, s.title.size(),
@@ -220,7 +227,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (unsigned parent = ArgNumber(L"--tray-host")) return ydesk::tray_windows::Host::Run(parent);
     if (HasArg(L"--safe-mode")) ydesk::SafeModeFlag() = true;  // safe_mode.h: nothing optional starts
-    if (HasArg(L"--toolkit")) return ydesk::RunToolkit(instance);  // toolkit.h: separate small process
+    if (HasArg(L"--toolkit")) return ydesk::RunToolkit(instance, HasArg(L"--toolkit-plain"));  // toolkit.h: separate small process
     if (HasArg(L"--runtime")) {
         ydesk::Log(L"Integrated runtime is not part of the mainline build; no provider was changed");
         return ERROR_CALL_NOT_IMPLEMENTED;
@@ -292,6 +299,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
     if (HasArg(L"--restore-native")) {  // the Windows taskbar as it was before YDesk (after a crash; uninstall)
+        ydesk::NativeDesktopIcons::Restore();
         ydesk::NativeCover::RestoreFromLease();
         return 0;
     }
@@ -349,6 +357,11 @@ int RunShell(HINSTANCE instance) {
     ULONGLONG startupAt = GetTickCount64();
     auto startupStage = [&](wchar_t const* stage) { ydesk::Log(L"Startup: %ls at %llu ms", stage, GetTickCount64() - startupAt); };
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    auto initialCatalog = ydesk::InitialMenuCatalog(true);
+    struct OleApartment {
+        HRESULT status = OleInitialize(nullptr);
+        ~OleApartment() { if (SUCCEEDED(status)) OleUninitialize(); }
+    } ole;
     DispatcherQueueOptions options{sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_STA};
     winrt::Windows::System::DispatcherQueueController queue{nullptr};
     winrt::check_hresult(CreateDispatcherQueueController(options, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(queue))));
@@ -365,6 +378,8 @@ int RunShell(HINSTANCE instance) {
         startupStage(L"Dock shown");
         // YDesk's own status bar across the top ([statusbar] enabled=1, the default),
         // or else the old overlay on the Windows taskbar moved to the top. Never both.
+        ydesk::NativeDesktopIcons desktopIcons;
+        ydesk::DesktopIconView desktopIconView(gpu);
         std::unique_ptr<ydesk::StatusBar> statusBar;
         std::unique_ptr<ydesk::MenuBarLeft> menuBar;
         if (ydesk::StatusBarEnabled()) statusBar = std::make_unique<ydesk::StatusBar>(gpu, wallpaper, instance);
@@ -377,7 +392,9 @@ int RunShell(HINSTANCE instance) {
             dock.UpdateTrayIcons(statusBar->TrayIcons());
         }
         startupStage(L"status bar shown");
-        ydesk::Launchpad apps(gpu, wallpaper, instance);
+        ydesk::Launchpad apps(gpu, wallpaper, instance, initialCatalog);
+        dock.onAppIconChanged = [&] { apps.ReloadIconPreferences(); };
+        apps.onAppIconChanged = [&] { dock.ReloadAppIcons(); };
         startupStage(L"Apps created");
         // YDesk's glass under Windows' own Quick Settings (Windows keeps every function).
         // The Control Center DLL (Windows' own panels with YDesk's glass inside the shell hosts, no Windhawk) is the default;
@@ -428,6 +445,7 @@ int RunShell(HINSTANCE instance) {
                     InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight, &InputBackdrop::CandidatePanelSource, false, L"candidate");
         }
         std::optional<ydesk::HardwareOsdGlass> hardwareOsd;
+        std::unique_ptr<ydesk::GlassOsd> dockVolumeOsd;
         if (!ydesk::SafeModeActive() && GetPrivateProfileIntW(L"skin", L"hardwareosd", 1, ydesk::SettingsPath().c_str()))
             hardwareOsd.emplace(gpu, wallpaper, instance);
         if (backdropSnapshot && GetPrivateProfileIntW(L"skin", L"notificationlive", 1, ydesk::SettingsPath().c_str()))
@@ -441,16 +459,20 @@ int RunShell(HINSTANCE instance) {
         std::optional<ydesk::NativeInputGlass> inputGlass;
         if (GetPrivateProfileIntW(L"skin", L"inputglass", 0, ydesk::SettingsPath().c_str()))
             inputGlass.emplace(gpu, wallpaper, instance);
+        std::optional<ydesk::PtGlassHost> ptGlass;
+        if (!ydesk::SafeModeActive() && ydesk::PtGlassEnabled())
+            ptGlass.emplace(gpu, wallpaper, instance);
         startupStage(L"Win+N glass created");
         // YDesk's own Start, in place of Windows Start ([start] own=0 turns it off).
-        ydesk::StartPanel start(gpu, wallpaper, instance);
+        ydesk::StartPanel start(gpu, wallpaper, instance, std::move(initialCatalog));
         startupStage(L"Start created");
         // Runtime Manager (module_manager.h): one owner for tool modules, their chords and resources.
         auto readModule = [](std::wstring const& id, std::wstring const& key, std::wstring const& fallback) -> std::wstring {
             auto path = ydesk::SettingsPath();
             auto get = [&](wchar_t const* k, wchar_t const* fb) { wchar_t b[64]{}; GetPrivateProfileStringW(id.c_str(), k, fb, b, 64, path.c_str()); return std::wstring(b); };
             if (id == L"awake" && key == L"enabled") return get(L"mode", L"passive") != L"passive" ? L"1" : L"0";  // Awake is on when its mode is not Passive
-            return get(key.c_str(), fallback.c_str());
+            auto value = get(key.c_str(), fallback.c_str());
+            return value.empty() && key.starts_with(L"hotkey.") ? fallback : value;
         };
         {   // First run: bring the user's existing PowerToys Color Picker options into YDesk's own settings (never overwrites a YDesk value).
             auto ini = ydesk::SettingsPath();
@@ -479,8 +501,11 @@ int RunShell(HINSTANCE instance) {
                     module->SetPersistent("{\"name\":\"File Explorer\",\"version\":\"1.0\",\"properties\":{" + props + "}}");
                 }
                 if (entry.lazy) {
-                    std::map<std::wstring, std::wstring> defaults; std::wstring list = entry.lazyDefaults;
-                    for (size_t at = 0; at < list.size();) { auto end = list.find(L';', at); if (end == std::wstring::npos) end = list.size(); auto part = list.substr(at, end - at); auto eq = part.find(L'='); if (eq != std::wstring::npos) defaults[part.substr(0, eq)] = part.substr(eq + 1); at = end + 1; }
+                    std::map<std::wstring, std::wstring> defaults;
+                    for (auto const& slot : entry.slots) if (slot.slot) {
+                        auto chord = ydesk::CatalogShortcutDefault(entry, slot.slot);
+                        if (!chord.empty()) defaults.emplace(slot.slot, std::move(chord));
+                    }
                     module->SetLazy(std::move(defaults), 10ull * 60 * 1000);
                 }
                 modules->Add(std::move(module));
@@ -495,17 +520,79 @@ int RunShell(HINSTANCE instance) {
             modules->Add(std::make_unique<ydesk::WindowArrangeModule>(readModule));
             modules->Add(std::make_unique<ydesk::PeekAdapter>(folder + L"Modules\\PowerToys\\WinUI3Apps\\PowerToys.Peek.UI.exe", readModule));
             modules->Add(std::make_unique<ydesk::ColorPickerAdapter>(folder + L"Modules\\ColorPicker\\ColorPickerUI\\PowerToys.ColorPickerUI.exe", readModule));
+            if (!ydesk::SafeModeActive()) {
+                ydesk::EnsurePowerToysProtocolShim(folder + L"Modules\\PowerToys\\PowerToys.exe");
+            }
         }
         auto applyModules = [&modules](std::wstring const& id = L"") {
             if (ydesk::SafeModeActive()) return;  // safe mode: no module starts
+            if (id.empty()) ydesk::SyncModuleLanguages(true);
             if (id.empty()) modules->Apply(); else modules->Apply(id);
             auto json = modules->ReportJson();
             auto path = ydesk::SettingsPath(); path.resize(path.find_last_of(L'\\') + 1); path += L"modules-state.json";
             HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, json.data(), static_cast<DWORD>(json.size()), &w, nullptr); CloseHandle(f); }
         };
-        // Modules start on a worker thread: starting tool hosts must never delay the desktop (joined before the manager is destroyed).
-        std::jthread startModules([&applyModules] { applyModules(); });
+        // Tool hosts and package operations can wait for child processes. Keep
+        // startup and live updates on the same worker, off the desktop UI thread.
+        auto const moduleIds = modules->Ids();
+        std::mutex pendingModulesMutex;
+        std::condition_variable_any pendingModulesChanged;
+        std::vector<std::wstring> pendingModules;
+        std::jthread moduleWorker([&](std::stop_token stop) {
+            applyModules();
+            std::unique_lock lock(pendingModulesMutex);
+            while (pendingModulesChanged.wait(lock, stop, [&] { return !pendingModules.empty(); })) {
+                std::vector<std::wstring> pending;
+                pending.swap(pendingModules);
+                lock.unlock();
+                for (auto const& id : pending) applyModules(id);
+                lock.lock();
+            }
+        });
+        auto updateDesktopIcons = [&] {
+            bool hasStack = statusBar && ydesk::StatusBarEnabled() && !ydesk::SafeModeActive() &&
+                (GetPrivateProfileIntW(L"statusbar", L"desktop", 1, ydesk::SettingsPath().c_str()) != 0 ||
+                 GetPrivateProfileIntW(L"statusbar", L"menu", 1, ydesk::SettingsPath().c_str()) != 0);
+            bool appsVisible = ydesk::ShowAppsOnWindowsDesktop(), filesVisible = ydesk::ShowFilesOnWindowsDesktop();
+            bool custom = hasStack && desktopIconView.Apply(ydesk::NativeDesktopIcons::DesktopView(), appsVisible, filesVisible);
+            if (!hasStack) desktopIconView.Close();
+            desktopIcons.Apply(hasStack, !custom && (appsVisible || filesVisible));
+            desktopIconView.Show(custom && !ydesk::NativeDesktopIcons::IconsVisible());
+        };
+        auto updateDesktopFiles = [&] {
+            updateDesktopIcons();
+            if (statusBar) statusBar->RefreshDesktopFiles();
+        };
+        auto applySetting = [&](std::wstring const& key) {
+            if (key == L"ui.language") { std::thread([] { ydesk::SyncModuleLanguages(true); }).detach(); return; }
+            if (key.starts_with(L"statusbar.")) {
+                if (statusBar) statusBar->RefreshWidgets();
+                if (key == L"statusbar.enabled" || key == L"statusbar.desktop") updateDesktopFiles();
+                return;
+            }
+            if (key == L"desktop.files_on_desktop" || key == L"desktop.apps_on_desktop") { updateDesktopFiles(); return; }
+            if (key == L"icons.source" || key == L"dock.icon_plate" || key == L"apps.icon_plate") {
+                if (key != L"apps.icon_plate") dock.ReloadAppIcons();
+                if (key != L"dock.icon_plate") apps.ReloadIconPreferences();
+                return;
+            }
+            if (key == L"dock.maximized") { dock.ReloadPreferences(); return; }
+            if (auto dot = key.find(L'.'); dot != std::wstring::npos && !ydesk::SafeModeActive()) {
+                auto id = key.substr(0, dot);
+                if (std::find(moduleIds.begin(), moduleIds.end(), id) == moduleIds.end()) return;
+                {
+                    std::lock_guard lock(pendingModulesMutex);
+                    if (std::find(pendingModules.begin(), pendingModules.end(), id) != pendingModules.end()) return;
+                    pendingModules.push_back(std::move(id));
+                }
+                pendingModulesChanged.notify_one();
+            }
+        };
+        if (statusBar) statusBar->onDesktopTick = [&] {
+            if (ydesk::ShowAppsOnWindowsDesktop() || ydesk::ShowFilesOnWindowsDesktop()) updateDesktopIcons();
+            else desktopIcons.CheckShell();
+        };
         // Settings allocate their window and graphics only on first use.
         std::unique_ptr<ydesk::SettingsPanel> settings;
         auto showSettings = [&] {
@@ -515,11 +602,7 @@ int RunShell(HINSTANCE instance) {
                 start.DismissForAppSwitch();
                 if (!settings) {
                     settings = std::make_unique<ydesk::SettingsPanel>(gpu, wallpaper, instance);
-                    settings->onChanged = [&](std::wstring const& key) {
-                        if (key.starts_with(L"statusbar.")) { if (statusBar) statusBar->RefreshWidgets(); return; }
-                        if (key == L"dock.maximized") dock.ReloadPreferences();
-                        if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));  // awake., colorpicker., <catalog module>.
-                    };
+                    settings->onChanged = applySetting;
                     settings->onEditApps = [&] { settings->Hide(); apps.ShowForEditing(dock.Hwnd()); };
                     settings->onArrangeTray = [&] {
                         if (statusBar && ydesk::TrayBridgeEnabled()) { settings->Hide(); statusBar->OpenTray(); }
@@ -542,11 +625,7 @@ int RunShell(HINSTANCE instance) {
             }
         };
         dock.onSettings = showSettings;
-        dock.onSettingsChanged = [&](std::wstring const& key) {  // (from YDesk Settings: the file is saved; apply it live)
-            if (key.starts_with(L"statusbar.")) { if (statusBar) statusBar->RefreshWidgets(); return; }
-            if (key == L"dock.maximized") dock.ReloadPreferences();
-            if (auto dot = key.find(L'.'); dot != std::wstring::npos && key != L"dock.maximized") applyModules(key.substr(0, dot));
-        };
+        dock.onSettingsChanged = applySetting;
         dock.onEditApps = [&] { start.DismissForAppSwitch(); apps.ShowForEditing(dock.Hwnd()); };
         dock.onSyncApps = [&] { apps.SyncNow(); start.Rescan(true); };  // Apps and Desktop catch up with the installed apps
         dock.onArrangeTray = [&] {
@@ -559,16 +638,17 @@ int RunShell(HINSTANCE instance) {
             PostMessageW(dock.Hwnd(), ydesk::Dock::kSettingsMessage, 0, 0);
         };
         start.onVisibility = [&](bool open) { dock.SetStartOpen(open); };
+        start.keepDockStartClick = [&](POINT at) { return dock.StartButtonContains(at); };
         if (ydesk::OwnStartEnabled()) {
-            dock.onStart = [&] {
+            dock.onStart = [&](bool fromWindowsKey) {
                 apps.DismissForAppSwitch();
-                start.Toggle();
+                start.Toggle(fromWindowsKey);
             };
             // Only YDesk's Start is ever shown: Windows' own, if it comes up
             // anyway, gives way to it (and closes as it loses the front).
             dock.onWindowsStart = [&] {
                 apps.DismissForAppSwitch();
-                start.ShowOrFocus();
+                start.ShowOrFocus(true);
             };
         }
         dock.onApps = [&] { start.DismissForAppSwitch(); apps.Toggle(dock.Hwnd()); };
@@ -583,7 +663,8 @@ int RunShell(HINSTANCE instance) {
             if (menuBar) menuBar->SetFullscreen(hidden);
             if (statusBar) statusBar->SetFullscreen(hidden);
         };
-        dock.onStageChecked = [&] { corners.ForegroundChanged(); };
+        dock.onWindowArrangementChanged = [&] { corners.WindowArrangementChanged(); };
+        corners.UseWindowEvents(dock.HasWindowEvents());
         if (statusBar) statusBar->SetFullscreen(!IsWindowVisible(dock.Hwnd()));
         corners.onShown = [&] { dock.Raise(); };
         if (statusBar) statusBar->onApps = [&] { start.DismissForAppSwitch(); apps.Toggle(statusBar->Hwnd()); };
@@ -591,6 +672,20 @@ int RunShell(HINSTANCE instance) {
         if (statusBar) inputAnchor = std::make_unique<ydesk::NativeInputAnchor>(statusBar->Hwnd());
         // Win+S/C use YDesk's searchable Start. Other native panels keep their current routes.
         dock.onVolumeStep = [&](int steps) {
+            // Opening the native indicator before its adapter is ready would show
+            // Windows' original panel. Keep a scrolling burst on the same route.
+            if (hardwareOsd && (!hardwareOsd->Ready() || (dockVolumeOsd && dockVolumeOsd->Showing()))) {
+                if (auto level = ydesk::StatusServices::StepDefaultVolume(steps)) {
+                    try {
+                        if (!dockVolumeOsd) dockVolumeOsd = std::make_unique<ydesk::GlassOsd>(gpu, wallpaper, instance);
+                        dockVolumeOsd->Show(dock.Hwnd(), level->percent, level->muted);
+                    } catch (...) {
+                        ydesk::Log(L"Dock volume feedback failed: %08X", static_cast<unsigned>(winrt::to_hresult()));
+                        dockVolumeOsd.reset();
+                    }
+                }
+                return;
+            }
             int remaining = hardwareOsd ? hardwareOsd->StepVolume(steps) : steps;
             if (remaining && statusBar) statusBar->StepVolume(remaining);
         };
@@ -609,6 +704,7 @@ int RunShell(HINSTANCE instance) {
         ydesk::NativeCover cover;
         startupStage(L"handlers wired");
         if (ydesk::CoverNativeDesktop()) cover.Apply();
+        updateDesktopFiles();
         startupStage(L"Windows taskbar covered");
         std::optional<ydesk::BrowserTabWheel> browserTabWheel;
         if (!ydesk::SafeModeActive()) browserTabWheel.emplace(instance);

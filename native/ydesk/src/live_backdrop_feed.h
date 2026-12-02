@@ -73,18 +73,21 @@ public:
         if (!m_live) return;
         m_behind = std::make_unique<BehindWindows>(gpu, skipControlCenter);
         m_behind->onChange = [this] { m_dirty = true; };
-        wallpaper.Listen([this] { m_dirty = true; });
         s_all.push_back(this);
-        m_timer = SetTimer(nullptr, 0, 33, &LiveBackdropFeed::OnTimer);
+        if (!s_timer) s_timer = SetTimer(nullptr, 0, 33, &LiveBackdropFeed::OnTimer);
     }
     ~LiveBackdropFeed() {
-        if (m_timer) KillTimer(nullptr, m_timer);
         std::erase(s_all, this);
+        if (s_all.empty() && s_timer) {
+            KillTimer(nullptr, s_timer);
+            s_timer = 0;
+        }
     }
     LiveBackdropFeed(LiveBackdropFeed const&) = delete;
     LiveBackdropFeed& operator=(LiveBackdropFeed const&) = delete;
 
 private:
+    friend struct LiveBackdropFeedTest;
     static bool OnScreen(HWND h) {
         if (!h || !IsWindowVisible(h)) return false;
         DWORD cloaked = 0;
@@ -97,9 +100,9 @@ private:
         HWND foreground = GetForegroundWindow();
         wchar_t cls[64]{};
         if (foreground) GetClassNameW(foreground, cls, ARRAYSIZE(cls));
-        HWND h = OnScreen(foreground) &&
-                         (!wcscmp(cls, L"ControlCenterWindow") ||
-                          (!wcscmp(cls, L"Windows.UI.Core.CoreWindow") && GetPropW(foreground, L"YDesk.NotificationSurface")))
+        HWND h = (!wcscmp(cls, L"ControlCenterWindow") ||
+                  (!wcscmp(cls, L"Windows.UI.Core.CoreWindow") && GetPropW(foreground, L"YDesk.NotificationSurface"))) &&
+                         OnScreen(foreground)
                      ? foreground : nullptr;
         if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Notification Center");
         if (!h) h = FindWindowW(L"Windows.UI.Core.CoreWindow", L"通知中心");
@@ -121,22 +124,49 @@ public:
     template<bool Hardware = false, bool Candidate = false>
     static bool ReadInputWant(RECT& card, uint64_t& frame) {
         struct Want { uint32_t magic; volatile LONG seq; uint32_t tick; int32_t active; int32_t left, top, right, bottom; uint64_t frame; };
-        static HANDLE map = nullptr;
-        static Want const* want = nullptr;
+        static thread_local Want const* want = nullptr;
+        static thread_local uint64_t wantFile = 0;  // the identity (volume and file index) of the file mapped
+        static thread_local ULONGLONG checked = 0;
+        auto path = [] { return LiveFile::InputHostPath(Hardware ? L"ydesk-hardware-want.raw" :
+                                                        Candidate ? L"ydesk-candidate-want.raw" : L"ydesk-input-want.raw"); };
+        auto identity = [](HANDLE file) -> uint64_t {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(file, &info)) return 0;
+            return (static_cast<uint64_t>(info.dwVolumeSerialNumber) << 48) ^ (static_cast<uint64_t>(info.nFileIndexHigh) << 32) ^ info.nFileIndexLow;
+        };
         if (!want) {
-            static ULONGLONG tried = 0;
+            static thread_local ULONGLONG tried = 0;
             if (GetTickCount64() - tried < 500) return false;
             tried = GetTickCount64();
-            std::wstring path = LiveFile::InputHostPath(Hardware ? L"ydesk-hardware-want.raw" :
-                Candidate ? L"ydesk-candidate-want.raw" : L"ydesk-input-want.raw");
-            if (path.empty()) return false;
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            std::wstring name = path();
+            if (name.empty()) return false;
+            HANDLE file = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (file == INVALID_HANDLE_VALUE) return false;
-            map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            wantFile = identity(file);
+            HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
             CloseHandle(file);
             if (!map) return false;
-            want = static_cast<Want const*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+            want = static_cast<Want const*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(Want)));
+            CloseHandle(map);
             if (!want) return false;
+            checked = GetTickCount64();
+        }
+        // A restarted input host makes its request file anew (the old one was deleted while still mapped here): this view then never
+        // moves again and its panels got no picture (gray, late candidate bar after TextInputHost restarted, 2026-12-01). While the
+        // request is idle, once a second, the file under the name is compared with the one mapped; a different one is mapped instead.
+        auto stale = [&] { return want->magic != 0x544E5744u || !want->active ||
+                                  static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - want->tick) > 600; };
+        if (stale() && GetTickCount64() - checked >= 1000) {
+            checked = GetTickCount64();
+            HANDLE file = CreateFileW(path().c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            uint64_t now = file != INVALID_HANDLE_VALUE ? identity(file) : 0;
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            if (now && now != wantFile) {
+                UnmapViewOfFile(want);
+                want = nullptr;
+                Log(L"Input backdrop: the input host's request file was made anew; reading the new one");
+                return false;
+            }
         }
         if (want->magic != 0x544E5744u) return false;
         Want copy{};
@@ -229,8 +259,15 @@ private:
     }
 
     static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD) {
-        for (auto* feed : s_all)
-            if (feed->m_timer == id) { try { feed->Tick(); } catch (...) {} return; }
+        // Starting WGC may pump messages. Finish this pass before processing
+        // another timer, so a nested close cannot release in-flight captures.
+        static bool ticking = false;
+        if (id != s_timer || ticking) return;
+        ticking = true;
+        for (auto* feed : s_all) {
+            try { feed->Tick(); } catch (...) {}
+        }
+        ticking = false;
     }
 
     void Tick() {
@@ -243,15 +280,27 @@ private:
                 Log(L"live backdrop (%ls): closed, %u picture(s) in %llu ms (first after %lld ms)", m_label, m_published, now - m_openedAt,
                     m_firstAt ? static_cast<long long>(m_firstAt - m_openedAt) : -1LL);
                 m_open = false;
+                m_closedAt = now;
+            } else if (m_closedAt && now - m_closedAt >= 5000) {
+                // Keep the real frames fresh across quick closes (e.g. between
+                // keystrokes). Afterwards no reader uses these WGC sessions
+                // or either render/readback texture until a new opening.
+                m_closedAt = 0;
+                m_behind->Clear();
+                m_target = nullptr;
+                m_texture = nullptr;
+                m_staging = nullptr;
             }
             return;
         }
         if (!m_open) {
             m_open = true;
+            m_closedAt = 0;
             m_openedAt = now;
             m_firstAt = 0;
             m_published = 0;
             m_lastFind = 0;
+            m_waitSince = 0;
             m_dirty = true;
         }
         int w = strip.right - strip.left, h = strip.bottom - strip.top;
@@ -267,13 +316,25 @@ private:
             m_lastFind = now;
             m_behind->Update(panel, strip, 6, true);
         }
-        if (now - m_lastPublish >= 500) m_dirty = true;  // (a heartbeat: a reader that has just attached finds a current picture, not an old one)
+        auto paperFrame = m_wallpaper.Frames();
+        if (m_lastPaperFrame != paperFrame) m_dirty = true;
+        if (!m_dirty) {
+            // Same panel, rectangle, window frames and wallpaper. Refresh the
+            // reader's heartbeat without drawing or downloading the same pixels.
+            if (m_published && now - m_lastPublish >= 500) {
+                InterlockedIncrement(&m_live->seq);
+                m_live->tick = static_cast<uint32_t>(now);
+                InterlockedIncrement(&m_live->seq);
+                m_lastPublish = now;
+            }
+            return;
+        }
         // A picture waits for the windows behind to have a frame of their own, but only so long: a window that cannot be captured (or is slow to
         // start) must not leave the glass without any picture (the plain panel stood in, flat grey, for as long as such a window was behind).
         bool ready = m_behind->Ready() >= m_behind->Count();
         if (!ready) { if (!m_waitSince) m_waitSince = now; }
         else m_waitSince = 0;
-        if (!m_dirty || (!ready && now - m_waitSince < 120)) return;
+        if (!ready && now - m_waitSince < 120) return;
         if (!Target(w, h)) return;
         auto* dc = m_gpu.Dc();
         // (the shared context keeps whatever scale and offset its last user set: plain screen pixels here, put back after)
@@ -323,6 +384,7 @@ private:
         }
         m_gpu.Context()->Unmap(m_staging.get(), 0);
         m_dirty = false;
+        m_lastPaperFrame = paperFrame;
         m_waitSince = 0;
         m_lastPublish = now;
         if (!m_published++) m_firstAt = now;
@@ -363,14 +425,16 @@ private:
     RECT m_strip{};
     HWND m_panel = nullptr;
     std::unique_ptr<BehindWindows> m_behind;
-    UINT_PTR m_timer = 0;
     winrt::com_ptr<ID3D11Texture2D> m_texture, m_staging;
     winrt::com_ptr<ID2D1Bitmap1> m_target;
     int m_w = 0, m_h = 0;
     bool m_open = false, m_dirty = false;
+    ULONGLONG m_closedAt = 0;
+    UINT64 m_lastPaperFrame = 0;
     ULONGLONG m_openedAt = 0, m_firstAt = 0, m_lastFind = 0, m_lastPublish = 0, m_waitSince = 0;
     unsigned m_published = 0;
     static inline std::vector<LiveBackdropFeed*> s_all;
+    static inline UINT_PTR s_timer = 0;
 };
 
 }  // namespace ydesk

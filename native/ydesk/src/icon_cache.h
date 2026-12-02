@@ -47,13 +47,29 @@ public:
         MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
         // Only our .yic files under the dedicated cache directory are pruned.
         if(++m_writes%16!=1)return;
-        std::vector<std::filesystem::directory_entry> entries;
-        for(std::filesystem::directory_iterator it(m_root,ec),end; !ec && it!=end;it.increment(ec))
-            if(it->path().extension()==L".yic" && it->is_regular_file(ec))entries.push_back(*it);
-        std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){std::error_code ea,eb;return a.last_write_time(ea)<b.last_write_time(eb);});
-        uintmax_t bytes=0; for(auto const& e:entries){std::error_code err;auto n=e.file_size(err);if(!err)bytes+=n;}
-        size_t left=entries.size();
-        for(auto const& e:entries){if(left<=256 && bytes<=64*1024*1024)break; auto n=e.file_size(ec);if(!ec && std::filesystem::remove(e.path(),ec)){bytes-=n;--left;}}
+        struct Entry { std::wstring name; uint64_t written, size; };
+        std::vector<Entry> entries;
+        uint64_t bytes = 0;
+        WIN32_FIND_DATAW data{};
+        auto search = FindFirstFileW((m_root / L"*.yic").c_str(), &data);
+        if (search == INVALID_HANDLE_VALUE) return;
+        do {
+            if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                !std::wstring_view(data.cFileName).ends_with(L".yic")) continue;
+            auto size = static_cast<uint64_t>(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
+            auto written = static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32 | data.ftLastWriteTime.dwLowDateTime;
+            bytes += size;
+            entries.push_back({data.cFileName, written, size});
+        } while (FindNextFileW(search, &data));
+        FindClose(search);
+        constexpr uint64_t maxBytes = 64 * 1024 * 1024;
+        size_t left = entries.size();
+        if (left <= 256 && bytes <= maxBytes) return;
+        std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) { return a.written < b.written; });
+        for (auto const& entry : entries) {
+            if (left <= 256 && bytes <= maxBytes) break;
+            if (std::filesystem::remove(m_root / entry.name, ec)) { bytes -= entry.size; --left; }
+        }
     }
 private:
     struct Header { uint32_t magic,chars,width,height; };

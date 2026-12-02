@@ -122,6 +122,16 @@ int wmain() {
     assert(Rect(b).left>=available.left&&Rect(b).top>=available.top&&Rect(b).right<=available.right&&Rect(b).bottom<=available.bottom);
     assert(std::fabs(static_cast<double>(Width(Rect(b)))/Height(Rect(b))-static_cast<double>(Width(native))/Height(native))<0.01);
     puts("PASS first launch keeps native dimensions; out-of-bounds windows shift or uniformly shrink into usable work area");
+    SetWindowPos(b,nullptr,available.left-80,available.top+40,340,520,SWP_NOACTIVATE|SWP_NOZORDER);Pump();
+    auto shapedBounds=Rect(b);
+    auto region=CreateRoundRectRgn(0,0,340,520,26,26);
+    assert(region&&SetWindowRgn(b,region,FALSE));
+    assert(ydesk::HasWindowRegion(b)&&!Memory::Eligible(b));
+    reloadMax.ApplyNew(b,L"fixture.shaped");
+    reloadMax.FitExisting(b);
+    assert(!ydesk::SetDockMinimizeAnchor(b,{100,100,160,160}));
+    Pump();assert(Near(Rect(b),shapedBounds)&&ydesk::HasWindowRegion(b));
+    puts("PASS app-owned window region and placement survive automatic positioning and minimize-anchor checks");
     DestroyWindow(a);assert(cycle.Next(L"test",{a,b},nullptr).target==b);DestroyWindow(b);
     puts("PASS closed-window cycle member removal");
     return 0;

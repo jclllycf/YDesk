@@ -91,8 +91,8 @@ foreach ($file in $helperUpdates) {
 New-Shortcut (Join-Path $menu 'YDesk.lnk') $exe '' 'YDesk desktop: dock, Start and Apps'
 # YDesk Settings is an app of its own (ydesk-settings.exe): in the Start menu (so in Apps) and on the desktop.
 $settingsExe = Join-Path $dest 'ydesk-settings.exe'
-New-Shortcut (Join-Path $menu 'YDesk Settings.lnk') $settingsExe '' 'YDesk Settings: control everything YDesk does'
-New-Shortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'YDesk Settings.lnk') $settingsExe '' 'YDesk Settings: control everything YDesk does'
+New-Shortcut (Join-Path $menu 'Ydesk Settings.lnk') $settingsExe '' 'Ydesk Settings: control everything YDesk does'
+New-Shortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Ydesk Settings.lnk') $settingsExe '' 'Ydesk Settings: control everything YDesk does'
 New-Shortcut (Join-Path $menu 'Restore Windows taskbar and desktop.lnk') $exe '--quit' 'Quit YDesk and restore the Windows taskbar'
 if(-not $startupTask){Set-ItemProperty -Path $runKey -Name YDesk -Value "`"$exe`""}
 $journal = Join-Path $env:LOCALAPPDATA 'YDesk\install.json'

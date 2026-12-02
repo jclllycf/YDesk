@@ -15,12 +15,27 @@ void Same(ydesk::DockMotionRect const& a, ydesk::DockMotionRect const& b) {
 
 int wmain() {
     using namespace ydesk;
-    assert(ShouldStartDockLaunchBounce(true, false, false, true)); // fresh successful launch
-    assert(!ShouldStartDockLaunchBounce(true, true, false, true)); // activate/minimize/restore existing app
+    assert(StartMotionPane(true, 0) == 0 && StartMotionPane(true, 1) == 1 &&
+           StartMotionPane(true, 2) == 3 && StartMotionPane(true, 3) == 2);
+    assert(StartMotionPane(false, 0) == 0 && StartMotionPane(false, 1) == 2 &&
+           StartMotionPane(false, 2) == 3 && StartMotionPane(false, 3) == 1);
+    for (int step = 0; step < 4; ++step) {
+        auto glint = StartPaneGlint(step);
+        assert(glint.durationMs == 520 && glint.delayMs == 28 * step);
+        assert(Near(glint.inwardScale, 0.78f) && Near(glint.outwardScale, 1.07f));
+        assert(Near(glint.KeyFrame(0.0f) * glint.TotalMs(), static_cast<float>(glint.delayMs)));
+        assert(glint.KeyFrame(0.0f) < glint.KeyFrame(0.32f));
+        assert(glint.KeyFrame(0.32f) < glint.KeyFrame(0.72f));
+        assert(glint.KeyFrame(0.72f) < glint.KeyFrame(1.0f) && Near(glint.KeyFrame(1.0f), 1.0f));
+    }
+    puts("PASS Start uses one pulse profile with mirrored pane order");
+
+    assert(ShouldStartDockLaunchBounce(true, false, false, true)); // first window, including apps already resident
+    assert(!ShouldStartDockLaunchBounce(true, true, false, true)); // an existing window, including a minimized one
     assert(!ShouldStartDockLaunchBounce(true, false, true, true)); // repeat click while launch is pending
     assert(!ShouldStartDockLaunchBounce(false, false, false, true)); // failed launch
     assert(!ShouldStartDockLaunchBounce(true, false, false, false)); // reduced motion
-    puts("PASS launch-only gate: existing apps, duplicate startup clicks, failures and reduced motion do not bounce");
+    puts("PASS first-window launch gate: existing windows, duplicate startup clicks, failures and reduced motion do not bounce");
 
     assert(DockLaunchBounceDurationSeconds >= 1.3f && DockLaunchBounceDurationSeconds <= 1.6f);
     assert(DockLaunchBounceLift(-1) == 0 && DockLaunchBounceLift(0) == 0);

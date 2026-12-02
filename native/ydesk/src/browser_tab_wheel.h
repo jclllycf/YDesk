@@ -53,10 +53,13 @@ private:
         HWND window = nullptr;
         RECT windowBounds{}, tabBounds{};
         ULONGLONG checkedAt = 0;
+        bool tabItem = false;
     };
 
     void Refresh() {
-        if (!BrowserWheelState()) { Stop(); return; }
+        m_wheelEnabled = BrowserWheelState() != 0;
+        m_blockMiddle = GetPrivateProfileIntW(L"browser", L"tabmiddleclose", 1, SettingsPath().c_str()) == 0;
+        if (!m_wheelEnabled && !m_blockMiddle && !m_middleDown) { Stop(); return; }
         if (m_hook || s_active) return;
         m_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, m_instance, 0);
         if (!m_hook) return;
@@ -166,6 +169,7 @@ private:
                 RECT bounds{};
                 if (!tab && (FAILED(element->get_CurrentBoundingRectangle(&bounds)) || !PtInRect(&bounds, pt))) return {};
                 if (!tab) hit.tabBounds = bounds;
+                if (type == UIA_TabItemControlTypeId) hit.tabItem = true;
                 tab = true;
             }
             UIA_HWND native = nullptr;
@@ -178,6 +182,7 @@ private:
                     unsigned remaining = 96;
                     if (FAILED(uia.ElementFromHandle(window, root.put())) || !root ||
                         !FindTabAt(tree, *root, pid, pt, hit.tabBounds, 0, remaining, GetTickCount64() + 100)) return {};
+                    hit.tabItem = true;
                 }
                 hit.window = window;
                 hit.checkedAt = GetTickCount64();
@@ -285,8 +290,32 @@ private:
     }
 
     static LRESULT CALLBACK MouseProc(int code, WPARAM message, LPARAM data) {
-        if (code == HC_ACTION && message == WM_MOUSEWHEEL && s_active && s_active->Wheel(*reinterpret_cast<MSLLHOOKSTRUCT const*>(data))) return 1;
+        if (code == HC_ACTION && s_active) {
+            auto const& mouse = *reinterpret_cast<MSLLHOOKSTRUCT const*>(data);
+            if (message == WM_MOUSEWHEEL && s_active->m_wheelEnabled && s_active->Wheel(mouse)) return 1;
+            if (!(mouse.flags & LLMHF_INJECTED)) {
+                if (message == WM_MBUTTONDOWN && s_active->m_blockMiddle && s_active->MiddleOnTab(mouse.pt)) {
+                    s_active->m_middleDown = true;
+                    return 1;
+                }
+                if (message == WM_MBUTTONUP && std::exchange(s_active->m_middleDown, false)) return 1;
+            }
+        }
         return CallNextHookEx(nullptr, code, message, data);
+    }
+
+    bool MiddleOnTab(POINT pt) {
+        Hit hit;
+        {
+            std::unique_lock lock(m_mutex, std::try_to_lock);
+            if (!lock) return false;
+            hit = m_hit;
+        }
+        RECT bounds{};
+        return hit.tabItem && hit.window && hit.window == GetForegroundWindow() &&
+            GetTickCount64() - hit.checkedAt <= 280 && PtInRect(&hit.tabBounds, pt) &&
+            GetAncestor(WindowFromPoint(pt), GA_ROOT) == hit.window &&
+            GetWindowRect(hit.window, &bounds) && EqualRect(&bounds, &hit.windowBounds);
     }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
@@ -304,6 +333,7 @@ private:
     Hit m_hit;
     std::jthread m_probe;
     int m_delta = 0;
+    bool m_wheelEnabled = false, m_blockMiddle = false, m_middleDown = false;
     static inline BrowserTabWheel* s_active = nullptr;
 };
 

@@ -665,8 +665,8 @@ void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
     auto deadline = GetTickCount64() + 250;
     try {
         *token = timer.Tick([weak, running, indicator, deadline, token, reveal](auto const& sender, auto const&) {
-            auto control = weak.get();
             try {
+                auto control = weak.get();
                 if (control && running->load() &&
                     protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) {
                     if (auto grid = FindNativeHardwareGrid(control); grid && WatchHardwareJelly(grid, running, indicator))
@@ -674,10 +674,13 @@ void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
                     else if (GetTickCount64() < deadline) return;
                     else TraceHardware(L"Late template timed out", indicator);
                 }
+                if (held.get() == control) held = {};
             } catch (...) { Trace(L"hardware late template preparation failed", static_cast<unsigned long>(winrt::to_hresult())); }
-            if (held.get() == control) held = {};
-            if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) { timer.Stop(); timer.Tick(*token); }
-            reveal.Stop();
+            try {
+                if (auto timer = sender.template try_as<xaml::DispatcherTimer>()) { timer.Stop(); timer.Tick(*token); }
+            } catch (...) { Trace(L"hardware late template timer cleanup failed", static_cast<unsigned long>(winrt::to_hresult())); }
+            try { reveal.Stop(); }
+            catch (...) { Trace(L"hardware late template reveal cleanup failed", static_cast<unsigned long>(winrt::to_hresult())); }
         });
         timer.Start();
         held = weak;
@@ -743,7 +746,22 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     GetWindowThreadProcessId(controller, &controllerPid);
     if (!controllerPid) return;
     HMODULE module = nullptr;
-    for (unsigned waited = 0; running->load() && waited < 125; ++waited) {
+    // Explorer loads the indicator only when it first opens, so the first
+    // volume step after a shell start drew the original panel while the hook
+    // waited for it. The live adapter loads it from System32 itself and keeps
+    // it loaded: the hook then exists before the first indicator, and the
+    // patched code can never be unloaded under it.
+    // (Once a build did not match, e.g. after a Windows update, the retries leave it to Explorer.)
+    static std::atomic_bool unmatchedBuild = false;
+    bool preloaded = false;
+    if (persistent && running->load() && !unmatchedBuild.load() &&
+        !GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll")) {
+        module = LoadLibraryExW(L"Windows.Internal.HardwareConfirmator.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        preloaded = module != nullptr;
+        Trace(preloaded ? L"hardware confirmator preloaded" : L"hardware confirmator preload failed",
+              preloaded ? 0 : GetLastError());
+    }
+    for (unsigned waited = 0; !module && running->load() && waited < 125; ++waited) {
         if (!protocol::Value(controller, osd::kTrialMode)) return;
         module = GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll");
         if (module) break;
@@ -752,7 +770,10 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     if (!module) return;
     wchar_t path[MAX_PATH]{}, system[MAX_PATH]{};
     if (!GetSystemDirectoryW(system, ARRAYSIZE(system)) || !GetModuleFileNameW(module, path, ARRAYSIZE(path)) ||
-        _wcsicmp(path, (std::wstring(system) + L"\\Windows.Internal.HardwareConfirmator.dll").c_str())) return;
+        _wcsicmp(path, (std::wstring(system) + L"\\Windows.Internal.HardwareConfirmator.dll").c_str())) {
+        if (preloaded) FreeLibrary(module);
+        return;
+    }
     auto base = reinterpret_cast<unsigned char*>(module);
     auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x1000) return;
@@ -767,7 +788,14 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
         memcmp(base + 0x326e0, entry, sizeof(entry)) || memcmp(base + 0x31c60, entry, sizeof(entry)) ||
         memcmp(volume, implementation, sizeof(implementation)) || memcmp(brightness, implementation, sizeof(implementation))) {
         Trace(L"hardware confirmator build not matched");
+        unmatchedBuild = true;
+        if (preloaded) FreeLibrary(module);
         return;
+    }
+    if (preloaded) {
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(module), &pinned);
     }
 
     {
@@ -920,7 +948,10 @@ public:
             if (previous) previous->running->store(false);
             if (next && next->hardwareOnly && m_surface == Surface::TrayOverflow) {
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
-                std::thread([next] { RunNativeHardwarePreview(next->running, next->persistentHardware); }).detach();
+                std::thread([next] {
+                    try { RunNativeHardwarePreview(next->running, next->persistentHardware); }
+                    catch (...) { Trace(L"hardware adapter worker failed", static_cast<unsigned long>(winrt::to_hresult())); }
+                }).detach();
                 if (!next->persistentHardware) return S_OK;
 #endif
                 try { ObserveHardwareIsland(next); }

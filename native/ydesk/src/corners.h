@@ -52,7 +52,7 @@ public:
             corner.target.Root(corner.visual);
             m_corners.push_back(corner);
         }
-        SetTimer(m_corners[0].hwnd, 1, 100, nullptr);
+        SetTimer(m_corners[0].hwnd, kAuditTimer, 100, nullptr);
         Refresh();
     }
 
@@ -70,9 +70,25 @@ public:
         m_launcher = open;
         Refresh();
     }
-    void ForegroundChanged() { Refresh(); }
+    void UseWindowEvents(bool available) {
+        m_windowEvents = available;
+        SetTimer(m_corners[0].hwnd, kAuditTimer, available ? 1000 : 100, nullptr);
+    }
+
+    void WindowArrangementChanged() {
+        if (!m_windowEvents || m_fullscreen || m_launcher) return;
+        auto elapsed = GetTickCount64() - m_lastCheck;
+        QueueCheck(elapsed >= 100 ? 1 : static_cast<UINT>(100 - elapsed));
+    }
 
 private:
+    static constexpr UINT_PTR kAuditTimer = 1, kChangeTimer = 2;
+
+    void QueueCheck(UINT delay) {
+        if (!m_checkQueued)
+            m_checkQueued = SetTimer(m_corners[0].hwnd, kChangeTimer, delay, nullptr) != 0;
+    }
+
     struct Corner {
         HWND hwnd = nullptr;
         wuc::Desktop::DesktopWindowTarget target{nullptr};
@@ -151,6 +167,7 @@ private:
 
     void Refresh() {
         Busy busy(L"corners: placing");
+        m_lastCheck = GetTickCount64();
         HMONITOR monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO mi{sizeof(mi)};
         bool monitorReady = GetMonitorInfoW(monitor, &mi) != FALSE;
@@ -163,7 +180,10 @@ private:
             m_observed = target.window;
             m_observedAt = now;
         }
-        unsigned mask = target.window && now - m_observedAt >= 120 ? target.mask : 0;
+        auto age = now - m_observedAt;
+        if (m_windowEvents && target.window && age < 120)
+            QueueCheck(static_cast<UINT>(std::min<ULONGLONG>(100, 120 - age)));
+        unsigned mask = target.window && age >= 120 ? target.mask : 0;
         if (!mask) {
             if (std::exchange(m_visibleCorners, 0)) {
                 for (auto& corner : m_corners) ShowWindow(corner.hwnd, SW_HIDE);
@@ -193,8 +213,18 @@ private:
     static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
         auto self = reinterpret_cast<ScreenCorners*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (self && msg == WM_TIMER && self->m_corners.size() == 4) {
-            return Guarded(L"Corners", hwnd, msg, wp, lp, [&] { self->Refresh(); return LRESULT{0}; });
+        if (self && self->m_corners.size() == 4 && hwnd == self->m_corners[0].hwnd) {
+            if (msg == WM_TIMER && (wp == kAuditTimer || wp == kChangeTimer)) {
+                return Guarded(L"Corners", hwnd, msg, wp, lp, [&] {
+                    if (self->m_checkQueued) {
+                        KillTimer(hwnd, kChangeTimer);
+                        self->m_checkQueued = false;
+                    }
+                    self->Refresh();
+                    return LRESULT{0};
+                });
+            }
+            if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE) self->WindowArrangementChanged();
         }
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -205,6 +235,8 @@ private:
     std::vector<Corner> m_corners;
     int m_radius = 39;
     bool m_fullscreen = false, m_launcher = false;
+    bool m_windowEvents = false, m_checkQueued = false;
+    ULONGLONG m_lastCheck = 0;
     unsigned m_visibleCorners = 0;
     HWND m_observed = nullptr;
     ULONGLONG m_observedAt = 0;

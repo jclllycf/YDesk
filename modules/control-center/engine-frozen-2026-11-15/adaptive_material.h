@@ -207,6 +207,14 @@ inline GlassLook SolveGlass(Glass kind, Backdrop const& b) {
     // On dimmed glass the frost behind words smudged the dark text of a page
     // into grey haze: much less of it there (the halo does the work).
     look.frost *= 1 - 0.4f * look.depth;
+    if (BlackInk() && mode != GlassMode::Dark) {
+        // Black words: a dark backdrop is raised instead of a bright one dimmed.
+        float floorAt = 0.56f;
+        look.lo = std::clamp((floorAt - mean) / std::max(0.05f, 1 - mean), 0.02f, floorAt);
+        if (mode == GlassMode::Light) look.lo = std::max(look.lo, 0.40f);
+        look.hi = 1;
+        look.depth = 0;
+    }
     static wchar_t const* const kModeNames[] = {L"auto", L"light", L"dark"};
     Log(L"glass %d (%ls): backdrop bright %.2f mean %.2f detail %.3f -> range %.2f..%.2f, text frost %.1f, halo %.2f, shadow x%.2f, dimmed %.2f",
         static_cast<int>(kind), kModeNames[static_cast<int>(mode)], bright, mean, b.busy, look.lo, look.hi, look.frost, look.halo, look.shadow, look.depth);

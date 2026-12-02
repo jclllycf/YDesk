@@ -7,7 +7,6 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
-#include <atomic>
 #include <string>
 #include <thread>
 
@@ -29,10 +28,15 @@ public:
             Log(L"Input glass: adapter files missing (%ls)", m_program.c_str());
             return;
         }
+        m_stop.attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!m_stop) {
+            Log(L"Input glass: could not create worker stop event (%lu)", GetLastError());
+            return;
+        }
         m_thread = std::thread([this] { Run(); });
     }
     ~InputGlassLoader() {
-        m_stop = true;
+        if (m_stop) SetEvent(m_stop.get());
         if (m_thread.joinable()) m_thread.join();
         if (m_child) {
             if (HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\YDeskPinyinGlassStop")) {
@@ -64,11 +68,17 @@ private:
 
     void Run() {
         ULONGLONG nextTry = 0;
-        while (!m_stop) {
-            DWORD host = HostPid();
-            bool running = m_child && WaitForSingleObject(m_child, 0) == WAIT_TIMEOUT;
-            if (m_child && !running) { CloseHandle(m_child); m_child = nullptr; }
-            if (host && !running && GetTickCount64() >= nextTry) {
+        while (WaitForSingleObject(m_stop.get(), 0) == WAIT_TIMEOUT) {
+            if (m_child) {
+                // The live helper already tracks its own host. While it is
+                // running, process discovery has no work and can sleep.
+                HANDLE wake[]{m_stop.get(), m_child};
+                if (WaitForMultipleObjects(ARRAYSIZE(wake), wake, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
+                CloseHandle(m_child);
+                m_child = nullptr;
+            }
+            DWORD host = GetTickCount64() >= nextTry ? HostPid() : 0;
+            if (host && WaitForSingleObject(m_stop.get(), 0) == WAIT_TIMEOUT) {
                 // (a host that has just been started has no input view yet: the program finds those as they are made)
                 std::wstring args = L"\"" + m_program + L"\" --live " + std::to_wstring(host);
                 STARTUPINFOW startup{sizeof(startup)};
@@ -81,14 +91,15 @@ private:
                     Log(L"Input glass: could not start (%lu)", GetLastError());
                 }
                 nextTry = GetTickCount64() + 5000;  // (not in a loop if it ends at once)
+                if (m_child) continue;
             }
-            for (int i = 0; i < 10 && !m_stop; ++i) Sleep(100);
+            if (WaitForSingleObject(m_stop.get(), 1000) != WAIT_TIMEOUT) return;
         }
     }
 
     std::wstring m_program, m_adapter;
+    winrt::handle m_stop;
     std::thread m_thread;
-    std::atomic_bool m_stop{false};
     HANDLE m_child = nullptr;
 };
 

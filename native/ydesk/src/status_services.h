@@ -10,6 +10,7 @@
 #pragma once
 
 #include "log.h"
+#include "strings.h"
 #include "status_performance.h"
 
 // (MinGW: devicetopology.h, pulled in by endpointvolume.h, and ntsecapi.h both declare an
@@ -32,7 +33,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,7 +50,7 @@ enum class StatusPart : WPARAM { Clock = 1, Volume, Battery, Network, Media, Inp
 enum class NetKind { Unknown, None, Wifi, Ethernet, Cellular };
 
 struct StatusSnapshot {
-    std::wstring date, time;
+    std::wstring date, weekday, time;
     int volume = -1;  // 0..100, -1: no output device
     bool muted = false;
     int battery = -1;  // percent, -1: no battery
@@ -58,10 +61,15 @@ struct StatusSnapshot {
     std::wstring input;  // "中", "英", "ENG", "あ"...
     bool media = false, playing = false;
     std::wstring title, artist;
-    std::vector<uint32_t> art;  // the cover, artSize x artSize premultiplied BGRA (empty: none)
+    std::shared_ptr<std::vector<uint32_t> const> art;  // immutable premultiplied BGRA, shared by status snapshots
     int artSize = 0, artVersion = 0;
     std::wstring ssid;  // the Wi-Fi in use
     std::wstring app;  // the app in front
+};
+
+struct VolumeReadout {
+    int percent;
+    bool muted;
 };
 
 // Core Audio callbacks: volume changes and default-device changes, posted to the owner.
@@ -160,8 +168,8 @@ public:
             default: break;
         }
     }
-    void Tick() {  // the owner's timers
-        ReadClock();
+    void Tick(bool clockFormatChanged = false) {  // the owner's timers
+        ReadClock(clockFormatChanged);
         ReadApp(GetForegroundWindow());  // (a short-lived window - a capture overlay, Text Extractor - may have come and gone since the last focus event)
         AskInput(Job::Input);  // on the worker, and not while someone is typing
     }
@@ -169,20 +177,26 @@ public:
     void ForegroundChanged(HWND front) {
         AskInput(Job::InputNow);
         ReadApp(front);
-        m_recheckAt = GetTickCount64() + 450;  // and once more when the focus has settled
     }
 
     // The wheel: +/- steps of 2 %.
     void StepVolume(int steps) {
         if (!m_volume) { Log(L"StepVolume: no endpoint"); return; }
-        float level = 0;
-        HRESULT got = m_volume->GetMasterVolumeLevelScalar(&level);
-        float before = level;
-        level = std::clamp(level + steps * 0.02f, 0.0f, 1.0f);
-        HRESULT set = m_volume->SetMasterVolumeLevelScalar(level, nullptr);
-        (void)got; (void)set; (void)before;
-        if (steps > 0) m_volume->SetMute(FALSE, nullptr);
+        StepEndpoint(*m_volume.get(), steps);
         ReadVolume();
+    }
+
+    // Dock feedback can run before the hardware indicator exists and with the status bar off.
+    static std::optional<VolumeReadout> StepDefaultVolume(int steps) {
+        winrt::com_ptr<IMMDeviceEnumerator> devices;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(devices.put()))))
+            return std::nullopt;
+        auto volume = DefaultVolume(devices.get());
+        if (!volume || !StepEndpoint(*volume.get(), steps)) return std::nullopt;
+        float level = 0;
+        BOOL muted = FALSE;
+        if (FAILED(volume->GetMasterVolumeLevelScalar(&level)) || FAILED(volume->GetMute(&muted))) return std::nullopt;
+        return VolumeReadout{static_cast<int>(std::lround(level * 100)), muted != FALSE};
     }
     void SetVolume(float level) {
         if (!m_volume) return;
@@ -232,25 +246,56 @@ private:
     void Post(StatusPart part) { PostMessageW(m_owner, m_message, static_cast<WPARAM>(part), 0); }
 
     // ---- UI-thread readers -------------------------------------------------------------
-    void ReadClock() {
-        wchar_t date[64]{}, time[64]{};
-        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"ddd MMM d", date, 64, nullptr);
-        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, time, 64);
+    SYSTEMTIME m_clockMinute{};
+    void ReadClock(bool formatChanged = false) {
+        SYSTEMTIME local{};
+        GetLocalTime(&local);
+        if (!formatChanged && local.wYear == m_clockMinute.wYear && local.wMonth == m_clockMinute.wMonth &&
+            local.wDay == m_clockMinute.wDay && local.wHour == m_clockMinute.wHour && local.wMinute == m_clockMinute.wMinute) return;
+        wchar_t date[64]{}, weekday[64]{}, time[64]{}, lang[16]{};
+        GetPrivateProfileStringW(L"ui", L"language", L"", lang, 16, SettingsPath().c_str());
+        if (!wcscmp(lang, L"zh-CN")) {
+            static wchar_t const* const kDays[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
+            int h = (local.wHour + 11) % 12 + 1;
+            swprintf_s(date, L"%u月%u日", local.wMonth, local.wDay);
+            swprintf_s(weekday, L"周%ls", kDays[local.wDayOfWeek]);
+            swprintf_s(time, L"%ls%d:%02u", local.wHour < 12 ? L"上午" : L"下午", h, local.wMinute);
+        } else if (!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, L"MMM d", date, 64, nullptr)
+                   || !GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, L"ddd", weekday, 64, nullptr)
+                   || !GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, nullptr, time, 64)) {
+            return;
+        }
+        m_clockMinute = local;
         std::lock_guard lock(m_mutex);
-        if (m_state.date == date && m_state.time == time) return;
+        if (m_state.date == date && m_state.weekday == weekday && m_state.time == time) return;
         m_state.date = date;
+        m_state.weekday = weekday;
         m_state.time = time;
         PostMessageW(m_owner, m_message, static_cast<WPARAM>(StatusPart::Clock), 0);
     }
 
+    static bool StepEndpoint(IAudioEndpointVolume& volume, int steps) {
+        float level = 0;
+        if (FAILED(volume.GetMasterVolumeLevelScalar(&level))) return false;
+        if (FAILED(volume.SetMasterVolumeLevelScalar(std::clamp(level + steps * 0.02f, 0.0f, 1.0f), nullptr))) return false;
+        if (steps > 0) volume.SetMute(FALSE, nullptr);
+        return true;
+    }
+
+    static winrt::com_ptr<IAudioEndpointVolume> DefaultVolume(IMMDeviceEnumerator* devices) {
+        winrt::com_ptr<IAudioEndpointVolume> volume;
+        winrt::com_ptr<IMMDevice> device;
+        if (devices && SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put()))) {
+            if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, volume.put_void())))
+                volume = nullptr;
+        }
+        return volume;
+    }
+
     void BindVolume() {
         if (m_volume) m_volume->UnregisterControlChangeNotify(m_audioWatch);
-        m_volume = nullptr;
-        winrt::com_ptr<IMMDevice> device;
-        if (m_devices && SUCCEEDED(m_devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put())) &&
-            SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, m_volume.put_void()))) {
-            m_volume->RegisterControlChangeNotify(m_audioWatch);
-        }
+        m_volume = DefaultVolume(m_devices.get());
+        if (m_volume) m_volume->RegisterControlChangeNotify(m_audioWatch);
         ReadVolume();
     }
     void ReadVolume() {
@@ -326,10 +371,27 @@ private:
     }
 
     // The app in front, by its file description (as Task Manager names it).
-    ULONGLONG m_recheckAt = 0, m_lastFrontUntil = 0;
+    ULONGLONG m_lastFrontUntil = 0;
     HWND m_lastFront = nullptr;
+    static bool Cloaked(HWND w) {
+        DWORD cloaked = 0;
+        return SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
+    }
     void ReadApp(HWND front) {
         if (!front || IsOwn(front)) return;
+        // A hidden helper can hold the focus (PowerToys Quick Accent's cloaked window): the first window really seen below it.
+        if (Cloaked(front)) {
+            HWND w = front;
+            while ((w = GetWindow(w, GW_HWNDNEXT))) {
+                RECT r{};
+                if (!IsWindowVisible(w) || IsIconic(w) || Cloaked(w) || IsOwn(w)) continue;
+                if (GetWindowLongW(w, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) { wchar_t c[16]{}; GetClassNameW(w, c, 16); if (wcscmp(c, L"Progman")) continue; }
+                if (GetWindowTextLengthW(w) == 0 || !GetWindowRect(w, &r) || r.right - r.left < 40 || r.bottom - r.top < 40) continue;
+                break;
+            }
+            if (!w) return;
+            front = w;
+        }
         if (front == m_lastFront && GetTickCount64() < m_lastFrontUntil) return;  // unchanged, read a moment ago
         m_lastFront = front; m_lastFrontUntil = GetTickCount64() + 700;
         wchar_t cls[64]{};
@@ -348,12 +410,24 @@ private:
             }
         }
         if (name.empty()) return;
+        if (name == L"ydesk-settings") name = kSettingsDisplayName;
+        // (Windows' own panels - search, Quick Settings, the emoji panel - are not the app: the one before stays named.)
+        for (auto shell : {L"SearchHost", L"ShellHost", L"ShellExperienceHost", L"StartMenuExperienceHost", L"TextInputHost"})
+            if (name.starts_with(shell)) return;
         std::lock_guard lock(m_mutex);
         if (m_state.app == name) return;
         m_state.app = name;
         PostMessageW(m_owner, m_message, static_cast<WPARAM>(StatusPart::App), 0);
     }
-    static std::wstring Describe(std::wstring const& path) {
+    std::wstring m_descriptionPath, m_description;
+    WIN32_FILE_ATTRIBUTE_DATA m_descriptionFile{};
+    std::wstring Describe(std::wstring const& path) {
+        WIN32_FILE_ATTRIBUTE_DATA file{};
+        bool stamped = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file) != FALSE;
+        if (stamped && path == m_descriptionPath &&
+            CompareFileTime(&file.ftLastWriteTime, &m_descriptionFile.ftLastWriteTime) == 0 &&
+            file.nFileSizeHigh == m_descriptionFile.nFileSizeHigh && file.nFileSizeLow == m_descriptionFile.nFileSizeLow)
+            return m_description;
         DWORD ignored = 0, size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
         std::wstring name;
         if (size) {
@@ -371,12 +445,18 @@ private:
                 }
             }
         }
+        bool haveDescription = !name.empty();
         if (name.empty()) {
             auto slash = path.find_last_of(L"\\/");
             name = path.substr(slash == std::wstring::npos ? 0 : slash + 1);
             if (auto dot = name.find_last_of(L'.'); dot != std::wstring::npos) name.resize(dot);
         }
         if (name.size() > 40) name = name.substr(0, 39) + L"\x2026";
+        if (stamped && haveDescription) {
+            m_descriptionPath = path;
+            m_descriptionFile = file;
+            m_description = name;
+        }
         return name;
     }
     static bool IsOwn(HWND hwnd) {
@@ -460,7 +540,7 @@ private:
                         std::wstring track = got.title + L"\n" + got.artist;
                         if (props && track != m_artTrack) {
                             m_artTrack = track;
-                            m_art.clear();
+                            m_art.reset();
                             m_artSize = 0;
                             if (auto thumb = props.Thumbnail()) DecodeArt(thumb.OpenReadAsync().get());
                             m_artVersion++;
@@ -470,7 +550,7 @@ private:
                         std::lock_guard lock(m_mutex);
                         if (!got.media) {
                             m_artTrack.clear();
-                            m_art.clear();
+                            m_art.reset();
                             m_artSize = 0;
                         }
                         m_state.art = m_art;
@@ -571,8 +651,8 @@ private:
             FAILED(scale->Initialize(clip.get(), kSize, kSize, WICBitmapInterpolationModeFant)) || FAILED(wic->CreateFormatConverter(convert.put())) ||
             FAILED(convert->Initialize(scale.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
             return;
-        std::vector<uint32_t> pixels(kSize * kSize);
-        if (FAILED(convert->CopyPixels(nullptr, kSize * 4, static_cast<UINT>(pixels.size() * 4), reinterpret_cast<BYTE*>(pixels.data())))) return;
+        auto pixels = std::make_shared<std::vector<uint32_t>>(kSize * kSize);
+        if (FAILED(convert->CopyPixels(nullptr, kSize * 4, static_cast<UINT>(pixels->size() * 4), reinterpret_cast<BYTE*>(pixels->data())))) return;
         m_art = std::move(pixels);
         m_artSize = kSize;
     }
@@ -583,7 +663,7 @@ private:
     StatusSnapshot m_state;
     StatusPerformance m_performance;
     unsigned m_wantedPerformance = 0;
-    std::vector<uint32_t> m_art;  // (worker thread)
+    std::shared_ptr<std::vector<uint32_t> const> m_art;  // (worker thread)
     int m_artSize = 0, m_artVersion = 0;
     std::wstring m_artTrack;
     bool m_readVolume = false;

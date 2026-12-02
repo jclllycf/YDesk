@@ -1,7 +1,20 @@
 #pragma once
-#include <windows.h>
+#include "settings_app.h"
 
 namespace ydesk {
+
+inline bool HasWindowRegion(HWND hwnd) {
+    RECT bounds{};
+    return GetWindowRgnBox(hwnd, &bounds) != ERROR;
+}
+
+inline bool KeepsOwnWindowGeometry(HWND hwnd) {
+    return IsSettingsWindow(hwnd) || HasWindowRegion(hwnd);
+}
+
+inline bool AllowsDockMinimizeTarget(HWND hwnd) {
+    return IsSettingsWindow(hwnd) || !HasWindowRegion(hwnd);
+}
 
 // WINDOWPLACEMENT uses workspace coordinates for ordinary top-level windows,
 // but screen coordinates for tool windows. Preserve negative monitor origins.
@@ -18,7 +31,7 @@ inline POINT DockMinimizeWorkspacePoint(POINT screen, RECT monitor, RECT work, b
 // Keep the current show state, restored bounds and restore-to-maximized flag.
 inline bool SetDockMinimizeAnchor(HWND hwnd, RECT screenAnchor) {
     if (!IsWindow(hwnd) || screenAnchor.right <= screenAnchor.left || screenAnchor.bottom <= screenAnchor.top ||
-        GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER)) return false;
+        GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER) || KeepsOwnWindowGeometry(hwnd)) return false;
     auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     auto ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((style & WS_CHILD) || (style & WS_CAPTION) != WS_CAPTION || !(style & WS_THICKFRAME) ||

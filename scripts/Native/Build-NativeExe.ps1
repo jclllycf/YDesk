@@ -32,4 +32,5 @@ $ErrorActionPreference = 'Continue'
 $code = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($code -ne 0 -or -not (Test-Path -LiteralPath $Output)) { throw "Build failed: $Source" }
+& (Join-Path $PSScriptRoot 'Set-YDeskProcessIdentity.ps1') -Exe $Output -SkipUnknown
 "Built $Output ($([math]::Round((Get-Item $Output).Length / 1KB)) KB) sha256=$((Get-FileHash $Output -Algorithm SHA256).Hash)"

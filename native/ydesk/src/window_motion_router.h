@@ -1,5 +1,6 @@
 #pragma once
 #include "shell_minrect.h"
+#include "window_motion_anchor.h"
 #include <atomic>
 #include <future>
 #include <memory>
@@ -111,7 +112,8 @@ private:
     }
     static bool Current(Target const& target) noexcept {
         DWORD pid{};
-        return target.window && target.pid && GetWindowThreadProcessId(target.window, &pid) && pid == target.pid;
+        return target.window && target.pid && GetWindowThreadProcessId(target.window, &pid) && pid == target.pid &&
+            AllowsDockMinimizeTarget(target.window);
     }
 
     bool Route(LPARAM packet) noexcept {

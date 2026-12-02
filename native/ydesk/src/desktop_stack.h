@@ -6,6 +6,8 @@
 #pragma once
 
 #include "apps_catalog.h"
+#include "desktop_files.h"
+#include "desktop_watch.h"
 #include "behind_windows.h"
 #include "glass.h"
 #include "glass_menu.h"
@@ -20,6 +22,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <thread>
 
@@ -38,6 +41,7 @@ public:
         RegisterClassExW(&wc);
         m_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClassName, L"YDesk Desktop", WS_POPUP, 0, 0, 1, 1,
                                  nullptr, nullptr, instance, this);
+        m_icons->window = m_hwnd;
         DWORD corner = 1;  // DWMWCP_DONOTROUND: the glass draws its own shape
         DwmSetWindowAttribute(m_hwnd, 33, &corner, sizeof(corner));
         m_scale = GetDpiForWindow(m_hwnd) / 96.0f;
@@ -80,11 +84,43 @@ public:
     }
 
     ~DesktopStack() {
-        ++*m_generation;  // the icon worker stops
+        if (m_drop) RevokeDragDrop(m_hwnd);
+        m_watch.reset();
+        {
+            std::lock_guard lock(m_icons->post);
+            ++m_icons->generation;
+            m_icons->window = nullptr;
+        }
+        MSG pending{};
+        while (PeekMessageW(&pending, m_hwnd, kIconMessage, kIconMessage, PM_REMOVE))
+            delete reinterpret_cast<IconDone*>(pending.lParam);
         DestroyWindow(m_hwnd);
     }
 
     bool Visible() const { return m_shown; }
+
+    void EnableDesktopDrop() {
+        auto drop = winrt::make_self<DesktopFileDrop>(m_hwnd,
+            [this](POINT at) {
+                ScreenToClient(m_hwnd, &at);
+                float margin = Px(kMargin);
+                return m_shown && at.x >= margin && at.x < margin + m_w && at.y >= margin && at.y < margin + m_h;
+            },
+            [this](POINT, bool over) { SetDropHighlight(over); },
+            [this] { PostMessageW(m_hwnd, kFilesChanged, 0, 0); });
+        if (SUCCEEDED(RegisterDragDrop(m_hwnd, drop.get()))) m_drop = std::move(drop);
+    }
+
+    void RefreshFiles() {
+        if (!m_shown) return;
+        WatchFiles();
+        Load();
+        m_contentH = Px(kPad + kTitleH) + std::max<size_t>(1, (m_cells.size() + Columns() - 1) / Columns()) * Px(kCellH) + Px(kPad);
+        m_scroll = std::min(m_scroll, std::max(0.0f, m_contentH - m_h));
+        m_hover = -1;
+        UpdateFrost();
+        Layout();
+    }
 
     // Another folder in the same box (the dock's Downloads): its items, newest first or as `source`
     // returns them, under `title`. Without it: the desktop.
@@ -108,6 +144,9 @@ public:
             Close();
             return;
         }
+        // Move the hidden popup onto the anchor's monitor before sizing its icons.
+        SetWindowPos(m_hwnd, nullptr, anchor.x, anchor.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+        m_scale = std::max(96u, GetDpiForWindow(m_hwnd)) / 96.0f;
         Load();
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi);
@@ -153,16 +192,13 @@ public:
         m_viewport.Offset({margin, margin, 0});
         m_viewport.Size({m_w, m_h});
         if (light != m_light || !m_title) BuildTexts(light);
-        SetTextHalo(m_title, m_halo, Px(5));
-        for (auto& cell : m_cells) SetTextHalo(cell.label, m_halo, Px(5));
-        m_frost->Prune();
-        m_frost->Under(m_title, m_frostLayer);
-        for (auto& cell : m_cells) m_frost->Under(cell.label, m_frostLayer);
+        UpdateFrost();
         m_hover = -1;
         Layout();
         m_previous = GetForegroundWindow();
         ShowWindow(m_hwnd, SW_SHOW);
         m_shown = true;
+        WatchFiles();
         TakeFocus();
         OutsideClick::Watch(m_hwnd, kCloseMessage);
         Animate(margin + Px(24), margin);
@@ -172,6 +208,8 @@ public:
     void Close() {
         if (!m_shown) return;
         m_shown = false;
+        m_watch.reset();
+        m_dropActive = false;
         m_closedAt = GetTickCount64();
         OutsideClick::Stop(m_hwnd);
         HandBack(m_hwnd, m_previous);
@@ -183,7 +221,7 @@ public:
 private:
     static constexpr float kRadius = 34, kMargin = 28, kPad = 16, kTitleH = 30, kCellW = 92, kCellH = 90, kIcon = 46, kLabel = 11.5f;
     static constexpr int kColumns = 6;
-    static constexpr UINT kRedrawMessage = WM_APP + 1, kIconMessage = WM_APP + 2, kCloseMessage = WM_APP + 3;
+    static constexpr UINT kRedrawMessage = WM_APP + 1, kIconMessage = WM_APP + 2, kCloseMessage = WM_APP + 3, kFilesChanged = WM_APP + 4;
     static constexpr UINT_PTR kReleaseTimer = 1, kRedrawTimer = 2;
 
     struct Cell {
@@ -194,10 +232,34 @@ private:
         unsigned generation;
         size_t index;
         HBITMAP bitmap;
-        bool plated;
+        ~IconDone() { DeleteObject(bitmap); }
+    };
+    struct IconMailbox {
+        std::atomic<unsigned> generation{0};
+        std::mutex post;
+        HWND window = nullptr;
     };
 
     float Px(float d) const { return d * m_scale; }
+    int IconPx() const { return static_cast<int>(std::ceil(Px(kIcon))); }
+
+    void WatchFiles() {
+        if (m_source) return;
+        bool shelf = GetFileAttributesW(DesktopStackFolder().c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (m_watch && m_watchingShelf == shelf) return;
+        m_watch.reset();
+        auto folders = DesktopFolders();
+        if (shelf) folders.push_back(DesktopStackFolder().wstring());
+        m_watchingShelf = shelf;
+        m_watch = std::make_unique<DesktopWatch>(folders, [hwnd = m_hwnd] { PostMessageW(hwnd, kFilesChanged, 0, 0); }, false, false);
+    }
+
+    void SetDropHighlight(bool over) {
+        if (!m_shown || m_dropActive == over) return;
+        m_dropActive = over;
+        m_hover = -1;
+        Layout();
+    }
 
     // Follows the Windows app theme (light: dark text on light frosted glass).
     static bool LightTheme() {
@@ -214,68 +276,58 @@ private:
             LoadItems(m_source());
             return;
         }
-        auto items = LoadDesktopItems();
-        // What is really on the desktop, its files and folders: not app shortcuts, not Windows' system
-        // icons (user, 2026-11-06: "文件夹图标点击后不要显示app快捷方式了，就显示原本在桌面的文件和文件夹";
-        // the Recycle Bin is the dock's).
-        std::erase_if(items, [](CatalogItem const& i) { return i.group == kShortcuts || i.group == kSystemItems; });
-        std::stable_sort(items.begin(), items.end(), [](CatalogItem const& a, CatalogItem const& b) {
-            if (a.group != b.group) return a.group < b.group;
-            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-        });
-        LoadItems(std::move(items));
+        LoadItems(LoadDesktopStackItems());
     }
     void LoadItems(std::vector<CatalogItem> items) {
-        bool same = items.size() == m_cells.size();
-        for (size_t i = 0; same && i < items.size(); i++) same = items[i].launch == m_cells[i].item.launch;
+        int px = IconPx();
+        bool same = px == m_iconSize && items.size() == m_cells.size();
+        for (size_t i = 0; same && i < items.size(); i++)
+            same = items[i].launch == m_cells[i].item.launch && items[i].name == m_cells[i].item.name;
         if (same) return;
+        std::map<std::wstring, wuc::CompositionBrush> ready;
+        if (px == m_iconSize) for (auto const& cell : m_cells) {
+            if (cell.icon && cell.icon.Brush()) ready.emplace(cell.item.launch, cell.icon.Brush());
+        }
+        m_iconSize = px;
         for (auto& cell : m_cells) {
             if (cell.icon) m_content.Children().Remove(cell.icon);
             if (cell.label) m_content.Children().Remove(cell.label);
         }
         m_cells.clear();
         auto const& c = m_gpu.Compositor();
+        std::vector<std::pair<size_t, std::wstring>> sources;
         for (auto& item : items) {
             Cell cell;
             cell.item = std::move(item);
             cell.icon = c.CreateSpriteVisual();
-            cell.icon.Size({Px(kIcon), Px(kIcon)});
+            cell.icon.Size({static_cast<float>(px), static_cast<float>(px)});
+            if (auto brush = ready.find(cell.item.launch); brush != ready.end()) cell.icon.Brush(brush->second);
+            else sources.emplace_back(m_cells.size(), cell.item.iconSource);
             m_content.Children().InsertAtTop(cell.icon);
             m_cells.push_back(std::move(cell));
         }
         BuildTexts(LightTheme());
-        unsigned generation = ++*m_generation;
-        std::vector<std::wstring> sources;
-        for (auto const& cell : m_cells) sources.push_back(cell.item.iconSource);
-        int px = static_cast<int>(std::ceil(Px(kIcon)));
-        HWND hwnd = m_hwnd;
-        std::thread([hwnd, generation, sources = std::move(sources), px, current = m_generation] {
+        unsigned generation = ++m_icons->generation;
+        if (sources.empty()) return;
+        std::thread([generation, sources = std::move(sources), px, mailbox = m_icons] {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
-            for (size_t i = 0; i < sources.size() && current->load() == generation; i++) {
-                HBITMAP bitmap = LoadShellIcon(sources[i], std::max(px, 64));
-                bool plated = false;
-                if (bitmap && IsFramedJumbo(bitmap)) {
-                    if (HBITMAP small = LoadSmallShellIcon(sources[i])) {
-                        DeleteObject(bitmap);
-                        bitmap = small;
-                        plated = true;
-                    }
-                }
+            for (auto const& [index, source] : sources) {
+                if (mailbox->generation != generation) break;
+                HBITMAP bitmap = LoadStackIcon(source, std::max(px, 64));
                 if (!bitmap) continue;
-                auto* done = new IconDone{generation, i, bitmap, plated};
-                if (!PostMessageW(hwnd, kIconMessage, 0, reinterpret_cast<LPARAM>(done))) {
-                    DeleteObject(bitmap);
-                    delete done;
-                }
+                auto done = std::unique_ptr<IconDone>(new IconDone{generation, index, bitmap});
+                std::lock_guard lock(mailbox->post);
+                if (mailbox->generation == generation && mailbox->window &&
+                    PostMessageW(mailbox->window, kIconMessage, 0, reinterpret_cast<LPARAM>(done.get()))) done.release();
             }
             winrt::uninit_apartment();
         }).detach();
     }
 
     // A name that fits under its icon, cut with an ellipsis when it would not.
-    wuc::SpriteVisual Label(std::wstring const& text, D2D1_COLOR_F ink) {
+    wuc::SpriteVisual Label(std::wstring const& text, D2D1_COLOR_F ink, float room = 0) {
         auto const& c = m_gpu.Compositor();
-        float room = Px(kCellW - 10);
+        if (room <= 0) room = Px(kCellW - 10);
         auto t = m_gpu.MakeText(text, Px(kLabel), ink, DWRITE_FONT_WEIGHT_NORMAL);
         if (t.surface && t.width > room && text.size() > 2) {
             size_t keep = std::max<size_t>(1, static_cast<size_t>(text.size() * room / t.width) - 1);
@@ -293,7 +345,9 @@ private:
         m_light = light;
         float ink = 0.99f;  // white text everywhere
         if (m_title) m_content.Children().Remove(m_title);
-        m_title = Label(m_titleText.empty() ? std::wstring(Ui().tabDesktop) : m_titleText, D2D1::ColorF(ink, ink, ink, 0.55f));
+        auto title = m_titleText.empty() ? std::wstring(Ui().tabDesktop) : m_titleText;
+        if (m_drop && m_cells.empty()) title = ToolText(L"Drop desktop files here", L"将桌面文件拖到此处");
+        m_title = Label(title, D2D1::ColorF(ink, ink, ink, 0.64f), Px(kCellW * 3 - 12));
         m_content.Children().InsertAtTop(m_title);
         for (auto& cell : m_cells) {
             if (cell.label) m_content.Children().Remove(cell.label);
@@ -302,7 +356,17 @@ private:
         }
     }
 
-    int Columns() const { return std::max(1, static_cast<int>((m_w - Px(2 * kPad)) / Px(kCellW))); }
+    void UpdateFrost() {
+        SetTextHalo(m_title, m_halo, Px(5));
+        m_frost->Prune();
+        m_frost->Under(m_title, m_frostLayer);
+        for (auto& cell : m_cells) {
+            SetTextHalo(cell.label, m_halo, Px(5));
+            m_frost->Under(cell.label, m_frostLayer);
+        }
+    }
+
+    int Columns() const { return std::max(1, static_cast<int>(std::lround((m_w - Px(2 * kPad)) / Px(kCellW)))); }
 
     D2D1_RECT_F CellBox(size_t i) const {
         int columns = Columns();
@@ -316,17 +380,18 @@ private:
             auto b = CellBox(i);
             auto& cell = m_cells[i];
             float cx = (b.left + b.right) / 2;
-            cell.icon.Offset({std::round(cx - Px(kIcon) / 2), std::round(b.top + Px(8)), 0});
+            cell.icon.Offset({std::round(cx - IconPx() / 2.0f), std::round(b.top + Px(8)), 0});
             if (cell.label) cell.label.Offset({std::round(cx - cell.label.Size().x / 2), std::round(b.top + Px(8 + kIcon + 6)), 0});
         }
-        if (m_hover >= 0) {
-            auto b = CellBox(m_hover);
+        if (m_hover >= 0 || m_dropActive) {
+            auto b = m_dropActive ? D2D1::RectF(Px(kPad - 8), Px(kPad - 4), m_w - Px(kPad - 8), Px(kPad + kTitleH))
+                                  : CellBox(m_hover);
             m_hoverPlate.Offset({b.left + Px(3), b.top + Px(2), 0});
             m_hoverPlate.Size({b.right - b.left - Px(6), b.bottom - b.top - Px(4)});
             m_hoverShape.Size({b.right - b.left - Px(6), b.bottom - b.top - Px(4)});
             m_hoverShape.CornerRadius({Px(16), Px(16)});
         }
-        m_hoverPlate.Opacity(m_hover >= 0 ? 1.0f : 0.0f);
+        m_hoverPlate.Opacity(m_hover >= 0 || m_dropActive ? 1.0f : 0.0f);
         m_content.Offset({0, -m_scroll, 0});
     }
 
@@ -345,13 +410,42 @@ private:
 
     void OnIcon(IconDone* done) {
         std::unique_ptr<IconDone> owned(done);
-        if (done->generation == m_generation->load() && done->index < m_cells.size()) {
-            auto surface = m_gpu.SurfaceFromBitmap(done->bitmap, static_cast<int>(std::ceil(Px(kIcon))), done->plated);
+        if (done->generation == m_icons->generation && done->index < m_cells.size()) {
+            auto surface = m_gpu.SurfaceFromBitmap(done->bitmap, IconPx());
             auto brush = m_gpu.Compositor().CreateSurfaceBrush(surface);
             brush.Stretch(wuc::CompositionStretch::Uniform);
+            brush.BitmapInterpolationMode(wuc::CompositionBitmapInterpolationMode::Linear);
             m_cells[done->index].icon.Brush(brush);
         }
-        DeleteObject(done->bitmap);
+    }
+
+    void ContextMenu(POINT at) {
+        if (!m_drop) return;
+        POINT local = at;
+        ScreenToClient(m_hwnd, &local);
+        int index = CellAt(static_cast<float>(local.x), static_cast<float>(local.y));
+        std::wstring path = index >= 0 ? m_cells[index].item.launch : L"";
+        auto shelf = DesktopStackFolder();
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        if (DirectChildOf(path, shelf))
+            AppendMenuW(menu, MF_STRING, 1, ToolText(L"Move back to desktop", L"移回桌面"));
+        if (GetFileAttributesW(shelf.c_str()) != INVALID_FILE_ATTRIBUTES)
+            AppendMenuW(menu, MF_STRING, 2, ToolText(L"Open stored files in File Explorer", L"在文件资源管理器中打开收纳文件"));
+        m_inMenu = true;
+        UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, m_hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == 1) {
+            if (!MoveDesktopStackFiles(m_hwnd, {path}, false))
+                MessageBoxW(m_hwnd, ToolText(L"The item could not be moved back to the desktop.", L"无法将此项目移回桌面。"),
+                    L"YDesk", MB_OK | MB_ICONWARNING);
+            RefreshFiles();
+        } else if (cmd == 2) {
+            m_previous = nullptr;
+            Close();
+            OpenCatalogItem({{}, shelf.wstring(), {}, kFolders});
+        }
+        m_inMenu = false;
     }
 
     // Opens with a little spring out of the folder icon.
@@ -418,6 +512,8 @@ private:
                 return 0;
             }
             case kIconMessage: OnIcon(reinterpret_cast<IconDone*>(lp)); return 0;
+            case kFilesChanged: RefreshFiles(); return 0;
+            case WM_CONTEXTMENU: ContextMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); return 0;
             case WM_MOUSEMOVE: {
                 if (!m_tracking) {
                     TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, m_hwnd, 0};
@@ -459,10 +555,10 @@ private:
                 if (wp == VK_ESCAPE) Close();
                 return 0;
             case kCloseMessage:
-                Close();
+                if (!m_inMenu) Close();
                 return 0;
             case WM_ACTIVATE:
-                if (LOWORD(wp) == WA_INACTIVE) Close();
+                if (LOWORD(wp) == WA_INACTIVE && !m_inMenu) Close();
                 return 0;
             case WM_TIMER:
                 KillTimer(m_hwnd, wp);
@@ -500,7 +596,11 @@ private:
     std::unique_ptr<BehindWindows> m_behind;
     std::unique_ptr<LiquidGlass> m_glass;
     std::vector<Cell> m_cells;
-    std::shared_ptr<std::atomic<unsigned>> m_generation = std::make_shared<std::atomic<unsigned>>(0);
+    std::shared_ptr<IconMailbox> m_icons = std::make_shared<IconMailbox>();
+    winrt::com_ptr<DesktopFileDrop> m_drop;
+    std::unique_ptr<DesktopWatch> m_watch;
+    int m_iconSize = 0;
+    bool m_watchingShelf = false, m_dropActive = false, m_inMenu = false;
     HWND m_previous = nullptr;  // in front before it opened
     POINT m_window{}, m_panel{};
     int m_windowW = 0;

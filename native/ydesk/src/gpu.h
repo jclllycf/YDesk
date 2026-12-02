@@ -4,6 +4,7 @@
 #pragma once
 
 #include "interop.h"
+#include "strings.h"
 
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
@@ -83,7 +84,9 @@ public:
     // white glass at about 60% size, so it sits with the large app icons.
     // `darkPlate`: for a pale glyph (white logo), a smoky plate instead of the white one.
     // `glyphShare`: the glyph's size on the plate (0.6 for old small icons, more for full art).
-    wuc::CompositionDrawingSurface SurfaceFromBitmap(HBITMAP bitmap, int size, bool plated = false, bool darkPlate = false, float glyphShare = 0.6f) const {
+    wuc::CompositionDrawingSurface SurfaceFromBitmap(HBITMAP bitmap, int size, bool plated = false, bool darkPlate = false, float glyphShare = 0.6f,
+                                                  RECT const* art = nullptr, float artInset = 0, bool roundArt = false) const {
+        // art: the part of the picture that is drawn, as large as it fits; roundArt: a plain square, given the plates' corners.
         auto surface = NewSurface(size, size);
         winrt::com_ptr<IWICBitmap> wic;
         if (FAILED(m_wic->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, wic.put()))) return surface;
@@ -115,8 +118,20 @@ public:
                 float glyph = full * glyphShare, at = (full - glyph) / 2;
                 dest = D2D1::RectF(at, at, at + glyph, at + glyph);
             }
-            dc->DrawBitmap(d2dBitmap.get(), dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                           D2D1::RectF(0, 0, static_cast<float>(s.width), static_cast<float>(s.height)));
+            auto from = D2D1::RectF(0, 0, static_cast<float>(s.width), static_cast<float>(s.height));
+            winrt::com_ptr<ID2D1RoundedRectangleGeometry> shape;
+            if (art && !plated) {
+                float inset = full * artInset, box = full - 2 * inset;
+                from = D2D1::RectF(static_cast<float>(art->left), static_cast<float>(art->top), static_cast<float>(art->right), static_cast<float>(art->bottom));
+                float aw = from.right - from.left, ah = from.bottom - from.top;
+                float w = roundArt ? box : box * aw / std::max(aw, ah), h = roundArt ? box : box * ah / std::max(aw, ah);
+                dest = D2D1::RectF((full - w) / 2, (full - h) / 2, (full + w) / 2, (full + h) / 2);
+                float radius = box * 0.235f;
+                if (roundArt) m_d2dFactory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(dest, radius, radius), shape.put());
+            }
+            if (shape) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), shape.get()), nullptr);
+            dc->DrawBitmap(d2dBitmap.get(), dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, from);
+            if (shape) dc->PopLayer();
         });
         return surface;
     }
@@ -153,19 +168,33 @@ public:
         if (surface) surface.Properties().InsertVector4(L"ink", {x, y, w, h});
     }
 
+    // White ink, or black when Settings > Appearance > Text colour says so; a colour of its own is kept.
+    static D2D1_COLOR_F InkColour(D2D1_COLOR_F c) {
+        return BlackInk() && c.r > 0.8f && c.g > 0.8f && c.b > 0.8f ? D2D1::ColorF(0.04f, 0.04f, 0.05f, c.a) : c;
+    }
+
     // Single-line text, measured and drawn in pixels.
     TextSurface MakeText(std::wstring const& text, float sizePx, D2D1_COLOR_F color, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_MEDIUM,
-                         wchar_t const* family = L"Segoe UI Variable Display", float shadow = 0.22f) const {
+                         wchar_t const* family = L"Segoe UI Variable Display", float shadow = 0.22f, float maxWidth = 0, bool tightInk = false) const {
         TextSurface result;
+        color = InkColour(color);
         winrt::com_ptr<IDWriteTextFormat> format;
         if (FAILED(m_dwrite->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, sizePx, L"", format.put()))) return result;
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         winrt::com_ptr<IDWriteTextLayout> layout;
-        if (FAILED(m_dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(), 4096, 512, layout.put()))) return result;
+        float layoutWidth = maxWidth > 0 ? std::max(1.0f, maxWidth - 2) : 4096.0f;
+        if (FAILED(m_dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.get(), layoutWidth, 512, layout.put()))) return result;
+        if (maxWidth > 0) {
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            winrt::com_ptr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(m_dwrite->CreateEllipsisTrimmingSign(format.get(), ellipsis.put())))
+                layout->SetTrimming(&trimming, ellipsis.get());
+        }
         DWRITE_TEXT_METRICS metrics{};
         layout->GetMetrics(&metrics);
         result.width = std::ceil(metrics.widthIncludingTrailingWhitespace) + 2;
+        if (maxWidth > 0) result.width = std::min(result.width, std::max(1.0f, std::floor(maxWidth)));
         result.height = std::ceil(metrics.height) + 4;
         result.surface = NewSurface(static_cast<int>(result.width), static_cast<int>(result.height));
         Paint(result.surface, [&](ID2D1DeviceContext* dc) {
@@ -181,7 +210,18 @@ public:
             }
             dc->DrawTextLayout(D2D1::Point2F(1, 1), layout.get(), brush.get());
         });
-        MarkInk(result.surface, 1 + metrics.left, 1 + metrics.top, metrics.width, metrics.height);
+        float inkLeft = 1 + metrics.left, inkWidth = metrics.width;
+        DWRITE_OVERHANG_METRICS overhang{};
+        if (tightInk && SUCCEEDED(layout->GetOverhangMetrics(&overhang))) {
+            // Overhangs are relative to the layout's edges, before the draw offset.
+            float left = std::clamp(1 - overhang.left, 0.0f, result.width);
+            float right = std::clamp(1 + layoutWidth + overhang.right, 0.0f, result.width);
+            if (right > left) {
+                inkLeft = left;
+                inkWidth = right - left;
+            }
+        }
+        MarkInk(result.surface, inkLeft, 1 + metrics.top, inkWidth, metrics.height);
         return result;
     }
 
@@ -210,6 +250,7 @@ public:
     // Up to two centred lines in a fixed-width box, trimmed with an ellipsis.
     TextSurface MakeLabel(std::wstring const& text, float sizePx, float boxWidth, D2D1_COLOR_F color, int maxLines = 2) const {
         TextSurface result;
+        color = InkColour(color);
         winrt::com_ptr<IDWriteTextFormat> format;
         if (FAILED(m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, sizePx, L"", format.put()))) return result;

@@ -79,6 +79,23 @@ int wmain(int argc, wchar_t** argv) {
         CLSIDFromString(guid,&icon.guid); assert(!RedundantSystemTrayIcon(icon));
     }
     icon.hasGuid = false; icon.uid = 1124; assert(!RedundantSystemTrayIcon(icon));
+    icon.CopyPicture(LoadIconW(nullptr, IDI_APPLICATION));
+    HICON original = icon.Icon();
+    assert(original);
+    {
+        auto snapshot = icon;
+        icon.CopyPicture(LoadIconW(nullptr, IDI_WARNING));
+        assert(icon.Icon() && icon.Icon() != original);
+        icon.CopyPicture(nullptr);
+        assert(!icon.Icon() && snapshot.Icon() == original);
+        ICONINFO info{};
+        assert(GetIconInfo(snapshot.Icon(), &info));
+        if (info.hbmColor) DeleteObject(info.hbmColor);
+        if (info.hbmMask) DeleteObject(info.hbmMask);
+    }
+    ICONINFO released{};
+    assert(!GetIconInfo(original, &released));
+    puts("PASS tray picture survives update and removal while a UI snapshot holds it");
     auto catalog = LoadInstalledApps();
     int checked = 0;
     for (auto const& item : catalog) {

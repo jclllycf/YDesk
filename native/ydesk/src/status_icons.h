@@ -25,8 +25,12 @@ struct BarIconState {
     bool charging = false;
 };
 
+// macOS 26's menu bar (user, 2026-11-29, with two reference screenshots): the bar has no background, and its symbols are a
+// size larger and bolder. Every icon is drawn at kBarIconScale and its strokes at kBarIconWeight.
+inline constexpr float kBarIconScale = 1.06f, kBarIconWeight = 0.92f;  // (2026-11-29 later: the reference's symbols are not heavy)
+
 // The icon's box in dips (width, height).
-inline D2D1_SIZE_F BarIconBox(BarIcon icon) {
+inline D2D1_SIZE_F BarIconBoxBase(BarIcon icon) {
     switch (icon) {
         case BarIcon::Battery: return {25.0f, 12.0f};
         case BarIcon::More: return {11.0f, 14.0f};
@@ -41,6 +45,10 @@ inline D2D1_SIZE_F BarIconBox(BarIcon icon) {
         case BarIcon::Pause: return {14.0f, 14.0f};
         default: return {16.0f, 16.0f};
     }
+}
+inline D2D1_SIZE_F BarIconBox(BarIcon icon) {
+    auto b = BarIconBoxBase(icon);
+    return {b.width * kBarIconScale, b.height * kBarIconScale};
 }
 
 // Windows' Wi-Fi signal (0..5 bars) as lit arcs over the always-lit dot.
@@ -66,11 +74,15 @@ public:
         dc->GetFactory(m_factory.put());
         D2D1_MATRIX_3X2_F base{};
         dc->GetTransform(&base);
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * base);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(scale * kBarIconScale, scale * kBarIconScale) * base);
         dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         m_factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
                                                                  D2D1_LINE_JOIN_ROUND), nullptr, 0, m_round.put());
     }
+
+    // Where what was painted starts and ends, in dips of the (scaled) box: the bar spaces what is seen, not the boxes.
+    float InkLeft() const { return m_left > m_right ? 0 : std::max(0.0f, m_left * kBarIconScale); }
+    float InkRight() const { return m_left > m_right ? 0 : m_right * kBarIconScale; }
 
     void Paint(BarIconState const& s) {
         switch (s.icon) {
@@ -153,9 +165,20 @@ private:
         m_dc->CreateSolidColorBrush(D2D1::ColorF(m_ink.r, m_ink.g, m_ink.b, m_ink.a * alpha), brush.put());
         return brush;
     }
-    void Stroke(ID2D1Geometry* g, float width, float alpha = 1.0f) { if (g) m_dc->DrawGeometry(g, Ink(alpha).get(), width, m_round.get()); }
-    void Fill(ID2D1Geometry* g, float alpha) { if (g) m_dc->FillGeometry(g, Ink(alpha).get()); }
-    void Dot(float x, float y, float r, float alpha) { m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r, r), Ink(alpha).get()); }
+    void Stroke(ID2D1Geometry* g, float width, float alpha = 1.0f) {
+        if (!g) return;
+        m_dc->DrawGeometry(g, Ink(alpha).get(), width * kBarIconWeight, m_round.get());
+        D2D1_RECT_F r{};
+        if (SUCCEEDED(g->GetWidenedBounds(width * kBarIconWeight, m_round.get(), nullptr, &r))) Seen(r);
+    }
+    void Fill(ID2D1Geometry* g, float alpha) {
+        if (!g) return;
+        m_dc->FillGeometry(g, Ink(alpha).get());
+        D2D1_RECT_F r{};
+        if (SUCCEEDED(g->GetBounds(nullptr, &r))) Seen(r);
+    }
+    void Seen(D2D1_RECT_F r) { m_left = std::min(m_left, r.left); m_right = std::max(m_right, r.right); }
+    void Dot(float x, float y, float r, float alpha) { Seen({x - r, y - r, x + r, y + r}); m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r, r), Ink(alpha).get()); }
     // Clears what is already drawn under `g` (filled) and a `halo` wide band around it: the gap
     // a slash or a bolt keeps from what it crosses. Antialiased edges clear in proportion.
     void Cut(ID2D1Geometry* g, float halo, bool fill) {
@@ -216,12 +239,45 @@ private:
         Stroke(g.get(), 1.7f, alpha);
     }
 
-    // Three arcs over a dot, the arcs past `lit` faint.
+    // macOS 26's Wi-Fi (user, 2026-11-29): a solid fan, a small wedge at its point and three bands over it, the bands past
+    // `lit` faint. Each band a filled ring sector with round ends.
     void Wifi(int lit, float alpha) {
-        constexpr float cx = 8.5f, cy = 13.0f;
-        float const radii[] = {3.8f, 6.9f, 10.0f};
-        for (int i = 0; i < 3; i++) Stroke(Arc(cx, cy, radii[i], -135, -45).get(), 1.85f, alpha * (i < lit ? 1.0f : 0.3f));
-        Dot(cx, cy, 1.65f, alpha);
+        constexpr float cx = 8.5f, cy = 14.0f, from = -135, to = -45;
+        auto sector = [&](float r0, float r1) {
+            auto at = [&](float r, float deg) {
+                float a = deg * std::numbers::pi_v<float> / 180;
+                return D2D1::Point2F(cx + r * std::cos(a), cy + r * std::sin(a));
+            };
+            winrt::com_ptr<ID2D1PathGeometry> path;
+            m_factory->CreatePathGeometry(path.put());
+            winrt::com_ptr<ID2D1GeometrySink> sink;
+            path->Open(sink.put());
+            if (r0 <= 0) {
+                sink->BeginFigure(D2D1::Point2F(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(at(r1, from));
+            } else {
+                sink->BeginFigure(at(r0, from), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(at(r1, from));
+            }
+            sink->AddArc(D2D1::ArcSegment(at(r1, to), D2D1::SizeF(r1, r1), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            if (r0 > 0) {
+                sink->AddLine(at(r0, to));
+                sink->AddArc(D2D1::ArcSegment(at(r0, from), D2D1::SizeF(r0, r0), 0, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            return path.as<ID2D1Geometry>();
+        };
+        auto wedge = sector(0, 3.0f);
+        Fill(wedge.get(), alpha);
+        Stroke(wedge.get(), 0.35f, alpha);  // (only softens its corners)
+        float const r0[] = {4.5f, 7.2f, 9.9f}, r1[] = {5.7f, 8.4f, 11.1f};  // (thin bands, wide gaps)
+        for (int i = 0; i < 3; i++) {
+            float a = alpha * (i < lit ? 1.0f : 0.3f);
+            auto band = sector(r0[i], r1[i]);
+            Fill(band.get(), a);
+            Stroke(band.get(), 0.35f, a);
+        }
     }
 
     // A filled speaker; waves 1..3 lit by level, the rest faint; muted or without output (dimmed): a cross.
@@ -245,8 +301,8 @@ private:
 
     // The Mac's battery: an outline with a nub, filled to the charge (red when low), a bolt while charging.
     void Battery(int percent, bool charging) {
-        Stroke(RoundRect(0.8f, 0.8f, 21.4f, 11.2f, 3.4f).get(), 1.15f, 0.5f);
-        Fill(RoundRect(22.2f, 4.1f, 23.9f, 7.9f, 0.85f).get(), 0.5f);
+        Stroke(RoundRect(0.8f, 0.8f, 21.4f, 11.2f, 3.6f).get(), 1.15f, 0.62f);  // (macOS 26: a firmer outline)
+        Fill(RoundRect(22.2f, 4.1f, 23.9f, 7.9f, 0.85f).get(), 0.62f);
         float fill = BatteryFill(percent);
         if (fill > 0) {
             winrt::com_ptr<ID2D1SolidColorBrush> brush;
@@ -290,6 +346,7 @@ private:
         Stroke(Poly(flap, false).get(), 1.45f);
     }
 
+    float m_left = 1e9f, m_right = -1e9f;
     ID2D1DeviceContext* m_dc;
     D2D1_COLOR_F m_ink;
     winrt::com_ptr<ID2D1Factory> m_factory;

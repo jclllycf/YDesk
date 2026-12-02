@@ -122,6 +122,7 @@ inline int Run(DWORD pid) {
         if (WaitForSingleObject(standDown, 0) == WAIT_OBJECT_0) break;
         if (code == 0) {
             // Quit on purpose: the Windows desktop is back (YDesk restores it; this only finishes the job).
+            NativeDesktopIcons::Restore();
             if (NativeCover::RestoreFromLease()) Log(L"Recovery guardian: YDesk quit without restoring the taskbar; restored");
             break;
         }
@@ -135,6 +136,7 @@ inline int Run(DWORD pid) {
             if (pid) continue;
         }
         // It does not come back: plain Windows, and say so.
+        NativeDesktopIcons::Restore();
         NativeCover::RestoreFromLease();
         Log(L"Recovery guardian: YDesk keeps stopping (%08lX); Windows desktop restored", code);
         wchar_t text[400];

@@ -21,6 +21,7 @@
 #include "app_icons.h"
 #include "icon_cache.h"
 #include "log.h"
+#include "settings_app.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -182,6 +183,16 @@ inline bool IsAppWindow(HWND hwnd) {
     return c != L"Progman" && c != L"Shell_TrayWnd" && c != L"Shell_SecondaryTrayWnd" && (c.rfind(L"YDesk", 0) != 0 || c == L"YDeskSettings");  // (YDesk Settings is an app of its own in the Dock)
 }
 
+inline std::wstring ProcessAppId(HANDLE process) {
+    UINT32 size = 0;
+    if (GetApplicationUserModelId(process, &size, nullptr) != ERROR_INSUFFICIENT_BUFFER || size <= 1 || size > 32768)
+        return {};
+    std::wstring value(size, L'\0');
+    if (GetApplicationUserModelId(process, &size, value.data()) != ERROR_SUCCESS) return {};
+    value.resize(wcslen(value.c_str()));
+    return value;
+}
+
 inline std::wstring WindowAppId(HWND hwnd) {
     winrt::com_ptr<IPropertyStore> store;
     if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(store.put())))) {
@@ -193,11 +204,7 @@ inline std::wstring WindowAppId(HWND hwnd) {
     GetWindowThreadProcessId(hwnd, &pid);
     std::wstring id;
     if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-        UINT32 length = 0;
-        if (GetApplicationUserModelId(process, &length, nullptr) == ERROR_INSUFFICIENT_BUFFER && length > 1) {
-            std::vector<wchar_t> value(length);
-            if (GetApplicationUserModelId(process, &length, value.data()) == ERROR_SUCCESS) id = value.data();
-        }
+        id = ProcessAppId(process);
         CloseHandle(process);
     }
     return id;
@@ -287,6 +294,8 @@ inline bool AllCjk(std::wstring const& name) {
 // description usually has the English name. Apps known only by a Chinese name
 // keep it.
 inline std::wstring PreferredName(AppEntry const& app) {
+    if (!_wcsicmp(app.appId.c_str(), kSettingsAppId) || IsSettingsAppPath(app.targetPath))
+        return kSettingsDisplayName;
     if (!AllCjk(app.name)) return app.name;
     if (!IsImplicitAppId(app.appId)) {
         std::wstring shell = ShellDisplayName(L"shell:AppsFolder\\" + app.appId);
@@ -324,6 +333,43 @@ inline bool SameProgram(AppEntry const& kept, AppEntry const& running) {
     return Lower(kept.targetPath) == Lower(running.targetPath);
 }
 
+inline constexpr wchar_t kSteamClientId[] = L"Valve.Steam.Client";
+
+// The Steam UI runs out of CEF, but the installed client owns the app.
+// Derive the client from this installation's exact helper layout.
+inline std::wstring SteamClientImage(std::wstring const& image) {
+    auto path = std::filesystem::path(Lower(image));
+    if (path.filename() == L"steamwebhelper.exe") {
+        auto cef = path.parent_path();
+        auto bin = cef.parent_path().parent_path();
+        if ((cef.filename() != L"cef.win64" && cef.filename() != L"cef.win7x64" &&
+             cef.filename() != L"cef.win32") || cef.parent_path().filename() != L"cef" ||
+            bin.filename() != L"bin") return {};
+        path = bin.parent_path() / L"steam.exe";
+    }
+    if (!path.is_absolute() || path.filename() != L"steam.exe") return {};
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) ? path.wstring() : std::wstring{};
+}
+
+inline bool RepairSteamClient(AppEntry& app) {
+    if (!app.appId.empty() && Lower(app.appId) != Lower(kSteamClientId)) return false;
+    auto client = SteamClientImage(app.targetPath.empty() ? app.launchPath : app.targetPath);
+    if (client.empty()) return false;
+    app.appId = kSteamClientId;
+    app.targetPath = client;
+    // Keep a valid Steam shortcut, including any user-supplied flags.
+    bool steamShortcut = Lower(app.launchPath).ends_with(L".lnk") &&
+        PinFromShortcut(app.launchPath).targetPath == client;
+    if (!steamShortcut) {
+        auto folder = L"shell:AppsFolder\\" + client;
+        app.launchPath = ShellItemExists(folder) ? std::move(folder) : client;
+    }
+    app.name = L"Steam";
+    app.iconPath = client;
+    return true;
+}
+
 // Running apps, grouped as the taskbar groups them: by the window's own
 // AppUserModelID, else by its program. Windows are front to back. Each app
 // gets its Start menu (Apps folder) entry for name/icon/launch when there is
@@ -334,6 +380,13 @@ inline std::vector<AppEntry> ScanRunningApps() {
         auto& list = *reinterpret_cast<std::vector<AppEntry>*>(param);
         if (!IsAppWindow(hwnd)) return TRUE;
         std::wstring id = WindowAppId(hwnd), exe = WindowExe(hwnd);
+        if (id.empty() || Lower(id) == Lower(kSteamClientId)) {
+            if (auto client = SteamClientImage(exe); !client.empty()) {
+                id = kSteamClientId;
+                exe = std::move(client);
+            }
+        }
+        if (id.empty() && exe.empty()) return TRUE;
         // Explorer's folder windows carry no id; the taskbar files them under File Explorer.
         if (id.empty() && exe.ends_with(L"\\explorer.exe")) id = L"Microsoft.Windows.Explorer";
         auto it = std::find_if(list.begin(), list.end(), [&](AppEntry const& a) {
@@ -354,17 +407,30 @@ inline std::vector<AppEntry> ScanRunningApps() {
     struct Described { std::wstring name, launch; };
     thread_local std::vector<std::pair<std::wstring, Described>> known;  // lookups are slow; ids rarely change
     for (auto& app : apps) {
+        if (!_wcsicmp(app.appId.c_str(), kSettingsAppId) || IsSettingsAppPath(app.targetPath)) {
+            app.name = kSettingsDisplayName;
+            app.launchPath = app.iconPath = app.targetPath.empty() ? SettingsAppPath() : app.targetPath;
+            continue;
+        }
         std::wstring key = Lower(app.appId) + L"|" + app.targetPath;
         auto hit = std::find_if(known.begin(), known.end(), [&](auto const& k) { return k.first == key; });
         if (hit == known.end()) {
             Described d;
             std::wstring folder = app.appId.empty() ? L"" : L"shell:AppsFolder\\" + app.appId;
-            if (!folder.empty() && ShellItemExists(folder)) {
-                d.launch = folder;
-                d.name = ShellDisplayName(folder);
+            if (app.appId != kSteamClientId && !folder.empty()) d.name = ShellDisplayName(folder);
+            if (RepairSteamClient(app)) {
+                d.launch = app.launchPath;
+                d.name = app.name;
+            } else if (!d.name.empty()) {
+                d.launch = std::move(folder);
             } else {
-                d.launch = app.targetPath;
-                d.name = ProgramDescription(app.targetPath);
+                auto explicitImage = ResolveAppIdPath(app.appId);
+                std::error_code error;
+                if (!explicitImage.empty() && Lower(std::filesystem::path(explicitImage).extension().wstring()) == L".exe" &&
+                    std::filesystem::is_regular_file(explicitImage, error))
+                    d.launch = std::move(explicitImage);
+                else d.launch = app.targetPath;
+                d.name = ProgramDescription(d.launch);
             }
             if (d.name.empty()) d.name = std::filesystem::path(app.targetPath).stem().wstring();
             known.push_back({key, d});
@@ -372,6 +438,7 @@ inline std::vector<AppEntry> ScanRunningApps() {
         }
         app.name = hit->second.name;
         app.launchPath = app.iconPath = hit->second.launch;
+        if (app.appId == kSteamClientId) app.iconPath = app.targetPath;
     }
     return apps;
 }
@@ -397,7 +464,118 @@ inline AppEntry ResolveIconApp(AppEntry app) {
     }
     return app;
 }
-inline HBITMAP LoadAppIconUncached(AppEntry const& app, int size) {
+inline std::wstring AppIconOverrideKey(AppEntry const& app) {
+    auto extension = Lower(std::filesystem::path(app.launchPath).extension().wstring());
+    auto identity = extension == L".lnk" || extension == L".url" ? app.launchPath :
+        !IsImplicitAppId(app.appId) ? app.appId : !app.targetPath.empty() ? app.targetPath : app.launchPath;
+    if (identity.empty()) return {};
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t ch : Lower(identity)) { hash ^= static_cast<uint16_t>(ch); hash *= 1099511628211ull; }
+    return std::to_wstring(hash);
+}
+
+inline std::wstring AppIconOverridePath() {
+    return (std::filesystem::path(SettingsPath()).parent_path() / L"icon-overrides.ini").wstring();
+}
+
+inline std::wstring AppIconOverride(AppEntry const& app) {
+    auto key = AppIconOverrideKey(app);
+    if (key.empty()) return {};
+    wchar_t file[32768]{};
+    GetPrivateProfileStringW(L"artwork", key.c_str(), L"", file, ARRAYSIZE(file), AppIconOverridePath().c_str());
+    return file;
+}
+
+// One app's plate, shared by Apps and the Dock: its program is the same whichever shortcut shows it. Hosts that run many
+// apps (a browser's app windows, scripts) are told apart by their own id or shortcut.
+inline std::wstring AppPlateIdentity(AppEntry const& app) {
+    // A packaged app is its package: its window may belong to a shared host, and its program's folder changes with each update.
+    if (app.appId.find(L'!') != std::wstring::npos) return Lower(app.appId);
+    auto target = Lower(app.targetPath);
+    auto file = std::filesystem::path(target).filename().wstring();
+    bool host = file.ends_with(L"_proxy.exe") || file == L"applicationframehost.exe" || file == L"cmd.exe" || file == L"powershell.exe" || file == L"pwsh.exe" || file == L"explorer.exe" ||
+                file == L"rundll32.exe" || file == L"mmc.exe" || file == L"wscript.exe" || file == L"mshta.exe" || file == L"conhost.exe" ||
+                file == L"javaw.exe" || file == L"java.exe" || file == L"wsl.exe" || file.starts_with(L"python");
+    if (!target.empty() && !host && Lower(std::filesystem::path(app.launchPath).extension().wstring()) != L".url") return target;
+    if (!IsImplicitAppId(app.appId)) return Lower(app.appId);
+    return Lower(app.launchPath);
+}
+// What an Apps or Start entry's plate is kept under (resolves the shortcut: not on the UI thread for many).
+inline std::wstring LaunchPlateIdentity(std::wstring const& launch) {
+    if (Lower(std::filesystem::path(launch).extension().wstring()) == L".lnk") return AppPlateIdentity(ResolveIconApp(PinFromShortcut(launch)));
+    if (launch.starts_with(L"shell:AppsFolder\\")) {
+        AppEntry app;
+        app.launchPath = launch;
+        return AppPlateIdentity(ResolveIconApp(app));
+    }
+    return Lower(launch);
+}
+inline std::wstring PlateKey(std::wstring const& identity) {
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t ch : identity) { hash ^= static_cast<uint16_t>(ch); hash *= 1099511628211ull; }
+    return std::to_wstring(hash);
+}
+inline std::wstring OwnIconPlate(std::wstring const& identity) {  // auto | light | dark | none
+    if (identity.empty()) return L"auto";
+    wchar_t value[16]{};
+    GetPrivateProfileStringW(L"plate", PlateKey(identity).c_str(), L"auto", value, ARRAYSIZE(value), AppIconOverridePath().c_str());
+    return value;
+}
+// None set (the usual case): no shortcut needs resolving for it.
+inline bool AnyOwnIconPlates() {
+    wchar_t some[8]{};
+    return GetPrivateProfileSectionW(L"plate", some, ARRAYSIZE(some), AppIconOverridePath().c_str()) > 0;
+}
+inline bool SetOwnIconPlate(HWND owner, std::wstring const& identity, wchar_t const* value) {
+    bool automatic = !wcscmp(value, L"auto");
+    if (!identity.empty() && WritePrivateProfileStringW(L"plate", PlateKey(identity).c_str(), automatic ? nullptr : value, AppIconOverridePath().c_str())) return true;
+    if (automatic && GetFileAttributesW(AppIconOverridePath().c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    MessageBoxW(owner, ToolText(L"Could not save the icon plate.", L"无法保存图标底板。"), L"YDesk", MB_OK | MB_ICONERROR);
+    return false;
+}
+inline constexpr wchar_t const* kIconPlates[] = {L"auto", L"light", L"dark", L"none"};
+inline wchar_t const* IconPlateName(int i) {
+    return i == 0 ? ToolText(L"Automatic", L"自动判断") : i == 1 ? ToolText(L"Light plate", L"亮底板") :
+           i == 2 ? ToolText(L"Dark plate", L"暗底板") : ToolText(L"No plate", L"不加底板");
+}
+
+inline bool PickAppIcon(HWND owner, AppEntry const& app, bool reset) {
+    auto key = AppIconOverrideKey(app);
+    if (key.empty()) return false;
+    std::wstring path;
+    if (!reset) {
+        winrt::com_ptr<IFileOpenDialog> picker;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(picker.put())))) return false;
+        COMDLG_FILTERSPEC formats[] = {{ToolText(L"Icon artwork", L"图标文件"), L"*.ico;*.png"}};
+        picker->SetFileTypes(ARRAYSIZE(formats), formats);
+        picker->SetTitle(ToolText(L"Choose an app icon", L"选择应用图标"));
+        picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+        if (FAILED(picker->Show(owner))) return false;
+        winrt::com_ptr<IShellItem> item;
+        PWSTR name = nullptr;
+        if (FAILED(picker->GetResult(item.put())) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) return false;
+        path = name;
+        CoTaskMemFree(name);
+        auto extension = Lower(std::filesystem::path(path).extension().wstring());
+        HBITMAP bitmap = extension == L".ico" || extension == L".png" ? LoadNativeIconArtwork(path) : nullptr;
+        if (!bitmap) {
+            MessageBoxW(owner, ToolText(L"This icon file could not be opened.", L"无法打开此图标文件。"), L"YDesk", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        DeleteObject(bitmap);
+    }
+    if (WritePrivateProfileStringW(L"artwork", key.c_str(), reset ? nullptr : path.c_str(), AppIconOverridePath().c_str())) return true;
+    MessageBoxW(owner, ToolText(L"Could not save the app icon.", L"无法保存应用图标。"), L"YDesk", MB_OK | MB_ICONERROR);
+    return false;
+}
+
+inline HBITMAP LoadAppIconUncached(AppEntry const& app, int size, bool preferNative = true) {
+    if (auto artwork = AppIconOverride(app); !artwork.empty())
+        if (auto bitmap = LoadNativeIconArtwork(artwork)) return bitmap;
+    if (!preferNative) {
+        for (auto const* source : {&app.launchPath, &app.iconPath, &app.targetPath})
+            if (!source->empty()) if (auto bitmap = LoadShellIconImage(*source, size)) return bitmap;
+    }
     // PowerRename's EXE carries no icon resource (the original sets its window icon at run time);
     // use the artwork the original ships beside it, exactly named, never a directory scan.
     if(Lower(std::filesystem::path(app.targetPath).filename().wstring())==L"powertoys.powerrename.exe") {
@@ -438,8 +616,9 @@ inline HBITMAP LoadAppIconUncached(AppEntry const& app, int size) {
 inline IconDiskCache& SharedAppIconCache() {
     static IconDiskCache cache(std::filesystem::path(LogPath()).parent_path()/L"icon-cache-v2");return cache;
 }
-inline std::wstring AppIconCacheKey(AppEntry const& app,int size) {
-    std::wstring key=L"native-v4|"+app.appId;
+inline std::wstring AppIconCacheKey(AppEntry const& app,int size, bool preferNative = true) {
+    std::wstring key = (preferNative ? L"native-v5|" : L"shell-v5|") + app.appId;
+    key += L"|" + IconDiskCache::Key(AppIconOverride(app), size);
     for(auto const* path:{&app.iconPath,&app.launchPath,&app.targetPath}) {
         key+=L"|"+IconDiskCache::Key(*path,size);
         if(Lower(std::filesystem::path(*path).extension().wstring())==L".lnk") {
@@ -451,9 +630,10 @@ inline std::wstring AppIconCacheKey(AppEntry const& app,int size) {
 }
 inline HBITMAP LoadAppIcon(AppEntry const& app,int size) {
     auto resolved=ResolveIconApp(app);
-    auto key=AppIconCacheKey(resolved,size);auto& cache=SharedAppIconCache();
+    bool preferNative = PreferNativeIconArtwork();
+    auto key=AppIconCacheKey(resolved,size,preferNative);auto& cache=SharedAppIconCache();
     if(auto bitmap=cache.Read(key))return bitmap;
-    auto bitmap=LoadAppIconUncached(resolved,size);if(bitmap)cache.Write(key,bitmap);return bitmap;
+    auto bitmap=LoadAppIconUncached(resolved,size,preferNative);if(bitmap)cache.Write(key,bitmap);return bitmap;
 }
 
 // ---- the dock's file end (user, 2026-11-06: "最右侧是文件栏，一些打开的文件和文件夹最小化就可以到最右侧") ----
@@ -611,10 +791,17 @@ inline std::vector<RecentDestination> RecentItems(std::wstring const& appId, UIN
     return out;
 }
 
-inline bool LaunchApp(AppEntry const& app) {
+inline bool LaunchApp(AppEntry const& app, bool waitForShell = false) {
     SHELLEXECUTEINFOW info{sizeof(info)};
-    info.fMask = SEE_MASK_ASYNCOK | SEE_MASK_FLAG_NO_UI;
+    info.fMask = (waitForShell ? SEE_MASK_NOASYNC : SEE_MASK_ASYNCOK) | SEE_MASK_FLAG_NO_UI;
     info.lpFile = app.launchPath.c_str();
+    // A direct executable uses its own working directory, like a shortcut.
+    std::wstring directory;
+    auto path = std::filesystem::path(app.launchPath);
+    if (path.is_absolute() && Lower(path.extension().wstring()) == L".exe") {
+        directory = path.parent_path().wstring();
+        info.lpDirectory = directory.c_str();
+    }
     info.nShow = SW_SHOWNORMAL;
     return ShellExecuteExW(&info) != FALSE;
 }
@@ -634,7 +821,14 @@ inline void RestoreMinimizedWindow(HWND hwnd) {
     ShowWindowAsync(hwnd, maximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
 }
 
-inline bool BringToFront(HWND hwnd) {
+inline bool IsActivationForeground(HWND target, HWND foreground) {
+    if (!target || !foreground || !IsWindowVisible(target) || IsIconic(target) || IsIconic(foreground)) return false;
+    if (target == foreground) return true;
+    HWND root = GetAncestor(target, GA_ROOTOWNER);
+    return root && root == GetAncestor(foreground, GA_ROOTOWNER) && !IsIconic(root);
+}
+
+inline bool BringToFront(HWND hwnd, bool allowInputAttach = true) {
     if (!IsWindow(hwnd)) return false;
     HWND owner = GetAncestor(hwnd, GA_ROOTOWNER);
     RestoreMinimizedWindow(owner);
@@ -649,7 +843,9 @@ inline bool BringToFront(HWND hwnd) {
     // focus over; if it refuses (another app holds on to it), join the
     // foreground's input queue for a moment to raise it anyway.
     SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW);
-    if (SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd && !IsIconic(hwnd)) return true;
+    SetForegroundWindow(hwnd);
+    if (IsActivationForeground(hwnd, GetForegroundWindow())) return true;
+    if (!allowInputAttach) return false;
     if (IsHungAppWindow(hwnd)) return false; // never tie Dock's input queue to a hung application
     HWND foreground = GetForegroundWindow();
     if (foreground && IsHungAppWindow(foreground)) return false;
@@ -658,8 +854,8 @@ inline bool BringToFront(HWND hwnd) {
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
     if (attached) AttachThreadInput(ours, theirs, FALSE);
-    if (GetForegroundWindow() != hwnd) SwitchToThisWindow(hwnd, TRUE);
-    return GetForegroundWindow() == hwnd && !IsIconic(hwnd);
+    if (!IsActivationForeground(hwnd, GetForegroundWindow())) SwitchToThisWindow(hwnd, TRUE);
+    return IsActivationForeground(hwnd, GetForegroundWindow());
 }
 
 // A click always shows the app: open it if it is not running; bring its

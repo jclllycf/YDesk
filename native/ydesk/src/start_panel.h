@@ -41,6 +41,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ydesk {
 
@@ -48,7 +49,8 @@ class StartPanel {
 public:
     static constexpr wchar_t kClassName[] = L"YDeskStart";
 
-    StartPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance) : m_gpu(gpu), m_wallpaper(&wallpaper) {
+    StartPanel(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance,
+             std::shared_future<MenuCatalog> initial = InitialMenuCatalog()) : m_gpu(gpu), m_wallpaper(&wallpaper) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &StartPanel::StaticProc;
         wc.hInstance = instance;
@@ -115,10 +117,11 @@ public:
         m_menu = std::make_unique<GlassMenu>(gpu, wallpaper, instance, Material::Folder);
         wallpaper.Listen([this] { Queue(); });
         m_behind->onChange = [this] { Queue(); };
-        StartWorker();
+        StartWorker(std::move(initial));
     }
 
     ~StartPanel() {
+        OutsideClick::Stop(m_hwnd);
         {
             std::lock_guard lock(m_mutex);
             m_stop = true;
@@ -126,6 +129,15 @@ public:
         m_wake.notify_all();
         if (m_worker.joinable()) m_worker.join();
         if (m_rescan.joinable()) m_rescan.join();
+        MSG pending{};
+        while (PeekMessageW(&pending, m_hwnd, kCatalogMessage, kCatalogMessage, PM_REMOVE))
+            delete reinterpret_cast<Catalog*>(pending.lParam);
+        while (PeekMessageW(&pending, m_hwnd, kIconMessage, kSmallIconMessage, PM_REMOVE))
+            DeleteObject(reinterpret_cast<HBITMAP>(pending.lParam));
+        while (PeekMessageW(&pending, m_hwnd, kAvatarMessage, kAvatarMessage, PM_REMOVE))
+            DeleteObject(reinterpret_cast<HBITMAP>(pending.lParam));
+        while (PeekMessageW(&pending, m_hwnd, kRescanMessage, kRescanMessage, PM_REMOVE))
+            delete reinterpret_cast<Catalog*>(pending.lParam);
         DestroyWindow(m_hwnd);
     }
 
@@ -133,18 +145,21 @@ public:
     bool Visible() const { return m_shown; }
     bool Animating() const { return m_animating; }
     std::function<void(bool)> onVisibility;
+    std::function<bool(POINT)> keepDockStartClick;
 
-    void Toggle() {
-        // Just opened (Windows Start came up and was replaced, then the Win key's own
-        // Start signal arrives): not a second press, keep it open.
-        if (m_shown && GetTickCount64() - m_shownAt < 600) return;
+    void Toggle(bool fromWindowsKey = false) {
+        // The native handoff may be followed by the original Win key's event.
+        // A subsequent Dock click is always a separate toggle.
+        auto handoff = std::exchange(m_nativeHandoffUntil, 0);
+        if (fromWindowsKey && m_shown && GetTickCount64() < handoff) return;
         if (m_shown) Hide(L"line 117");
         else Show();
     }
 
     // In front, whatever else just opened (Windows' own Start): shown, or
     // already shown and given the keyboard again.
-    void ShowOrFocus() {
+    void ShowOrFocus(bool replacingNative = false) {
+        if (replacingNative) m_nativeHandoffUntil = GetTickCount64() + 600;
         if (!m_shown) {
             Show();
             return;
@@ -155,19 +170,20 @@ public:
 
     // Start also learns of apps installed since it started (a scan on a worker thread, at most once a minute).
     void Rescan(bool force = false) {
-        if (!m_catalogReady || (!force && GetTickCount64() - m_lastScan < 60000) || m_rescanning.exchange(true)) return;
+        if (!m_initialScanFailed && (!m_catalogReady || (!force && GetTickCount64() - m_lastScan < 60000))) return;
+        if (m_rescanning.exchange(true)) return;
         if (m_rescan.joinable()) m_rescan.join();
         HWND hwnd = m_hwnd;
         m_rescan = std::thread([this, hwnd] {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             try {
-                auto* scan = new Catalog(LoadInstalledApps(), LoadDesktopItems());
+                auto scan = std::make_unique<Catalog>(LoadInstalledApps(), LoadDesktopItems());
                 AppSync::Get().Merge(scan->second, scan->first);
                 SortByName(scan->first);
                 SortByName(scan->second);
                 m_lastScan = GetTickCount64();
-                if (!PostMessageW(hwnd, kRescanMessage, 0, reinterpret_cast<LPARAM>(scan))) delete scan;
+                if (PostMessageW(hwnd, kRescanMessage, 0, reinterpret_cast<LPARAM>(scan.get()))) scan.release();
             } catch (...) {}
             winrt::uninit_apartment();
             m_rescanning = false;
@@ -176,6 +192,8 @@ public:
     void Show() {
         if (m_shown) return;
         Rescan();
+        KillTimer(m_hwnd, kReleaseCaptureTimer);
+        m_behind->SetSuspended(false);
         // Reveal the Dock before Place reads its top edge, even over a game.
         if (onVisibility) onVisibility(true);
         m_query.clear();
@@ -207,7 +225,7 @@ public:
         // Windows may still be settling who is in front: try again shortly.
         m_focusTries = 2;
         SetTimer(m_hwnd, kFocusTimer, 60, nullptr);
-        OutsideClick::Watch(m_hwnd, kCloseMessage);
+        OutsideClick::Watch(m_hwnd, kCloseMessage, keepDockStartClick);
         SetTimer(m_hwnd, kCaretTimer, 530, nullptr);
         m_motion.Aim(1);
         Wake();
@@ -217,6 +235,10 @@ public:
         if (!m_shown) return;
         Log(L"Start: closing (%ls)", why);
         m_shown = false;
+        // Keep the last composited frame during the close animation, and keep
+        // the captures warm briefly for immediate reopens without copying.
+        m_behind->SetSuspended(true);
+        if (!SetTimer(m_hwnd, kReleaseCaptureTimer, 1800, nullptr)) m_behind->Clear();
         OutsideClick::Stop(m_hwnd);
         KillTimer(m_hwnd, kCaretTimer);
         HandBack(m_hwnd, m_previous);
@@ -259,6 +281,7 @@ private:
     static constexpr UINT kCatalogMessage = WM_APP + 20, kIconMessage = WM_APP + 21, kSmallIconMessage = WM_APP + 22,
                           kRedrawMessage = WM_APP + 23, kCloseMessage = WM_APP + 24, kAvatarMessage = WM_APP + 25, kRescanMessage = WM_APP + 26;
     static constexpr UINT_PTR kCaretTimer = 1, kHideTimer = 2, kFocusTimer = 3;
+    static constexpr UINT_PTR kReleaseCaptureTimer = 4;
     // Layout in dips: Down Aero's Start, 640 x 600.
     static constexpr float kW = 640, kH = 600, kMargin = 30, kRadius = 30, kPad = 26, kSearchY = 22, kSearchH = 40, kCellW = 98, kCellH = 92,
                            kIcon = 44, kLabel = 11.5f, kPinnedTitleY = 82, kTitleY = 6, kListY = 32, kFooterH = 58, kFolder = 112, kFolderCellW = 146,
@@ -270,6 +293,7 @@ private:
         wuc::ContainerVisual visual{nullptr};
         wuc::SpriteVisual plate{nullptr}, icon{nullptr}, label{nullptr};
         bool iconRequested = false, labelMade = false, plated = false;
+        ULONGLONG iconFailedAt = 0;
         Cell* source = nullptr;  // for a copy: the app it shows
         Spring grow{1, 0, 1};
         float x = 0, y = 0;
@@ -285,7 +309,7 @@ private:
         Spring grow{1, 0, 1};
         float x = 0, y = 0;
     };
-    using Catalog = std::pair<std::vector<CatalogItem>, std::vector<CatalogItem>>;
+    using Catalog = MenuCatalog;
     struct IconJob {
         Cell* cell;
         std::wstring source;
@@ -355,7 +379,7 @@ private:
         m_queryText = c.CreateSpriteVisual();
         m_content.Children().InsertAtTop(m_queryText);
         m_caret = c.CreateSpriteVisual();
-        m_caret.Brush(c.CreateColorBrush(Argb(0xE6FFFFFF)));
+        m_caret.Brush(c.CreateColorBrush(Argb(BlackInk() ? 0xE6000000 : 0xE6FFFFFF)));
         m_content.Children().InsertAtTop(m_caret);
     }
 
@@ -420,9 +444,16 @@ private:
     }
 
     Cell* MakeCell(CatalogItem item) {
-        auto const& c = m_gpu.Compositor();
         auto cell = std::make_unique<Cell>();
         cell->item = std::move(item);
+        auto* raw = cell.get();
+        m_cells.push_back(std::move(cell));
+        return raw;
+    }
+
+    void EnsureCellVisual(Cell* cell) {
+        if (cell->visual) return;
+        auto const& c = m_gpu.Compositor();
         cell->visual = c.CreateContainerVisual();
         cell->visual.Size({Px(kCellW), Px(kCellH)});
         cell->visual.IsVisible(false);
@@ -436,16 +467,14 @@ private:
         cell->plate.Offset({Px(3), Px(2), 0});
         cell->plate.Opacity(0);
         cell->visual.Children().InsertAtTop(cell->plate);
-        cell->icon = c.CreateSpriteVisual();
+        if (!cell->icon) cell->icon = c.CreateSpriteVisual();
         cell->icon.Size({Px(kIcon), Px(kIcon)});
         cell->icon.Offset({(Px(kCellW) - Px(kIcon)) / 2, Px(10), 0});
         cell->icon.CenterPoint({Px(kIcon) / 2, Px(kIcon), 0});  // grows up from its base, as on the dock
         cell->visual.Children().InsertAtTop(cell->icon);
         cell->label = c.CreateSpriteVisual();
         cell->visual.Children().InsertAtTop(cell->label);
-        Cell* raw = cell.get();
-        m_cells.push_back(std::move(cell));
-        return raw;
+        if (cell->source && cell->source->icon) CopyIcon(cell->source, cell);
     }
 
     void EnsureCellContent(Cell* cell) {
@@ -460,10 +489,7 @@ private:
             }
             cell->labelMade = true;
         }
-        if (!cell->iconRequested) {
-            cell->iconRequested = true;
-            RequestIcon(cell);
-        }
+        RequestIcon(cell);
     }
 
     Folder& FolderAt(size_t i) {
@@ -507,7 +533,7 @@ private:
 
     // Pinned apps, the folders or the results, laid out (positions only).
     void Rebuild() {
-        for (auto const& cell : m_cells) cell->visual.IsVisible(false);
+        for (auto const& cell : m_cells) if (cell->visual) cell->visual.IsVisible(false);
         m_pinnedCells.clear();
         m_scrollCells.clear();
         for (auto const& f : m_folders) f->visual.IsVisible(false);
@@ -517,6 +543,7 @@ private:
             // Pinned: tiles of their own (an app can be pinned and in a folder at once).
             for (size_t i = 0; i < m_pins.size(); i++) {
                 Cell* cell = CloneOf(m_pins[i], m_pinClones);
+                EnsureCellVisual(cell);
                 cell->row = static_cast<int>(i) / kPinnedCols;
                 cell->col = static_cast<int>(i) % kPinnedCols;
                 cell->x = left + cell->col * Px(kCellW);
@@ -571,6 +598,7 @@ private:
             starts.insert(starts.end(), contains.begin(), contains.end());
             for (size_t i = 0; i < starts.size() && i < 60; i++) {
                 Cell* cell = starts[i];
+                EnsureCellVisual(cell);
                 cell->row = static_cast<int>(i) / kPinnedCols;
                 cell->col = static_cast<int>(i) % kPinnedCols;
                 cell->x = left + cell->col * Px(kCellW);
@@ -591,16 +619,15 @@ private:
         Wake();
     }
 
-    void RefreshMinis() {
+    void RefreshMinis(Cell* changed = nullptr) {
         auto const& c = m_gpu.Compositor();
         for (size_t i = 0; i < m_folderCount; i++) {
             auto& f = *m_folders[i];
             for (size_t k = 0; k < f.minis.size(); k++) {
-                if (k < f.items.size() && !f.items[k]->iconRequested) {
-                    f.items[k]->iconRequested = true;
-                    RequestIcon(f.items[k]);
-                }
-                bool has = k < f.items.size() && f.items[k]->icon.Brush();
+                Cell* cell = k < f.items.size() ? f.items[k] : nullptr;
+                if (changed && changed != cell) continue;
+                if (cell) RequestIcon(cell);
+                bool has = cell && cell->icon && cell->icon.Brush();
                 f.minis[k].IsVisible(has);
                 if (!has) continue;
                 f.minis[k].Brush(f.items[k]->icon.Brush());
@@ -835,6 +862,7 @@ private:
         int maxRows = std::max(1, static_cast<int>((r.bottom - top - Px(8)) / Px(kCellH)));
         for (size_t k = 0; k < f.items.size() && k < static_cast<size_t>(cols * maxRows); k++) {
             Cell* cell = CloneOf(f.items[k], m_folderClones);
+            EnsureCellVisual(cell);
             cell->row = static_cast<int>(k) / cols;
             cell->col = static_cast<int>(k) % cols;
             cell->x = left + cell->col * Px(kCellW);
@@ -858,17 +886,18 @@ private:
     }
 
     // ---- loading ------------------------------------------------------------------
-    void StartWorker() {
+    void StartWorker(std::shared_future<Catalog> initial) {
         HWND hwnd = m_hwnd;
-        m_worker = std::thread([this, hwnd] {
+        m_worker = std::thread([this, hwnd, initial = std::move(initial)]() mutable {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            auto* catalog = new Catalog(LoadInstalledApps(), LoadDesktopItems());
-            AppSync::Get().Merge(catalog->second, catalog->first);
-            m_lastScan = GetTickCount64();
-            SortByName(catalog->first);
-            SortByName(catalog->second);
-            if (!PostMessageW(hwnd, kCatalogMessage, 0, reinterpret_cast<LPARAM>(catalog))) delete catalog;
+            auto catalog = TakeInitialMenuCatalog(std::move(initial));
+            if (catalog) {
+                SortByName(catalog->first);
+                SortByName(catalog->second);
+                m_lastScan = GetTickCount64();
+            }
+            if (PostMessageW(hwnd, kCatalogMessage, 0, reinterpret_cast<LPARAM>(catalog.get()))) catalog.release();
             if (HBITMAP avatar = LoadAvatar()) {
                 if (!PostMessageW(hwnd, kAvatarMessage, 0, reinterpret_cast<LPARAM>(avatar))) DeleteObject(avatar);
             }
@@ -898,6 +927,9 @@ private:
     }
 
     void RequestIcon(Cell* cell) {
+        cell = AppOf(cell);
+        if (cell->iconRequested || (cell->iconFailedAt && (!m_shown || m_shownAt <= cell->iconFailedAt))) return;
+        cell->iconRequested = true;
         {
             std::lock_guard lock(m_mutex);
             m_jobs.push_back({cell, cell->item.iconSource});
@@ -912,23 +944,35 @@ private:
         LoadPins();
         // Only the pinned opening view is needed at login. Search/folders load
         // their visible icons on demand through EnsureCellContent.
-        for (Cell* cell : m_pins) {
-            cell->iconRequested = true;
-            RequestIcon(cell);
-        }
+        for (Cell* cell : m_pins) RequestIcon(cell);
         Log(L"Start: %u apps, %u desktop items, %u pinned", static_cast<unsigned>(m_apps.size()), static_cast<unsigned>(m_desktop.size()),
             static_cast<unsigned>(m_pins.size()));
         if (m_shown) Rebuild();
     }
 
+    static void CopyIcon(Cell* source, Cell* copy) {
+        copy->plated = source->plated;
+        copy->icon.Brush(source->icon.Brush());
+        copy->icon.Clip(source->icon.Clip());
+        copy->icon.Shadow(source->icon.Shadow());
+    }
+
     void OnIcon(Cell* cell, HBITMAP bitmap, bool small) {
-        if (!bitmap) return;
+        if (!bitmap) {
+            cell->iconRequested = false;
+            cell->iconFailedAt = GetTickCount64();
+            return;
+        }
         auto const& c = m_gpu.Compositor();
-        cell->plated = small || IsPlatedIcon(bitmap);
-        auto surface = m_gpu.SurfaceFromBitmap(bitmap, static_cast<int>(std::ceil(Px(kIcon) * 1.25f)), small);
+        RECT square{};
+        bool round = !small && SquareTile(ReadIconPixels(bitmap), square);
+        cell->plated = small || round || IsPlatedIcon(bitmap);
+        auto surface = m_gpu.SurfaceFromBitmap(bitmap, static_cast<int>(std::ceil(Px(kIcon) * 1.25f)), small, false, 0.6f,
+            round || (!small && !cell->plated && ArtBounds(ReadIconPixels(bitmap), square)) ? &square : nullptr, round ? 0.0f : 0.04f, round);
         DeleteObject(bitmap);
         auto brush = c.CreateSurfaceBrush(surface);
         brush.Stretch(wuc::CompositionStretch::Uniform);
+        if (!cell->icon) cell->icon = c.CreateSpriteVisual();
         cell->icon.Brush(brush);
         if (cell->plated) {
             auto shape = c.CreateRoundedRectangleGeometry();
@@ -942,7 +986,11 @@ private:
         shadow.Color(Argb(0x38000000));
         shadow.Mask(brush);
         cell->icon.Shadow(shadow);
-        if (m_shown && !Searching()) RefreshMinis();
+        for (auto const* clones : {&m_pinClones, &m_folderClones}) {
+            auto it = clones->find(cell);
+            if (it != clones->end() && it->second->icon) CopyIcon(cell, it->second);
+        }
+        if (m_shown && !Searching()) RefreshMinis(cell);
     }
 
     // ---- pins ---------------------------------------------------------------------
@@ -1145,7 +1193,7 @@ private:
             if (id == kPin) {
                 TogglePin(cell);
                 TakeFocus();
-                OutsideClick::Watch(m_hwnd, kCloseMessage);
+                OutsideClick::Watch(m_hwnd, kCloseMessage, keepDockStartClick);
             }
         }, false);
     }
@@ -1249,16 +1297,25 @@ private:
                 return 0;
             case kCatalogMessage: {
                 std::unique_ptr<Catalog> catalog(reinterpret_cast<Catalog*>(lp));
-                OnCatalog(catalog.get());
+                m_initialScanFailed = !catalog;
+                if (catalog) OnCatalog(catalog.get());
+                else if (m_shown) Rescan();
                 return 0;
             }
             case kRescanMessage: {  // a later scan: the apps (and synced Desktop entries) that were not there before
                 std::unique_ptr<Catalog> scan(reinterpret_cast<Catalog*>(lp));
+                if (m_initialScanFailed) {
+                    m_initialScanFailed = false;
+                    OnCatalog(scan.get());
+                    return 0;
+                }
                 bool added = false;
                 auto absorb = [&](std::vector<CatalogItem>& items, std::vector<Cell*>& cells) {
+                    std::unordered_set<std::wstring> known;
+                    known.reserve(cells.size() + items.size());
+                    for (Cell const* cell : cells) known.insert(Lower(cell->item.launch));
                     for (auto& item : items) {
-                        bool known = std::any_of(cells.begin(), cells.end(), [&](Cell* c) { return Lower(c->item.launch) == Lower(item.launch); });
-                        if (!known) { cells.push_back(MakeCell(std::move(item))); added = true; }
+                        if (known.insert(Lower(item.launch)).second) { cells.push_back(MakeCell(std::move(item))); added = true; }
                     }
                 };
                 absorb(scan->first, m_apps);
@@ -1398,6 +1455,11 @@ private:
                 UpdateQueryText();
                 break;
             case WM_TIMER:
+                if (wp == kReleaseCaptureTimer) {
+                    KillTimer(m_hwnd, kReleaseCaptureTimer);
+                    if (!m_shown) m_behind->Clear();
+                    return 0;
+                }
                 if (wp == kFocusTimer) {
                     if (!m_shown || m_menuOpen || GetForegroundWindow() == m_hwnd || --m_focusTries < 0) {
                         KillTimer(m_hwnd, kFocusTimer);
@@ -1455,6 +1517,7 @@ private:
     bool m_focusing = false;
     int m_focusTries = 0;
     ULONGLONG m_shownAt = 0;
+    ULONGLONG m_nativeHandoffUntil = 0;
     std::vector<std::unique_ptr<Cell>> m_cells;
     std::vector<Cell*> m_apps, m_desktop, m_pins, m_pinnedCells, m_scrollCells, m_folderCells;
     std::vector<std::unique_ptr<Folder>> m_folders;
@@ -1466,6 +1529,7 @@ private:
     std::unordered_map<Cell*, Cell*> m_pinClones, m_folderClones;
     winrt::Windows::Foundation::Numerics::float2 m_caretPos{};
     std::wstring m_query;
+    bool m_initialScanFailed = false;
     bool m_shown = false, m_animating = false, m_catalogReady = false, m_queued = false, m_tracking = false, m_caretOn = true, m_composing = false;
     HWND m_previous = nullptr;
     Spring m_scroll{}, m_folderOpen{};

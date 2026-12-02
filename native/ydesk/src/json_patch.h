@@ -57,6 +57,36 @@ inline bool JsonReadProperty(std::string const& json, std::string const& key, st
     raw = json.substr(at, end - at);
     return true;
 }
+inline bool JsonReadRootProperty(std::string const& json, std::string const& key, std::string& raw) {
+    size_t root = json.find('{');
+    if (root == std::string::npos) return false;
+    size_t at = JsonFindKey(json, root, key);
+    if (at == std::string::npos) return false;
+    size_t end = JsonValueEnd(json, at);
+    if (end == std::string::npos) return false;
+    raw = json.substr(at, end - at);
+    return true;
+}
+// Sets top-level <key> on the root JSON object to `rawValue` (already valid JSON text). Adds the key if missing.
+inline bool JsonPatchRootProperty(std::string& json, std::string const& key, std::string const& rawValue) {
+    size_t root = json.find('{');
+    if (root == std::string::npos) return false;
+    size_t rootEnd = 0;
+    size_t at = JsonFindKey(json, root, key, &rootEnd);
+    if (at != std::string::npos) {
+        size_t end = JsonValueEnd(json, at);
+        if (end == std::string::npos) return false;
+        json.replace(at, end - at, rawValue);
+        return true;
+    }
+    if (rootEnd == std::string::npos || rootEnd < root + 2) return false;
+    size_t close = rootEnd - 1;
+    size_t before = close;
+    while (before > root + 1 && (json[before - 1] == ' ' || json[before - 1] == '\n' || json[before - 1] == '\r' || json[before - 1] == '\t')) --before;
+    bool empty = before == root + 1;
+    json.insert(before, std::string(empty ? "" : ",") + "\"" + key + "\":" + rawValue);
+    return true;
+}
 // Sets properties.<key> to `rawValue` (already valid JSON text). Adds the key if it is missing.
 inline bool JsonPatchProperty(std::string& json, std::string const& key, std::string const& rawValue) {
     size_t root = json.find('{');

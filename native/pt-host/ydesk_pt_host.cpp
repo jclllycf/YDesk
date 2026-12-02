@@ -9,7 +9,10 @@
 // Layout of PowertoyModuleIface follows src/modules/interface/powertoy_module_interface.h (v0.102.3101).
 #include <windows.h>
 #include <objbase.h>
+#include <tlhelp32.h>
+#include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -41,7 +44,44 @@ public:
 static constexpr UINT kCommand = WM_APP + 1;
 static void Out(char const* fmt, ...);
 static void Out(char const* fmt, ...) {
+    static SRWLOCK output = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&output);
     va_list args; va_start(args, fmt); vprintf(fmt, args); va_end(args); printf("\n"); fflush(stdout);
+    ReleaseSRWLockExclusive(&output);
+}
+
+// Shortcut Guide's 0.102.3101 overlay can fail fast when its module signals
+// the WinUI shutdown path. The module already force-stops the overlay on
+// timeout. Reap our own overlay first so it never enters the faulty path.
+static void StopOwnedShortcutGuide(std::wstring const& runtime) {
+    constexpr wchar_t relative[] = L"WinUI3Apps\\PowerToys.ShortcutGuide.exe";
+    wchar_t expected[32768]{};
+    auto length = GetFullPathNameW((runtime + relative).c_str(), ARRAYSIZE(expected), expected, nullptr);
+    if (!length || length >= ARRAYSIZE(expected)) return;
+
+    FILETIME observed{};
+    GetSystemTimeAsFileTime(&observed);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W child{sizeof(child)};
+    for (BOOL more = Process32FirstW(snapshot, &child); more; more = Process32NextW(snapshot, &child)) {
+        if (child.th32ParentProcessID != GetCurrentProcessId() ||
+            _wcsicmp(child.szExeFile, L"PowerToys.ShortcutGuide.exe") != 0) continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                                     FALSE, child.th32ProcessID);
+        if (!process) continue;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        wchar_t image[32768]{};
+        DWORD size = ARRAYSIZE(image);
+        if (GetProcessTimes(process, &created, &exited, &kernel, &user) && CompareFileTime(&created, &observed) <= 0 &&
+            QueryFullProcessImageNameW(process, 0, image, &size) && _wcsicmp(image, expected) == 0 &&
+            WaitForSingleObject(process, 0) == WAIT_TIMEOUT && TerminateProcess(process, 0) &&
+            WaitForSingleObject(process, 1500) == WAIT_OBJECT_0) {
+            Out("stopped shortcut-guide overlay %lu", child.th32ProcessID);
+        }
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -64,6 +104,14 @@ int wmain(int argc, wchar_t** argv) {
     if (!create) { Out("error no powertoy_create"); return 4; }
     Iface* toy = create();
     if (!toy) { Out("error powertoy_create returned null"); return 5; }
+    const bool shortcutGuide = !_wcsicmp(argv[2], L"WinUI3Apps\\PowerToys.ShortcutGuideModuleInterface.dll");
+    auto disable = [&] {
+        if (shortcutGuide) StopOwnedShortcutGuide(dir);
+        toy->disable();
+    };
+    // The parent can send enable as soon as it reads ready. Create the receiving queue first.
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     Out("ready key=%ls name=%ls", toy->get_key(), toy->get_name());
     {
         Iface::Hotkey keys[16]{};
@@ -75,22 +123,26 @@ int wmain(int argc, wchar_t** argv) {
     DWORD mainThread = GetCurrentThreadId();
     std::thread reader([mainThread] {
         static char line[65536];
-        while (fgets(line, sizeof(line), stdin)) {
-            std::string* text = new std::string(line);
+        for (;;) {
+            auto text = std::make_unique<std::string>(fgets(line, sizeof(line), stdin) ? line : "quit");
             while (!text->empty() && (text->back() == '\n' || text->back() == '\r')) text->pop_back();
-            PostThreadMessageW(mainThread, kCommand, 0, reinterpret_cast<LPARAM>(text));
-            if (*text == "quit") return;
+            bool quits = *text == "quit";
+            auto* command = text.release();
+            if (!PostThreadMessageW(mainThread, kCommand, 0, reinterpret_cast<LPARAM>(command))) {
+                DWORD error = GetLastError();
+                delete command;
+                Out("error command queue %lu", error);
+            }
+            if (quits) return;
         }
-        PostThreadMessageW(mainThread, kCommand, 0, reinterpret_cast<LPARAM>(new std::string("quit")));  // YDesk went away
     });
     // Exit if YDesk (the parent) dies without saying goodbye is handled by stdin EOF above.
-    MSG msg;
     bool running = true;
     while (running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == kCommand) {
             std::unique_ptr<std::string> cmd(reinterpret_cast<std::string*>(msg.lParam));
             if (*cmd == "enable") { toy->enable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
-            else if (*cmd == "disable") { toy->disable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
+            else if (*cmd == "disable") { disable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
             else if (cmd->rfind("hotkey ", 0) == 0) { bool swallow = toy->on_hotkey(static_cast<size_t>(atoi(cmd->c_str() + 7))); Out("hotkey-done %d", swallow ? 1 : 0); }
             else if (cmd->rfind("config ", 0) == 0) { int n = MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, nullptr, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, w.data(), n); toy->set_config(w.c_str()); Out("config-done"); }
             else if (*cmd == "hotkeyex") { toy->OnHotkeyEx(); Out("hotkey-done 0"); }
@@ -99,7 +151,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
-    if (toy->is_enabled() && !keep) toy->disable();
+    if (toy->is_enabled() && !keep) disable();
     if (!keep) toy->destroy();
     if (reader.joinable()) reader.detach();
     return 0;

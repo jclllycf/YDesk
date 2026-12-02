@@ -40,6 +40,12 @@ public:
     HardwareOsdGlass(HardwareOsdGlass const&) = delete;
     HardwareOsdGlass& operator=(HardwareOsdGlass const&) = delete;
 
+    bool Ready() const {
+        DWORD shell = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &shell);
+        return shell && shell_glass::Value(m_window, shell_glass::kHardwareReady) == shell;
+    }
+
     // Use the same system command as the physical key so the shell opens the
     // same indicator. Return only the steps Windows did not accept.
     int StepVolume(int steps) const {

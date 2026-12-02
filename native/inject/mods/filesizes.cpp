@@ -15,6 +15,7 @@
 #include <propsys.h>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -29,6 +30,7 @@ std::mutex g_mutex; std::condition_variable g_wake;
 std::unordered_map<std::wstring, Entry> g_cache; std::deque<std::wstring> g_queue;
 std::atomic<bool> g_stop{false}; std::thread g_workers[4];
 constexpr ULONGLONG kFresh = 120000, kBudget = 120000;
+constexpr size_t kQueueLimit = 512;
 
 std::wstring DataDir() {
     PWSTR local = nullptr; std::wstring p;
@@ -49,10 +51,10 @@ bool IsNetwork(std::wstring const& p) {
 bool Measure(std::wstring const& path, unsigned long long& total, std::vector<std::pair<std::wstring, unsigned long long>>& inner) {
     if (IsNetwork(path)) return false;
     ULONGLONG start = GetTickCount64();
-    struct Node { int parent; int depth; unsigned long long bytes; };
-    std::vector<Node> nodes; std::vector<std::wstring> names;  // names kept only for depth 1..3
+    struct Node { int parent; int depth; unsigned long long bytes; std::wstring name; };
+    std::vector<Node> nodes;  // Deeper descendants contribute directly to their depth-three ancestor.
     std::vector<std::pair<std::wstring, int>> pending;  // (directory, node index)
-    nodes.push_back({-1, 0, 0}); names.emplace_back(); pending.push_back({path, 0});
+    nodes.push_back({-1, 0, 0, {}}); pending.push_back({path, 0});
     while (!pending.empty()) {
         if (g_stop || GetTickCount64() - start > kBudget) return false;
         auto [dir, index] = std::move(pending.back()); pending.pop_back();
@@ -66,9 +68,11 @@ bool Measure(std::wstring const& path, unsigned long long& total, std::vector<st
                 if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // never follow junctions or symbolic links
                 std::wstring child = dir + L"\\" + data.cFileName;
-                int at = static_cast<int>(nodes.size());
-                nodes.push_back({index, depth + 1, 0});
-                names.push_back(depth + 1 <= 3 ? child : std::wstring());
+                int at = index;
+                if (depth < 3) {
+                    at = static_cast<int>(nodes.size());
+                    nodes.push_back({index, depth + 1, 0, child});
+                }
                 pending.push_back({std::move(child), at});
             } else nodes[index].bytes += (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
             if (g_stop) { FindClose(find); return false; }
@@ -77,13 +81,18 @@ bool Measure(std::wstring const& path, unsigned long long& total, std::vector<st
     }
     for (size_t i = nodes.size(); i-- > 1;) nodes[nodes[i].parent].bytes += nodes[i].bytes;  // children always come after their parent
     total = nodes[0].bytes;
-    for (size_t i = 1; i < nodes.size(); ++i) if (!names[i].empty()) inner.emplace_back(std::move(names[i]), nodes[i].bytes);
+    for (size_t i = 1; i < nodes.size(); ++i) inner.emplace_back(std::move(nodes[i].name), nodes[i].bytes);
     return true;
 }
 
 // Sizes survive Explorer restarts: known totals are kept in inject\filesizes-cache.txt ("bytes<TAB>path" lines) and shown
 // at once next time (then measured again in the background).
-std::atomic<bool> g_dirty{false}; std::thread g_saver;
+std::atomic<bool> g_dirty{false}; std::thread g_saver, g_guardTimer;
+std::condition_variable g_shutdown;
+bool StoppedWithin(std::chrono::seconds interval) {
+    std::unique_lock lock(g_mutex);
+    return g_shutdown.wait_for(lock, interval, [] { return g_stop.load(); });
+}
 std::wstring CacheFile() { return DataDir() + L"\\filesizes-cache.txt"; }
 void LoadCache() {
     HANDLE file = CreateFileW(CacheFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -201,27 +210,38 @@ void HookSizeFormat() {
     d->Release();
 }
 
+bool ReadOrQueueSize(std::wstring path, ULONGLONG now, PROPVARIANT& value) {
+    auto key = Lower(path);
+    std::lock_guard lock(g_mutex);
+    auto it = g_cache.find(key);
+    if (it != g_cache.end()) {
+        auto const& cached = it->second;
+        if (cached.state == 1) {
+            value.vt = VT_UI8;
+            value.uhVal.QuadPart = cached.size;
+        }
+        if (cached.state == 0 || now - cached.at <= kFresh) return false;
+    }
+    // Keep a rejected request eligible to retry when a worker frees a slot.
+    if (g_queue.size() >= kQueueLimit) return false;
+    g_queue.push_back(std::move(path));
+    if (it == g_cache.end()) {
+        try { g_cache.emplace(std::move(key), Entry{0, 0, now}); }
+        catch (...) { g_queue.pop_back(); throw; }
+    } else {
+        auto& cached = it->second;
+        if (cached.state == 2) cached.state = 0;
+        cached.at = now;
+    }
+    return true;
+}
+
 HRESULT WINAPI HookGetSize(void* folder, ITEMID_CHILD const* child, void const* idFolder, PROPVARIANT* value) {
     HRESULT hr = g_getSize(folder, child, idFolder, value);
     if (hr != S_OK || !value || value->vt != VT_EMPTY || g_stop) return hr;  // files (and anything already answered) stay as Windows has them
     try {
         std::wstring path;
-        if (!FolderPath(folder, child, path)) return hr;
-        std::wstring key = Lower(path);
-        ULONGLONG now = GetTickCount64();
-        bool queue = false;
-        {
-            std::lock_guard lock(g_mutex);
-            auto it = g_cache.find(key);
-            if (it == g_cache.end()) { g_cache[key] = Entry{0, 0, now}; queue = true; }
-            else {
-                Entry& e = it->second;
-                if (e.state == 1) { value->vt = VT_UI8; value->uhVal.QuadPart = e.size; if (now - e.at > kFresh) { e.at = now; queue = true; } }  // old number now, a fresh one soon
-                else if (e.state == 2 && now - e.at > kFresh) { e = Entry{0, 0, now}; queue = true; }
-            }
-            if (queue && g_queue.size() < 512) g_queue.push_back(path); else queue = false;
-        }
-        if (queue) g_wake.notify_one();
+        if (FolderPath(folder, child, path) && ReadOrQueueSize(std::move(path), GetTickCount64(), *value)) g_wake.notify_one();
     } catch (...) {}
     return hr;
 }
@@ -245,20 +265,23 @@ bool Init() {
     LoadCache();
     g_stop = false;
     for (auto& t : g_workers) t = std::thread(Worker);
-    g_saver = std::thread([] { while (!g_stop) { for (int i = 0; i < 200 && !g_stop; ++i) Sleep(100); if (!g_stop && g_dirty.exchange(false)) SaveCache(); } });  // saved every 20 s when something changed
-    std::thread([guard] {  // alive for 30 s: this start counts as good
-        for (int i = 0; i < 300 && !g_stop; ++i) Sleep(100);
-        if (!g_stop) WritePrivateProfileStringW(L"guard", L"starts", L"0", guard.c_str());
-    }).detach();
+    g_saver = std::thread([] {
+        while (!StoppedWithin(std::chrono::seconds(20))) if (g_dirty.exchange(false)) SaveCache();
+    });
+    g_guardTimer = std::thread([guard] {
+        if (!StoppedWithin(std::chrono::seconds(30))) WritePrivateProfileStringW(L"guard", L"starts", L"0", guard.c_str());
+    });
     return true;
 }
 
 void Shutdown() {
-    g_stop = true; g_wake.notify_all();
+    { std::lock_guard lock(g_mutex); g_stop = true; }
+    g_shutdown.notify_all();
+    g_wake.notify_all();
     if (g_saver.joinable()) g_saver.join();
-    if (g_dirty.exchange(false)) SaveCache();
+    if (g_guardTimer.joinable()) g_guardTimer.join();
     for (auto& t : g_workers) if (t.joinable()) t.join();
-    Sleep(150);  // the 30 s timer thread sees g_stop and ends
+    if (g_dirty.exchange(false)) SaveCache();
 }
 }  // namespace
 

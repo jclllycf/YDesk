@@ -89,6 +89,45 @@ inline std::wstring SettingsPath() {
     return path;
 }
 
+// [text] color=white (default) | black: the words and symbols of every YDesk surface (Settings > Appearance).
+inline bool BlackInk() {
+    static thread_local int cached = -1;
+    static thread_local ULONGLONG readAt = 0;
+    ULONGLONG now = GetTickCount64();
+    if (cached < 0 || now - readAt > 400) {
+        wchar_t value[16]{};
+        GetPrivateProfileStringW(L"text", L"color", L"white", value, 16, SettingsPath().c_str());
+        cached = !wcscmp(value, L"black");
+        readAt = now;
+    }
+    return cached == 1;
+}
+
+inline bool ReadToolLanguageChinese() {
+    wchar_t language[32]{};
+    GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, ARRAYSIZE(language), SettingsPath().c_str());
+    return _wcsnicmp(language, L"zh", 2) == 0;
+}
+
+// All labels in one render share a language. Outside a render the current setting is read on demand.
+class ToolTextLanguageScope {
+public:
+    ToolTextLanguageScope() : m_previous(s_language) {
+        if (s_language < 0) s_language = ReadToolLanguageChinese();
+    }
+    ~ToolTextLanguageScope() { s_language = m_previous; }
+    ToolTextLanguageScope(ToolTextLanguageScope const&) = delete;
+    ToolTextLanguageScope& operator=(ToolTextLanguageScope const&) = delete;
+    static bool Chinese() { return s_language < 0 ? ReadToolLanguageChinese() : s_language != 0; }
+private:
+    inline static thread_local int s_language = -1;
+    int m_previous;
+};
+
+inline wchar_t const* ToolText(wchar_t const* en, wchar_t const* zh) {
+    return ToolTextLanguageScope::Chinese() ? zh : en;
+}
+
 // Whether YDesk's Start replaces Windows Start ([start] own=1, the default).
 inline bool OwnStartEnabled() { return GetPrivateProfileIntW(L"start", L"own", 1, SettingsPath().c_str()) != 0; }
 
@@ -141,7 +180,8 @@ inline UiStrings const& Ui() {
 struct LauncherStrings {
     wchar_t const *desktopApps, *installedApps, *newFolder, *renameFolder, *dissolveFolder,
         *moveOut, *moveInto, *moveEarlier, *moveLater, *renameHint, *saveFailed, *pin, *unpin, *files, *edit, *done, *editHint,
-        *sizeShape, *square, *wide, *tall, *large, *sortApps, *nameAscending, *nameDescending, *newest, *oldest, *iconPlates;
+        *sizeShape, *square, *wide, *tall, *large, *sortApps, *nameAscending, *nameDescending, *newest, *oldest, *iconPlates,
+        *runAsAdmin, *openLocation, *editLayout;
 };
 inline LauncherStrings const& LauncherText() {
     static LauncherStrings en{L"Desktop", L"All Apps", L"New collection", L"Rename collection", L"Dissolve collection",
@@ -149,13 +189,15 @@ inline LauncherStrings const& LauncherText() {
         L"Could not save this layout. Please try again.", L"Pin to Dock", L"Unpin from Dock", L"Files", L"Edit", L"Done",
         L"Shift-click to select apps. Drag to move them together.",
         L"Size & shape", L"Square · 1 × 1", L"Wide · 2 × 1", L"Tall · 1 × 2", L"Large · 2 × 2",
-        L"Sort", L"Name A–Z", L"Name Z–A", L"Date added · newest", L"Date added · oldest", L"Dock-style icon frames"};
+        L"Sort", L"Name A–Z", L"Name Z–A", L"Date added · newest", L"Date added · oldest", L"Dock-style icon frames",
+        L"Run as administrator", L"Show in folder", L"Edit layout"};
     static LauncherStrings zh{L"桌面应用", L"全部软件", L"新建收纳盒", L"重命名收纳盒", L"解散收纳盒",
         L"移出到启动台", L"移入收纳盒", L"向前移动", L"向后移动", L"收纳盒名称（回车保存，Esc 取消）",
         L"布局保存失败，请重试。", L"固定到程序坞", L"从程序坞取消固定", L"Files", L"编辑", L"完成",
         L"按住 Shift 点击可多选应用，拖动可一起移动。",
         L"大小与形状", L"方形 · 1 × 1", L"横向 · 2 × 1", L"纵向 · 1 × 2", L"大方形 · 2 × 2",
-        L"排序", L"名称升序", L"名称降序", L"添加时间 · 最新优先", L"添加时间 · 最早优先", L"Dock 样式图标外框"};
+        L"排序", L"名称升序", L"名称降序", L"添加时间 · 最新优先", L"添加时间 · 最早优先", L"Dock 样式图标外框",
+        L"以管理员身份运行", L"打开所在位置", L"编辑布局"};
     wchar_t language[32]{};
     GetPrivateProfileStringW(L"ui", L"language", L"en-US", language, 32, SettingsPath().c_str());
     return !_wcsicmp(language, L"zh-CN") ? zh : en;

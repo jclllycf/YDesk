@@ -13,6 +13,13 @@ public:
         constexpr int edge = 32;
         auto wall = wallpaper.Bitmap();
         if (!wall || IsRectEmpty(&band)) return {};
+        auto frame = wallpaper.Frames();
+        auto origin = wallpaper.Origin();
+        // A repeated wallpaper-only read can skip the GPU readback altogether.
+        if (!behind && m_wallpaperSample.value.valid && m_wallpaperSample.source == &wallpaper &&
+            m_wallpaperSample.bitmap == wall && m_wallpaperSample.frame == frame &&
+            m_wallpaperSample.origin.x == origin.x && m_wallpaperSample.origin.y == origin.y &&
+            EqualRect(&m_wallpaperSample.band, &band)) return m_wallpaperSample.value;
         if (!m_dc && FAILED(gpu.D2DDevice()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, m_dc.put()))) return {};
         auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
         if (!m_target) {
@@ -29,7 +36,6 @@ public:
         m_dc->Clear(D2D1::ColorF(0.10f, 0.10f, 0.11f));
         m_dc->SetTransform(D2D1::Matrix3x2F::Translation(-static_cast<float>(band.left), -static_cast<float>(band.top)) *
             D2D1::Matrix3x2F::Scale(static_cast<float>(edge) / (band.right - band.left), static_cast<float>(edge) / (band.bottom - band.top)));
-        auto origin = wallpaper.Origin();
         auto size = wall->GetPixelSize();
         m_dc->DrawBitmap(wall, D2D1::RectF(static_cast<float>(origin.x), static_cast<float>(origin.y),
             static_cast<float>(origin.x) + size.width, static_cast<float>(origin.y) + size.height), 1, D2D1_INTERPOLATION_MODE_LINEAR, nullptr);
@@ -40,10 +46,20 @@ public:
         D2D1_MAPPED_RECT mapped{};
         if (FAILED(m_cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return {};
         struct Unmap { ID2D1Bitmap1* bitmap; ~Unmap() { bitmap->Unmap(); } } unmap{m_cpu.get()};
-        return AnalyzeBackdrop(mapped.bits, mapped.pitch, edge);
+        auto result = AnalyzeBackdrop(mapped.bits, mapped.pitch, edge);
+        if (!behind && result.valid) m_wallpaperSample = {&wallpaper, wall, frame, origin, band, result};
+        return result;
     }
 
 private:
+    struct WallpaperSample {
+        WallpaperSource const* source = nullptr;
+        ID2D1Bitmap1 const* bitmap = nullptr;
+        UINT64 frame = 0;
+        POINT origin{};
+        RECT band{};
+        Backdrop value{};
+    } m_wallpaperSample;
     winrt::com_ptr<ID2D1DeviceContext> m_dc;
     winrt::com_ptr<ID2D1Bitmap1> m_target, m_cpu;
 };

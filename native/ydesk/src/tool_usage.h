@@ -2,6 +2,8 @@
 // Shortcuts are the originals' defaults; the ones that can be changed are changed on the tool's page.
 #pragma once
 #include <cwchar>
+#include <string>
+#include <utility>
 
 namespace ydesk {
 
@@ -70,6 +72,21 @@ inline constexpr ToolUsage kToolUsage[] = {
 inline ToolUsage const* FindToolUsage(wchar_t const* id) {
     for (auto const& u : kToolUsage) if (!wcscmp(u.id, id)) return &u;
     return nullptr;
+}
+
+// A trigger in Chinese: the words translated, the key names (Ctrl, Win+Shift+C...) as they are.
+inline std::wstring ChordZh(std::wstring chord) {
+    static constexpr std::pair<wchar_t const*, wchar_t const*> kWords[] = {  // (longer phrases first)
+        {L"Hold a letter + Space / arrows", L"按住字母 + 空格 / 方向键"}, {L"Shift while dragging", L"拖动时按住 Shift"},
+        {L"Space in Explorer", L"资源管理器中按空格"}, {L"Hold Alt and drag", L"按住 Alt 拖动"}, {L"Ctrl twice", L"连按两次 Ctrl"},
+        {L"Command Palette / Start", L"命令面板 / 开始菜单"}, {L"Right-click a .reg file", L"右键 .reg 文件"},
+        {L"Right-click a file", L"右键文件"}, {L"Right-click pictures", L"右键图片"}, {L"Right-click files", L"右键文件"},
+        {L"Right-click > New", L"右键 > 新建"}, {L"Right-click", L"右键"}, {L"Drag a window", L"拖动窗口"},
+        {L"Browse For Folder dialogs", L"“浏览文件夹”对话框"}, {L"Explorer, Details view", L"资源管理器“详细信息”视图"}, {L"Automatic", L"自动"},
+    };
+    for (auto const& [en, zh] : kWords)
+        for (size_t at; (at = chord.find(en)) != std::wstring::npos;) chord.replace(at, wcslen(en), zh);
+    return chord;
 }
 
 }  // namespace ydesk

@@ -181,8 +181,22 @@ inline ProviderInfo ReadProviders() {
         if (Process32FirstW(snap, &e)) do {
             std::wstring n = e.szExeFile;
             if (n.rfind(L"PowerToys", 0) == 0) {
-                info.ptProcesses++;
-                if (n == L"PowerToys.exe") info.ptRunner = true;
+                bool ownShim = false;
+                if (n == L"PowerToys.exe") {
+                    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID)) {
+                        wchar_t img[MAX_PATH * 2]{}; DWORD sz = ARRAYSIZE(img);
+                        if (QueryFullProcessImageNameW(p, 0, img, &sz)) {
+                            std::wstring lower = img;
+                            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+                            if (lower.find(L"\\ydesk\\modules\\") != std::wstring::npos) ownShim = true;
+                        }
+                        CloseHandle(p);
+                    }
+                }
+                if (!ownShim) {
+                    info.ptProcesses++;
+                    if (n == L"PowerToys.exe") info.ptRunner = true;
+                }
             }
         } while (Process32NextW(snap, &e));
         CloseHandle(snap);

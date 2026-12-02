@@ -66,6 +66,21 @@ int wmain() {
     assert(native.guard == nativeGuard);
     puts("PASS dedicated hidden thread answers compact/native packets without overwriting their tails");
 
+    // Settings owns its geometry but still uses the Dock's animation target.
+    wc.lpszClassName = kSettingsWindowClass;
+    assert(RegisterClassW(&wc));
+    HWND settings = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 600, 400, nullptr, nullptr, instance, nullptr);
+    assert(settings && SetWindowRgn(settings, CreateRoundRectRgn(0, 0, 600, 400, 24, 24), FALSE));
+    assert(SetWindowRgn(unmatched, CreateRoundRectRgn(0, 0, 100, 100, 12, 12), FALSE));
+    assert(router.Publish({{settings, pid, anchor}, {unmatched, pid, anchor}}));
+    Native settingsPacket(settings), shapedPacket(unmatched);
+    auto untouched = shapedPacket.rect;
+    assert(Send(router, shellMessage, &settingsPacket) == TRUE && Same(settingsPacket.rect, anchor));
+    assert(Send(router, shellMessage, &shapedPacket) == 0 && Same(shapedPacket.rect, untouched));
+    DestroyWindow(settings);
+    assert(router.Publish({{source, pid, anchor}}));
+    puts("PASS Settings uses its Dock animation target; unrelated custom regions keep their own routing");
+
     Compact ownedPacket(owned);
     assert(Send(router, shellMessage, &ownedPacket) == TRUE && Same(ReadCompact(ownedPacket), anchor));
     Compact noMatch(unmatched); const auto noMatchBefore = noMatch.rect;

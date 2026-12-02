@@ -31,6 +31,7 @@ int wmain() {
         puts("PASS own-window foreground switch");
     } else puts("NOTE foreground switch skipped: another application owns focus");
     ShowWindow(a, SW_MINIMIZE); Pump();
+    assert(!ydesk::IsActivationForeground(a, a));
     // Avoid the production fullscreen-switch branch in an uncontrolled desktop.
     ShowWindowAsync(a, SW_RESTORE); Pump();
     assert(!IsIconic(a));
@@ -40,11 +41,17 @@ int wmain() {
     SetActiveWindow(popup); Pump();
     assert(ydesk::ActivationWindow(a) == popup);
     assert(ydesk::AppActivationTarget(app) == popup);
+    assert(ydesk::IsActivationForeground(a, popup));
+    assert(ydesk::IsActivationForeground(popup, a));
+    assert(!ydesk::IsActivationForeground(a, b));
     DestroyWindow(popup); EnableWindow(a, TRUE);
     app.windows = {a, b}; DestroyWindow(a);
     assert(ydesk::AppActivationTarget(app) == b);
-    DestroyWindow(b);
+    ydesk::CloseApp(app);
+    assert(IsWindow(b)); // WM_CLOSE goes through the application's own message queue.
+    Pump();
+    assert(!IsWindow(b));
     assert(ydesk::AppActivationTarget(app) == nullptr);
     assert(!ydesk::BringToFront(nullptr));
-    puts("PASS modal target, minimized restore, closed-window filtering, stale-handle rejection");
+    puts("PASS modal target, minimized restore, normal close through WM_CLOSE, stale-handle rejection");
 }

@@ -49,9 +49,7 @@ inline LiquidStyle ReadablePanelStyle(float radius) {
 //  - "jelly_volumetric" (果冻玻璃 · 立体): the former readable panel glass (ReadablePanelStyle).
 // Read at each call, so a surface made after the change takes the new material.
 inline bool VolumetricJelly() {
-    wchar_t value[32]{};
-    GetPrivateProfileStringW(L"glass", L"material", L"jelly_clear", value, 32, SettingsPath().c_str());
-    return !wcscmp(value, L"jelly_volumetric");
+    return YDeskMaterial() != L"jelly_clear";  // 氤氲, 朦胧 and 光学 all start from the panel glass
 }
 
 inline LiquidStyle ClearPanelStyle(float radius) {
@@ -87,7 +85,7 @@ struct LauncherMaterial {
         GlassStyle s;
         s.blur = glass ? 12.0f : 0.0f;
         s.saturation = 1.08f;
-        s.tint = glass ? 0x500B101A : 0xFF151B25;
+        s.tint = BlackInk() ? (glass ? 0x90F2F4F8 : 0xFFE9EDF3) : glass ? 0x500B101A : 0xFF151B25;
         s.radius = 0;
         s.rimTop = s.rimSide = s.rimBottom = s.sheenTop = 0;
         s.shadowOpacity = 0;
@@ -106,6 +104,10 @@ struct LauncherMaterial {
     static constexpr unsigned tileHoverTint = 0x2C0B101A;
     static constexpr unsigned panelTint = 0x500B101A;
     static constexpr unsigned fallback = 0xFF202936;
+    // Apps itself: its glass lies on the softened picture and shows as a little more light, never as a grey or blue plate.
+    static unsigned AppsTile() { return BlackInk() ? 0x38FFFFFF : 0x16FFFFFF; }
+    static unsigned AppsTileHover() { return BlackInk() ? 0x58FFFFFF : 0x2CFFFFFF; }
+    static unsigned AppsPanel() { return BlackInk() ? 0x40FFFFFF : 0x1AFFFFFF; }
 };
 
 // The two accepted materials, shared by every YDesk surface: the Dock's own
@@ -115,7 +117,7 @@ enum class Material { Dock, Folder };
 
 inline LiquidStyle SurfaceStyle(Material m, float radius) {
     // Both follow YDesk's material: 清澈 is the Dock's own clear jelly, 立体 the panel glass.
-    LiquidStyle s = m == Material::Folder ? LauncherMaterial::Lens(radius) : VolumetricJelly() ? ReadablePanelStyle(radius) : LiquidStyle{};
+    LiquidStyle s = m == Material::Folder ? LauncherMaterial::Lens(radius) : PanelStyle(radius);
     s.radius = radius;
     return s;
 }
@@ -211,25 +213,37 @@ private:
 // A bounded local surface rather than one full-monitor texture per folder.
 class LauncherLens {
 public:
-    LauncherLens(Gpu const& gpu, WallpaperSource const& wallpaper, float radius, float dpi)
-        : m_lens(gpu, wallpaper, nullptr, LauncherMaterial::Lens(radius), dpi) {
+    // material: null, the user's (Settings); else its own, whatever Settings says.
+    LauncherLens(Gpu const& gpu, WallpaperSource const& wallpaper, float radius, float dpi, wchar_t const* material = nullptr)
+        : m_material(material), m_scope(std::make_unique<MaterialScope>(material)),
+          m_lens(gpu, wallpaper, nullptr, LauncherMaterial::Lens(radius), dpi), m_margin(std::ceil(20 * dpi)) {
+        m_scope = nullptr;
         m_root = gpu.Compositor().CreateContainerVisual();
         m_root.Children().InsertAtTop(m_lens.Visual());
     }
     wuc::ContainerVisual Visual() const { return m_root; }
     void SetTone(float lo, float hi, float shadow, float depth) {
+        MaterialScope scope(m_material);
         m_lens.SetAdaptive(lo, hi, shadow);
         m_lens.SetDepth(depth);
     }
     void Layout(float x, float y, float w, float h, POINT origin, float scale, float screenX, float screenY) {
-        m_root.Offset({x, y, 0});
-        m_root.Size({w, h});
-        m_lens.Layout(0, 0, w, h, origin, w, scale, screenX, screenY);
+        MaterialScope scope(m_material);
+        // Room at both sides for the shadow (it was cut off straight there).
+        m_root.Offset({x - m_margin, y, 0});
+        m_root.Size({w + 2 * m_margin, h});
+        m_lens.Layout(m_margin, 0, w, h, origin, w + 2 * m_margin, scale, screenX, screenY);
     }
-    void Redraw() { m_lens.Redraw(); }
+    void Redraw() {
+        MaterialScope scope(m_material);
+        m_lens.Redraw();
+    }
 private:
+    wchar_t const* m_material;
+    std::unique_ptr<MaterialScope> m_scope;  // only while the lens is made
     wuc::ContainerVisual m_root{nullptr};
     LiquidGlass m_lens;
+    float m_margin;
 };
 
 }  // namespace ydesk

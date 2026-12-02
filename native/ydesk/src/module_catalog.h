@@ -5,7 +5,7 @@
 #include <string>
 
 namespace ydesk {
-struct CatalogSlot { wchar_t const* slot; wchar_t const* en; wchar_t const* zh; };
+struct CatalogSlot { wchar_t const* slot; wchar_t const* en; wchar_t const* zh; wchar_t const* defaultChord = L""; };
 struct CatalogModule {
     wchar_t const* id;
     wchar_t const* dll;      // relative to Modules\PowerToys
@@ -20,20 +20,22 @@ struct CatalogModule {
 inline constexpr CatalogModule kCatalog[] = {
     {L"fancyzones", L"PowerToys.FancyZonesModuleInterface.dll", L"FancyZones (layouts)", L"FancyZones 布局", L"Windows & layout", L"窗口和布局",
      L"The PowerToys window layouts: hold Shift while dragging a window to drop it into a zone of the active layout; the shortcut opens the layout editor. Runs the original module.", L"PowerToys 窗口布局：拖动窗口时按住 Shift，把窗口放入当前布局的分区；快捷键打开布局编辑器。运行原版模块。",
-     {{L"0", L"Open the layout editor", L"打开布局编辑器"}, {}, {}, {}}},
+     {{L"0", L"Open the layout editor", L"打开布局编辑器", L"Win+Shift+`"}, {}, {}, {}}},
     {L"alwaysontop", L"PowerToys.AlwaysOnTopModuleInterface.dll", L"Always On Top", L"置顶窗口", L"Windows & layout", L"窗口和布局",
      L"Pin any window above others with a shortcut. Runs the original module.", L"用快捷键将任意窗口置于最前。运行原版模块。",
-     {{L"0", L"Pin / unpin window", L"置顶 / 取消置顶"}, {L"1", L"Increase opacity", L"增加不透明度"}, {L"2", L"Decrease opacity", L"降低不透明度"}, {}}},
+     {{L"0", L"Pin / unpin window", L"置顶 / 取消置顶", L"Win+Ctrl+T"}, {L"1", L"Increase opacity", L"增加不透明度", L"Win+Ctrl+Plus"},
+      {L"2", L"Decrease opacity", L"降低不透明度", L"Win+Ctrl+Minus"}, {}}},
     {L"cropandlock", L"PowerToys.CropAndLockModuleInterface.dll", L"Crop And Lock", L"窗口裁剪器", L"Windows & layout", L"窗口和布局",
      L"Crop a window into a smaller live window or a thumbnail.", L"将窗口裁剪为更小的实时窗口或缩略图。",
-     {{L"0", L"Reparent", L"重新设置父窗口"}, {L"1", L"Thumbnail", L"缩略图"}, {L"2", L"Screenshot", L"截图"}, {}}},
+     {{L"0", L"Reparent", L"重新设置父窗口", L"Win+Ctrl+Shift+R"}, {L"1", L"Thumbnail", L"缩略图", L"Win+Ctrl+Shift+T"},
+      {L"2", L"Screenshot", L"截图", L"Win+Ctrl+Shift+S"}, {}}},
     {L"grabandmove", L"PowerToys.GrabAndMoveModuleInterface.dll", L"Grab And Move", L"抓取并移动", L"Windows & layout", L"窗口和布局",
      L"Move and resize windows by dragging anywhere inside them with the modifier held. No shortcut: it is a mouse feature of the original module.", L"按住修饰键在窗口任意位置拖动即可移动和调整窗口。原版模块为鼠标功能，无快捷键。", {}},
     {L"findmymouse", L"PowerToys.FindMyMouse.dll", L"Find My Mouse", L"查找我的鼠标", L"Input & output", L"输入和输出",
      L"Highlights the pointer when you press Ctrl twice (original activation).", L"连按两次 Ctrl 时突出显示鼠标指针（原版触发方式）。", {}},
     {L"mousehighlighter", L"PowerToys.MouseHighlighter.dll", L"Mouse Highlighter", L"鼠标荧光笔", L"Input & output", L"输入和输出",
      L"Highlights mouse clicks.", L"突出显示鼠标单击。",
-     {{L"ex", L"Toggle highlighter", L"开启 / 关闭荧光笔"}, {}, {}, {}}},
+     {{L"ex", L"Toggle highlighter", L"开启 / 关闭荧光笔", L"Win+Shift+H"}, {}, {}, {}}},
     {L"quickaccent", L"PowerToys.PowerAccentModuleInterface.dll", L"Quick Accent", L"快速重音", L"Input & output", L"输入和输出",
      L"Hold a letter and press the activation key to pick an accented character. Keyboard behavior is the original module's.", L"按住字母并按激活键选择带重音的字符，行为与原版模块一致。", {}},
     {L"textextractor", L"PowerToys.PowerOCRModuleInterface.dll", L"Text Extractor", L"文本提取器", L"System tools", L"系统工具",
@@ -56,4 +58,20 @@ inline constexpr CatalogModule kCatalog[] = {
      L"Preview and edit .reg files. The original module has no shortcut.", L"预览和编辑 .reg 文件。原版模块没有快捷键。", {}, false, L"", L"Local\\RegistryPreviewEvent-4C559468-F75A-4E7F-BC4F-9C9688316687"},
 };
 inline CatalogModule const* FindCatalog(std::wstring const& id) { for (auto const& m : kCatalog) if (id == m.id) return &m; return nullptr; }
+inline std::wstring CatalogShortcutDefault(CatalogModule const& module, std::wstring const& slot) {
+    if (!module.lazy) {
+        for (auto const& entry : module.slots) if (entry.slot && slot == entry.slot) return entry.defaultChord;
+        return {};
+    }
+    std::wstring list = module.lazyDefaults;
+    for (size_t at = 0; at < list.size();) {
+        size_t end = list.find(L';', at);
+        if (end == std::wstring::npos) end = list.size();
+        auto entry = list.substr(at, end - at);
+        size_t equals = entry.find(L'=');
+        if (equals != std::wstring::npos && entry.substr(0, equals) == slot) return entry.substr(equals + 1);
+        at = end + 1;
+    }
+    return {};
+}
 } // namespace ydesk

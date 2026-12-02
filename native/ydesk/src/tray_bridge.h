@@ -23,15 +23,18 @@
 #include "strings.h"
 
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ydesk {
@@ -84,10 +87,16 @@ struct TrayIcon {
     UINT uid = 0, callback = 0, version = 0;
     GUID guid{};
     bool hasGuid = false, hidden = false;
-    HICON icon = nullptr;  // YDesk's own copy
+    std::shared_ptr<std::remove_pointer_t<HICON>> picture;  // kept alive by bridge and UI snapshots
     std::wstring tip;
+    std::wstring executable;
     UINT64 serial = 0;  // order of arrival (the bar keeps it)
     bool Same(TrayIcon const& o) const { return hasGuid && o.hasGuid ? IsEqualGUID(guid, o.guid) : hwnd == o.hwnd && uid == o.uid; }
+    HICON Icon() const { return picture.get(); }
+    void CopyPicture(HICON source) {
+        if (HICON copy = source ? CopyIcon(source) : nullptr) picture.reset(copy, DestroyIcon);
+        else picture.reset();
+    }
 };
 
 // Legacy shell volume/power entries are already represented by the status bar.
@@ -107,35 +116,38 @@ public:
         m_thread = std::thread([this] { Run(); });
     }
     ~TrayBridge() {
-        if (m_hwnd) PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+        m_stopping = true;
+        if (HWND window = m_hwnd.load()) PostMessageW(window, WM_CLOSE, 0, 0);
         if (m_thread.joinable()) m_thread.join();
-        std::lock_guard lock(m_mutex);
-        for (auto& i : m_icons)
-            if (i.icon) DestroyIcon(i.icon);
     }
 
-    // The icons to show (copies of the pictures stay owned by the bridge; use them on the UI thread only now).
-    std::vector<TrayIcon> Icons() const {
+    // Each snapshot keeps the pictures valid while icons are updated or removed on the bridge thread.
+    std::vector<TrayIcon> Icons(bool includeHidden = false) const {
         std::lock_guard lock(m_mutex);
         std::vector<TrayIcon> shown;
         for (auto const& i : m_icons)
-            if (!i.hidden && i.icon && IsWindow(i.hwnd)) shown.push_back(i);
+            if ((includeHidden || !i.hidden) && i.Icon() && IsWindow(i.hwnd)) shown.push_back(i);
         return shown;
     }
 
-    void RefreshRegistration() const {
-        if (HWND window = m_hwnd.load()) PostMessageW(window, kRefreshRegistration, 0, 0);
+    void RefreshRegistration(std::vector<std::wstring> programs, bool broadcast) {
+        if (HWND window = m_hwnd.load()) {
+            std::lock_guard lock(m_mutex);
+            m_recoveryPrograms = std::move(programs);
+            PostMessageW(window, kRefreshRegistration, broadcast, 0);
+        }
     }
 
     // Where each icon is in the bar (screen px), for apps asking; `fallback` for the rest.
     void SetPlaces(std::vector<std::pair<TrayIcon, RECT>> places, RECT fallback) {
+        for (auto& entry : places) entry.first.picture.reset();  // placement queries only need the identity
         std::lock_guard lock(m_mutex);
         m_places = std::move(places);
         m_fallback = fallback;
     }
 
     // A click on an icon, as Explorer would send it: the app opens its own menu or window.
-    static void Click(TrayIcon const& icon, bool right, bool twice, POINT at) {
+    static void Click(TrayIcon const& icon, bool right, bool twice, POINT at, bool contextMessage = false) {
         if (!IsWindow(icon.hwnd) || !icon.callback) return;
         DWORD pid = 0;
         GetWindowThreadProcessId(icon.hwnd, &pid);
@@ -145,9 +157,11 @@ public:
             else SendNotifyMessageW(icon.hwnd, icon.callback, icon.uid, mouse);
         };
         if (right) {
-            send(WM_RBUTTONDOWN);
-            send(WM_RBUTTONUP);
-            if (icon.version >= 4) send(WM_CONTEXTMENU);
+            if (contextMessage) send(WM_CONTEXTMENU);
+            else {
+                send(WM_RBUTTONDOWN);
+                send(WM_RBUTTONUP);
+            }
         } else if (twice) {
             send(WM_LBUTTONDBLCLK);
             send(WM_LBUTTONUP);
@@ -170,13 +184,21 @@ private:
         RegisterClassExW(&wc);
         RECT r{};
         if (HWND real = ExplorerTaskbar()) GetWindowRect(real, &r);  // the same place, for apps that look
-        m_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr,
-                                 nullptr, wc.hInstance, this);
-        if (!m_hwnd) {
+        HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr,
+                                      nullptr, wc.hInstance, this);
+        if (!window) {
             Log(L"Tray bridge: could not create its window (%lu)", GetLastError());
             return;
         }
-        SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        m_hwnd = window;
+        // Publish the window before checking the stop flag. A stop before
+        // publication is handled here, and a later stop posts WM_CLOSE.
+        if (m_stopping) {
+            DestroyWindow(window);
+            m_hwnd = nullptr;
+            return;
+        }
         KeepFirst();
         m_created = RegisterWindowMessageW(L"TaskbarCreated");
         ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);  // (elevated apps' icons reach Explorer through us)
@@ -192,6 +214,49 @@ private:
     void Rebroadcast() {
         m_ownBroadcastAt = GetTickCount64();
         PostMessageW(HWND_BROADCAST, m_created, 0, 0);
+    }
+
+    void RecoverRegistration(bool broadcast) {
+        std::vector<std::wstring> programs;
+        {
+            std::lock_guard lock(m_mutex);
+            programs.swap(m_recoveryPrograms);
+        }
+        KeepFirst();
+        if (broadcast) Rebroadcast();
+        if (programs.empty() || !m_created) return;
+
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
+            if (!broadcast) Rebroadcast();
+            return;
+        }
+        struct Recipients {
+            UINT message;
+            std::vector<DWORD> pids;
+            void Notify(HWND window) const {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(window, &pid);
+                if (std::find(pids.begin(), pids.end(), pid) != pids.end()) PostMessageW(window, message, 0, 0);
+            }
+        } recipients{m_created};
+        PROCESSENTRY32W entry{sizeof(entry)};
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (std::any_of(programs.begin(), programs.end(), [&](auto const& name) {
+                    return _wcsicmp(name.c_str(), entry.szExeFile) == 0;
+                })) recipients.pids.push_back(entry.th32ProcessID);
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        if (recipients.pids.empty()) return;
+
+        if (!broadcast) EnumWindows([](HWND window, LPARAM context) -> BOOL {
+            reinterpret_cast<Recipients const*>(context)->Notify(window);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&recipients));
+        // HWND_BROADCAST does not reach the message-only windows some tray apps use.
+        for (HWND window = nullptr; (window = FindWindowExW(HWND_MESSAGE, window, nullptr, nullptr));) recipients.Notify(window);
     }
 
     void KeepFirst() {
@@ -225,7 +290,6 @@ private:
         auto it = std::find_if(m_icons.begin(), m_icons.end(), [&](TrayIcon const& i) { return i.Same(key); });
         if (req.message == NIM_DELETE) {
             if (it != m_icons.end()) {
-                if (it->icon) DestroyIcon(it->icon);
                 m_icons.erase(it);
                 Changed();
             }
@@ -238,14 +302,29 @@ private:
             m_icons.push_back(key);
             it = std::prev(m_icons.end());
         }
+        if (req.message == NIM_ADD || (req.message == NIM_MODIFY && it->executable.empty())) {
+            // A GUID can be re-registered with a new HWND after the app starts.
+            it->hwnd = key.hwnd;
+            it->uid = key.uid;
+            if (key.hasGuid) { it->hasGuid = true; it->guid = key.guid; }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(key.hwnd, &pid);
+            if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                wchar_t path[32768];
+                DWORD length = ARRAYSIZE(path);
+                if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+                    std::wstring_view image(path, length);
+                    it->executable = image.substr(image.find_last_of(L"\\/") + 1);
+                    for (auto& ch : it->executable) ch = static_cast<wchar_t>(towlower(ch));
+                }
+                CloseHandle(process);
+            }
+        }
         if (req.message == NIM_SETVERSION) {
             it->version = n.uTimeoutOrVersion;
         } else {
             if (n.uFlags & NIF_MESSAGE) it->callback = n.uCallbackMessage;
-            if (n.uFlags & NIF_ICON) {
-                if (it->icon) DestroyIcon(it->icon);
-                it->icon = n.hIcon ? CopyIcon(reinterpret_cast<HICON>(static_cast<UINT_PTR>(n.hIcon))) : nullptr;
-            }
+            if (n.uFlags & NIF_ICON) it->CopyPicture(reinterpret_cast<HICON>(static_cast<UINT_PTR>(n.hIcon)));
             if (n.uFlags & NIF_TIP) it->tip.assign(n.szTip, wcsnlen(n.szTip, 128));
             if ((n.uFlags & NIF_STATE) && (n.dwStateMask & NIS_HIDDEN)) it->hidden = (n.dwState & NIS_HIDDEN) != 0;
         }
@@ -298,8 +377,7 @@ private:
             }
             case WM_TIMER: self->KeepFirst(); return 0;
             case kRefreshRegistration:
-                self->KeepFirst();
-                self->Rebroadcast();
+                self->RecoverRegistration(wp != 0);
                 return 0;
             case WM_CLOSE: DestroyWindow(hwnd); return 0;
             case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -327,9 +405,11 @@ private:
     UINT m_message;
     std::thread m_thread;
     std::atomic<HWND> m_hwnd{nullptr};
+    std::atomic_bool m_stopping{false};
     UINT m_created = 0;
     ULONGLONG m_ownBroadcastAt = 0;
     mutable std::mutex m_mutex;
+    std::vector<std::wstring> m_recoveryPrograms;
     std::vector<TrayIcon> m_icons;
     UINT64 m_serial = 0;
     std::vector<std::pair<TrayIcon, RECT>> m_places;

@@ -51,6 +51,7 @@ inline bool LoadDockPins(std::vector<AppEntry>& pins) {
         app.launchPath = fields[2];
         app.iconPath = fields[3];
         app.name = fields[4];
+        RepairSteamClient(app);
         app.name = PreferredName(app);
         app.pinned = true;
         if (!app.launchPath.empty() || !app.appId.empty()) pins.push_back(std::move(app));
@@ -86,6 +87,7 @@ inline void KeepShortcutCopies(std::vector<AppEntry>& pins) {
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     for (auto& p : pins) {
+        RepairSteamClient(p);
         if (Lower(std::filesystem::path(p.launchPath).extension().wstring()) != L".lnk") continue;
         auto copy = folder / std::filesystem::path(p.launchPath).filename();
         if (CopyFileW(p.launchPath.c_str(), copy.c_str(), FALSE)) {

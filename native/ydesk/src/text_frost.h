@@ -34,6 +34,9 @@ public:
         }
     }
 
+    // How far (dips) a patch reaches beyond its words; below 0 the engine's own (PadDips).
+    void SetPad(float dips) { m_pad = dips; }
+
     // How frosted (blur, in pixels), for the patches made and to come.
     void SetAmount(float px) {
         m_amount = std::max(0.0f, px);
@@ -97,7 +100,7 @@ public:
             if (auto old = p->frost.Parent()) old.Children().Remove(p->frost);
             parent.Children().InsertBelow(p->frost, text);
         }
-        float pad = Px(PadDips());
+        float pad = Px(m_pad >= 0 ? m_pad : PadDips());
         int w = static_cast<int>(std::ceil(ink.z + 2 * pad)), h = static_cast<int>(std::ceil(ink.w + 2 * pad));
         if (w != p->w || h != p->h) {
             p->w = w;
@@ -209,6 +212,7 @@ private:
     Gpu const& m_gpu;
     float m_scale;
     float m_amount = 0;
+    float m_pad = -1;  // SetPad
     wuc::CompositionEffectFactory m_factory{nullptr};
     wuc::CompositionBackdropBrush m_backdrop{nullptr};
     std::vector<Patch> m_patches;

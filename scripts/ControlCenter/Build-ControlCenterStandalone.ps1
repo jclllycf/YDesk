@@ -121,7 +121,7 @@ $libs = '-lcomctl32', '-lole32', '-loleaut32', '-lruntimeobject', '-lshlwapi', '
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 & $cxx --target=x86_64-w64-mingw32 -std=c++23 -O2 -shared -static -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -D_WIN32_IE=0x0A00 `
-    -DNTDDI_VERSION=0x0A000008 -D__USE_MINGW_ANSI_STDIO=0 -DYDESK_CONTROL_CENTER_STANDALONE -DWH_MOD '-DWH_MOD_ID=L\"ydesk-control-center\"' '-DWH_MOD_VERSION=L\"0.3.0\"' `
+    -DNTDDI_VERSION=0x0A000008 -D__USE_MINGW_ANSI_STDIO=0 -DYDESK_CONTROL_CENTER_STANDALONE -DWH_MOD `
     -Wno-everything -I (Join-Path $mh 'include') -include (Join-Path $standalone 'windhawk_api.h') `
     -x c++ $unit -x none $objs -o $dll @libs 2>&1 | Tee-Object -Variable log | Select-Object -Last 40 | Out-Host
 $ccCode = $LASTEXITCODE

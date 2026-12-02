@@ -9,7 +9,9 @@
 #pragma once
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include "foreground_assist.h"
+#include "settings_app.h"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -17,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -133,6 +136,11 @@ private:
         return request.result;
     }
     static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    static bool SendToShortcutEditor(ChordSpec chord) {
+        HWND window = GetForegroundWindow();
+        return window && GetPropW(window, kShortcutEditorProperty) &&
+            PostMessageW(window, kSettingsShortcutMessage, chord.key, chord.modifiers);
+    }
     static LRESULT CALLBACK Hook(int code, WPARAM wp, LPARAM lp) {
         auto* self = s_self;
         if (code == HC_ACTION && self) {
@@ -150,6 +158,10 @@ private:
             UINT mods = ((Down(VK_LWIN) || Down(VK_RWIN)) ? MOD_WIN : 0) | (Down(VK_CONTROL) ? MOD_CONTROL : 0) | (Down(VK_MENU) ? MOD_ALT : 0) | (Down(VK_SHIFT) ? MOD_SHIFT : 0);
             for (auto const& e : self->m_entries) {
                 if (e.viaHook && e.status == ChordStatus::Owned && e.chord.key == key->vkCode && e.chord.modifiers == mods) {
+                    if (SendToShortcutEditor(e.chord)) {
+                        if (vk < self->m_scopedDown.size()) self->m_scopedDown[vk] = true;
+                        return 1;
+                    }
                     if (e.condition && !e.condition()) continue;
                     if (!PostMessageW(self->m_window, kFire, e.id, 0)) break;
                     if (e.condition && vk < self->m_scopedDown.size()) self->m_scopedDown[vk] = true;
@@ -201,7 +213,11 @@ private:
         switch (message) {
         case kRequest: self->Handle(*reinterpret_cast<Request*>(lp)); return 0;
         case WM_HOTKEY:
-            for (auto const& e : self->m_entries) if (!e.viaHook && e.id == static_cast<int>(wp) && e.status == ChordStatus::Owned) { self->Fire(e.module); break; }
+            for (auto const& e : self->m_entries)
+                if (!e.viaHook && e.id == static_cast<int>(wp) && e.status == ChordStatus::Owned) {
+                    if (!SendToShortcutEditor(e.chord)) self->Fire(e.module);
+                    break;
+                }
             return 0;
         case kFire:
             for (auto const& e : self->m_entries)
@@ -261,6 +277,49 @@ inline ModuleUsage UsageOfProcess(HANDLE process) {
     return usage;
 }
 
+// All hosted modules in one report use the same process tree. Process counters are still read live.
+class ModuleProcessTree {
+public:
+    ModuleUsage Usage(DWORD root) {
+        ModuleUsage total;
+        if (!root) return total;
+        if (!m_attempted) {
+            m_attempted = true;
+            HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W entry{sizeof(entry)};
+                for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+                    m_children[entry.th32ParentProcessID].push_back(entry.th32ProcessID);
+                }
+                CloseHandle(snapshot);
+                m_available = true;
+            }
+        }
+        if (!m_available) return total;
+        std::vector<DWORD> pending{root};
+        std::set<DWORD> visited;
+        while (!pending.empty()) {
+            DWORD pid = pending.back();
+            pending.pop_back();
+            if (!visited.insert(pid).second) continue;
+            auto children = m_children.find(pid);
+            if (children != m_children.end()) pending.insert(pending.end(), children->second.begin(), children->second.end());
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+            if (!process) continue;
+            auto usage = UsageOfProcess(process);
+            CloseHandle(process);
+            total.processes += usage.processes;
+            total.workingSet += usage.workingSet;
+            total.privateBytes += usage.privateBytes;
+            total.cpuMs += usage.cpuMs;
+        }
+        return total;
+    }
+private:
+    std::map<DWORD, std::vector<DWORD>> m_children;
+    bool m_attempted{}, m_available{};
+};
+
 class Module {
 public:
     virtual ~Module() = default;
@@ -284,6 +343,7 @@ public:
     virtual void Tick(ULONGLONG nowMs) {}     // router thread every 5 s while enabled (idle release)
     virtual ModuleState State() const = 0;
     virtual ModuleUsage Usage() const { return {}; }
+    virtual ModuleUsage ReportUsage(ModuleProcessTree&) const { return Usage(); }
     virtual std::wstring Detail() const { return L""; }
     // Set by the manager: lets an on-demand module hand its chord to its own process and take it back.
     std::function<void()> suspendChord, resumeChord;
@@ -342,8 +402,9 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         std::string out = "{\"modules\":[";
         bool first = true;
+        ModuleProcessTree processes;
         for (auto& slot : m_modules) {
-            auto usage = slot.module->Usage();
+            auto usage = slot.module->ReportUsage(processes);
             auto info = slot.enabled ? m_router.Info(slot.module->Id()) : ChordInfo{};
             if (slot.enabled && info.status == ChordStatus::None) info = slot.chord;
             char buffer[512];

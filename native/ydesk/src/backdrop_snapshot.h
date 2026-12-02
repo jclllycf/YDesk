@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -123,15 +125,50 @@ private:
         ReleaseDC(nullptr, screen);
     }
 
+    struct StillHead { uint32_t magic; int32_t x, y, w, h; uint32_t tick, material; };
+
+    // The native reader requires a fresh tick even when the desktop is motionless.
+    // Compare the published image directly to avoid keeping a second private copy.
+    static bool RefreshIfIdentical(std::wstring const& path, StillHead const& head, void const* pixels, size_t bytes) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER length{};
+        bool same = false;
+        if (GetFileSizeEx(file, &length) && length.QuadPart == static_cast<LONGLONG>(sizeof(head) + bytes)) {
+            HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (map) {
+                auto previous = static_cast<StillHead const*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+                if (previous) {
+                    same = !std::memcmp(previous, &head, offsetof(StillHead, tick)) && previous->material == head.material &&
+                           !std::memcmp(previous + 1, pixels, bytes);
+                    UnmapViewOfFile(previous);
+                }
+                CloseHandle(map);
+            }
+        }
+        if (same) {
+            LARGE_INTEGER tickOffset{};
+            tickOffset.QuadPart = offsetof(StillHead, tick);
+            DWORD written = 0;
+            same = SetFilePointerEx(file, tickOffset, nullptr, FILE_BEGIN) &&
+                   WriteFile(file, &head.tick, sizeof(head.tick), &written, nullptr) && written == sizeof(head.tick);
+        }
+        CloseHandle(file);
+        return same;
+    }
+
     void Write(void const* bits, LONG x, LONG y, int w, int h) {
+        wchar_t material[16]{};
+        GetPrivateProfileStringW(L"skin", L"notificationmaterial", L"clear", material, 16, SettingsPath().c_str());
+        StillHead head{0x4B424459u, x, y, w, h, static_cast<uint32_t>(GetTickCount64()), _wcsicmp(material, L"frosted") == 0 ? 1u : 0u};
+        auto bytes = static_cast<size_t>(w) * h * 4;
+        if (RefreshIfIdentical(m_path, head, bits, bytes)) return;
         std::wstring tmp = m_path + L".tmp";
         FILE* f = _wfopen(tmp.c_str(), L"wb");
         if (!f) return;
-        wchar_t material[16]{};
-        GetPrivateProfileStringW(L"skin", L"notificationmaterial", L"clear", material, 16, SettingsPath().c_str());
-        struct Head { uint32_t magic; int32_t x, y, w, h; uint32_t tick; uint32_t material; } head{0x4B424459u, x, y, w, h, static_cast<uint32_t>(GetTickCount64()), _wcsicmp(material, L"frosted") == 0 ? 1u : 0u};
-        bool ok = fwrite(&head, sizeof(head), 1, f) == 1 && fwrite(bits, 1, static_cast<size_t>(w) * h * 4, f) == static_cast<size_t>(w) * h * 4;
-        fclose(f);
+        bool ok = fwrite(&head, sizeof(head), 1, f) == 1 && fwrite(bits, 1, bytes, f) == bytes;
+        if (fclose(f)) ok = false;
         if (ok) MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING);
         else DeleteFileW(tmp.c_str());
     }
