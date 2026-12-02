@@ -1,38 +1,34 @@
-// Your Desk (YDesk) Setup & Modular Sync Updater (ydesk-setup.exe / YDesk-Setup-v1.0.1.exe)
-// Standalone per-user Windows GUI installer & in-place sync updater:
-//  1. Bilingual UI: 简体中文 (zh-CN) / English (en-US), persisted to settings.ini.
-//  2. Modular 3-component selection (all 3 recommended & checked by default):
-//       - Core & Glass Beautification (~10 MB, required)
-//       - Curated PowerToys Suite (~486 MB, optional; auto-detects standalone PowerToys)
-//       - System Injection & Shell Enhancements (~7 MB, optional)
-//  3. Custom download folder selector on any drive + Windows Defender dual-path exclusion guide
-//     (user-chosen download folder + C:\Users\<User>\AppData\Local\Programs\YDesk).
-//  4. Automatic download from GitHub Releases (with live progress & streaming SHA-256 verification
-//     against SHA256SUMS.txt) or local offline .zip archives.
-//  5. In-place sync update preserving 100% of user settings, Dock pins, Apps layout & Start pins.
-//  6. Automation / AI Agent CLI flags: --silent, --update, --uninstall, --lang, --download-dir,
-//     --no-powertoys, --no-inject, --no-autostart, --no-shortcuts, --package, --repo, --dry-run.
+// Your Desk (YDesk) Native Windows Setup Wizard (ydesk-setup.exe / YDesk-Setup-v1.0.1.exe)
+// Classic multi-page Windows Installer wizard using native Win32 ComCtl32 v6 controls:
+//   Page 0: Welcome, language selector & operation mode (Install / Sync Update / Uninstall)
+//   Page 1: Modular 3-component selection (Core, Curated PowerToys, System Injection)
+//   Page 2: Download folder picker & Windows Defender dual-path exclusion assistant
+//   Page 3: Additional tasks & Ready to Install summary
+//   Page 4: Live download, SHA-256 verification & extraction with native Windows progress bar
+//   Page 5: Completion & launch option
+// Supports unattended / AI Agent CLI flags:
+//   --silent, --dry-run [file], --lang zh-CN|en-US, --download-dir <path>, --no-powertoys,
+//   --no-inject, --no-curated, --no-autostart, --no-shortcuts, --update, --uninstall,
+//   --package <zip>, --repo <owner/repo>.
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
-#include <d2d1.h>
-#include <dwrite.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <urlmon.h>
-#include <windowsx.h>
+#include <wingdi.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,178 +41,361 @@ constexpr wchar_t kVersion[] = L"1.0.1";
 constexpr wchar_t kDefaultRepo[] = L"jclllycf/YDesk";
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 101;
 constexpr UINT WM_SETUP_DONE = WM_APP + 102;
+constexpr UINT_PTR kToastTimerId = 101;
 
 enum class Lang { Zh, En };
+enum class ActionMode { InstallOrModify, SyncUpdate, Uninstall };
+
+enum ControlId : int {
+    ID_BTN_BACK = 1001,
+    ID_BTN_NEXT = 1002,
+    ID_BTN_CANCEL = 1003,
+
+    // Page 0: Welcome
+    ID_W_TITLE = 1101,
+    ID_W_DESC = 1102,
+    ID_W_LANG_LBL = 1103,
+    ID_W_LANG_COMBO = 1104,
+    ID_W_MODE_GRP = 1105,
+    ID_W_RADIO_UPDATE = 1106,
+    ID_W_RADIO_INSTALL = 1107,
+    ID_W_RADIO_UNINSTALL = 1108,
+    ID_W_HINT = 1109,
+
+    // Page 1: Components
+    ID_C_INTRO = 1201,
+    ID_C_CHK_CORE = 1202,
+    ID_C_DESC_CORE = 1203,
+    ID_C_CHK_PT = 1204,
+    ID_C_DESC_PT = 1205,
+    ID_C_PT_WARN = 1206,
+    ID_C_CHK_INJ = 1207,
+    ID_C_DESC_INJ = 1208,
+    ID_C_SIZE_SUMMARY = 1209,
+
+    // Page 2: Download Folder & Defender Exclusions
+    ID_D_DL_LBL = 1301,
+    ID_D_DL_EDIT = 1302,
+    ID_D_BTN_BROWSE = 1303,
+    ID_D_BTN_ZIP = 1304,
+    ID_D_INST_LBL = 1305,
+    ID_D_INST_EDIT = 1306,
+    ID_D_DEF_GRP = 1307,
+    ID_D_DEF_TEXT = 1308,
+    ID_D_BTN_DEFENDER = 1309,
+    ID_D_BTN_COPY_DL = 1310,
+    ID_D_BTN_COPY_INST = 1311,
+    ID_D_STATUS = 1312,
+
+    // Page 3: Additional Tasks & Ready
+    ID_R_CHK_CURATED = 1401,
+    ID_R_CHK_AUTOSTART = 1402,
+    ID_R_CHK_SHORTCUTS = 1403,
+    ID_R_SUM_LBL = 1404,
+    ID_R_SUM_EDIT = 1405,
+
+    // Page 4: Progress
+    ID_P_STATUS = 1501,
+    ID_P_BAR = 1502,
+    ID_P_LOG = 1503,
+
+    // Page 5: Finish
+    ID_F_TITLE = 1601,
+    ID_F_DESC = 1602,
+    ID_F_CHK_LAUNCH = 1603,
+};
 
 struct Strings {
     wchar_t const* windowTitle;
-    wchar_t const* subtitle;
-    wchar_t const* statusDetectedInstalled;
-    wchar_t const* statusFreshInstall;
-    wchar_t const* ptDetectedTag;
+    wchar_t const* footerBrand;
+    wchar_t const* btnBack;
+    wchar_t const* btnNext;
+    wchar_t const* btnInstall;
+    wchar_t const* btnUpdate;
+    wchar_t const* btnUninstall;
+    wchar_t const* btnFinish;
+    wchar_t const* btnCancel;
+
+    // Page 0
+    wchar_t const* welcomeTitle;
+    wchar_t const* welcomeFresh;
+    wchar_t const* welcomeInstalled;
+    wchar_t const* langLabel;
+    wchar_t const* modeGroup;
+    wchar_t const* radioUpdate;
+    wchar_t const* radioInstall;
+    wchar_t const* radioUninstall;
+    wchar_t const* welcomeHint;
+
+    // Page 1
     wchar_t const* compHeader;
+    wchar_t const* compSub;
+    wchar_t const* compIntro;
     wchar_t const* compCoreTitle;
     wchar_t const* compCoreDesc;
     wchar_t const* compPtTitle;
     wchar_t const* compPtDesc;
-    wchar_t const* compPtDescDetected;
-    wchar_t const* compInjectTitle;
-    wchar_t const* compInjectDesc;
-    wchar_t const* downloadDirLabel;
-    wchar_t const* btnBrowseDir;
-    wchar_t const* btnPickPackage;
-    wchar_t const* defenderTitle;
-    wchar_t const* defenderPath1Label;
-    wchar_t const* defenderPath2Label;
+    wchar_t const* compPtWarn;
+    wchar_t const* compInjTitle;
+    wchar_t const* compInjDesc;
+    wchar_t const* compSizePrefix;
+
+    // Page 2
+    wchar_t const* dlHeader;
+    wchar_t const* dlSub;
+    wchar_t const* dlFolderLbl;
+    wchar_t const* btnBrowse;
+    wchar_t const* btnLocalZip;
+    wchar_t const* instFolderLbl;
+    wchar_t const* defGroup;
+    wchar_t const* defText;
     wchar_t const* btnOpenDefender;
-    wchar_t const* btnCopyDownloadPath;
-    wchar_t const* btnCopyInstallPath;
-    wchar_t const* copiedDownloadToast;
-    wchar_t const* copiedInstallToast;
+    wchar_t const* btnCopyDl;
+    wchar_t const* btnCopyInst;
+    wchar_t const* copiedDlToast;
+    wchar_t const* copiedInstToast;
     wchar_t const* srcLocalReady;
     wchar_t const* srcOnlineReady;
-    wchar_t const* srcExplicitPkg;
-    wchar_t const* optDefaultExperience;
+    wchar_t const* srcExplicitZip;
+
+    // Page 3
+    wchar_t const* readyHeader;
+    wchar_t const* readySub;
+    wchar_t const* readySubUninstall;
+    wchar_t const* optCurated;
     wchar_t const* optAutostart;
-    wchar_t const* optDesktopShortcut;
-    wchar_t const* btnInstallSelected;
-    wchar_t const* btnReinstallSelected;
-    wchar_t const* btnSyncUpdate;
-    wchar_t const* btnUninstall;
-    wchar_t const* btnClose;
-    wchar_t const* btnCancel;
-    wchar_t const* notePreserve;
-    wchar_t const* stepQueryRelease;
-    wchar_t const* stepDownloading;
-    wchar_t const* stepVerifying;
-    wchar_t const* stepStopping;
-    wchar_t const* stepExtracting;
-    wchar_t const* stepConfiguring;
-    wchar_t const* stepPermissions;
-    wchar_t const* stepStarting;
-    wchar_t const* stepDoneInstall;
-    wchar_t const* stepDoneUpdate;
-    wchar_t const* stepDoneUninstall;
+    wchar_t const* optShortcuts;
+    wchar_t const* summaryLbl;
+    wchar_t const* uninstallWarning;
+
+    // Page 4
+    wchar_t const* progHeader;
+    wchar_t const* progSub;
+    wchar_t const* progHeaderUninstall;
+    wchar_t const* progSubUninstall;
+
+    // Page 5
+    wchar_t const* finishTitleOk;
+    wchar_t const* finishTitleUpdate;
+    wchar_t const* finishTitleUninstall;
+    wchar_t const* finishTitleFail;
+    wchar_t const* finishDescOk;
+    wchar_t const* finishDescUpdate;
+    wchar_t const* finishDescUninstall;
+    wchar_t const* chkLaunchNow;
+
+    // Worker messages
+    wchar_t const* stepQuery;
+    wchar_t const* stepDownload;
+    wchar_t const* stepVerify;
+    wchar_t const* stepVerifiedOk;
+    wchar_t const* stepStop;
+    wchar_t const* stepExtract;
+    wchar_t const* stepConfig;
+    wchar_t const* stepAcl;
+    wchar_t const* stepDone;
     wchar_t const* errNoRelease;
-    wchar_t const* errDownloadFailed;
-    wchar_t const* errVerifyFailed;
-    wchar_t const* errExtractFailed;
-    wchar_t const* errCancelled;
-    wchar_t const* errNoPackage;
+    wchar_t const* errDownload;
+    wchar_t const* errVerify;
+    wchar_t const* errExtract;
+    wchar_t const* errCancel;
+    wchar_t const* errNoPkg;
+    wchar_t const* confirmCancelTitle;
+    wchar_t const* confirmCancelMsg;
 };
 
 constexpr Strings kZh{
-    L"Your Desk (YDesk) 安装与更新程序 v1.0.1",
-    L"光学液态玻璃 · 悬浮程序坞 · 全屏启动台 · 状态栏 · 模块化组件按需下载",
-    L"已检测到本机已安装 YDesk — 支持原地同步更新，保留全部个人布局与设置",
-    L"全新安装 — 可自由勾选所需组件，默认推荐全部勾选以获得完整体验",
-    L"检测到本机已装 PowerToys",
-    L"步骤 1：选择要下载并安装的组件（默认推荐全选）",
-    L"核心美化与桌面接管（必选 · 约 10 MB）",
-    L"悬浮玻璃 Dock、全屏 Apps 启动台、状态栏、开始菜单、桌面收纳、系统面板玻璃化与设置中心",
-    L"精选 PowerToys 效率工具集（可选 · 推荐 · 约 486 MB）",
-    L"FancyZones、Peek 预览、取色器、命令面板、文本提取、高级粘贴等（已有原版可取消勾选）",
-    L"提示：本机已装 Microsoft PowerToys，如想保留原版请取消勾选以节省空间并避免热键冲突",
-    L"系统注入与交互增强组件（可选 · 推荐 · 约 7 MB）",
-    L"资源管理器显示文件夹大小、现代文件夹选择器、资源重定向、浏览器滚轮切标签与经典右键菜单",
-    L"下载 / 离线包目录：",
-    L"选择目录…",
-    L"本地 .zip…",
-    L"步骤 2：Windows Defender 排除项建议（涉及玻璃挂载与注入，下载前请将以下两目录加入排除项）",
-    L"① 下载目录：",
-    L"② 安装目录：",
-    L"打开安全中心排除项",
-    L"复制①下载路径",
-    L"复制②安装路径",
-    L"已复制①下载目录路径！",
-    L"已复制②安装目录路径！",
-    L"已检测到本地离线包，将离线部署",
-    L"将自动从 GitHub Releases 下载所选组件并校验 SHA-256",
-    L"已指定本地包：",
-    L"首次安装应用推荐默认配置（更新时自动保留现有个人设置与布局）",
-    L"开机自动启动 YDesk（当前用户）",
-    L"创建桌面与开始菜单快捷方式",
-    L"开始下载并安装所选组件",
-    L"安装 / 补充所选组件",
-    L"原地同步更新",
-    L"卸载并恢复原生桌面",
-    L"关闭",
+    L"Your Desk (YDesk) 安装程序 v1.0.1",
+    L"Your Desk (YDesk) v1.0.1",
+    L"< 上一步(&B)",
+    L"下一步(&N) >",
+    L"安装(&I)",
+    L"开始更新(&U)",
+    L"开始卸载(&U)",
+    L"完成(&F)",
     L"取消",
-    L"原地更新说明：无需卸载旧版。程序会自动平滑退出运行中的宿主、仅更新文件，100% 保留你的 Dock 固定项、Apps 收纳布局与个性化设置。",
+
+    L"欢迎使用 Your Desk (YDesk) 安装向导",
+    L"本向导将在您的 Windows 11 电脑上安装 Your Desk (YDesk) v1.0.1。\r\n\r\n"
+    L"Your Desk 仅安装于当前用户空间，无需管理员权限、不替换系统资源管理器，所有改动均支持随时一键还原。",
+    L"检测到您的电脑已安装 Your Desk (YDesk)。\r\n\r\n"
+    L"您可以直接原地同步更新（100% 保留程序坞固定项、应用收纳与个人设置），也可以增删组件或完整卸载。",
+    L"安装界面与软件语言 (Language)：",
+    L"请选择要执行的操作",
+    L"原地同步更新（推荐 — 仅更新程序，保留全部个人布局与设置）",
+    L"安装或变更组件（重新勾选三大功能模块并下载部署）",
+    L"卸载 Your Desk 并恢复 Windows 原生任务栏与桌面",
+    L"单击“下一步”继续，或单击“取消”退出安装向导。",
+
+    L"选择组件",
+    L"请选择要下载并安装的 Your Desk 功能组件（默认推荐全选）。",
+    L"勾选您想要安装的组件，取消勾选不需要的可选组件，然后单击“下一步”。",
+    L"核心美化与桌面接管（必选 · 约 10.2 MB）",
+    L"悬浮光学液态玻璃 Dock、全屏 Apps 启动台、状态栏、开始菜单、原生系统面板玻璃化与设置中心。",
+    L"精选 PowerToys 效率工具集（可选 · 推荐 · 约 486.9 MB）",
+    L"FancyZones、Peek、取色器、命令面板、文本提取、高级粘贴等（已有原版可取消勾选）。",
+    L"提示：检测到本机已安装 Microsoft PowerToys，如想保留原版建议取消勾选以节省空间并避免热键冲突。",
+    L"系统注入与交互增强组件（可选 · 推荐 · 约 6.7 MB）",
+    L"资源管理器显示文件夹大小、现代文件夹选择器、资源重定向、浏览器滚轮切标签与经典右键菜单。",
+    L"已选组件预计下载大小：",
+
+    L"下载位置与安全排除项",
+    L"选择安装包保存目录，并建议先将下载目录与安装目录加入 Windows 安全中心排除项。",
+    L"下载 / 离线包目录（可自由选择任意盘符文件夹）：",
+    L"浏览(&R)...",
+    L"本地 .zip...",
+    L"程序默认安装目录（当前用户，不可修改）：",
+    L"Windows Defender 排除项指引（推荐下载前完成）",
+    L"因涉及系统面板玻璃挂载与可选注入，Windows Defender 可能在下载或解压时误报隔离。\r\n"
+    L"请点击下方按钮打开安全中心，将上述「下载目录」与「安装目录」依次加入文件夹排除项：",
+    L"打开安全中心排除项",
+    L"复制下载目录路径",
+    L"复制安装目录路径",
+    L"已复制下载目录路径到剪贴板，可直接粘贴至安全中心！",
+    L"已复制安装目录路径到剪贴板，可直接粘贴至安全中心！",
+    L"状态：已检测到本地离线包，将直接离线校验并部署。",
+    L"状态：将从 GitHub Releases 自动下载所选组件并校验 SHA-256。",
+    L"状态：已指定本地离线包 — ",
+
+    L"选择附加任务与准备安装",
+    L"请确认附加选项与安装摘要，然后单击按钮开始执行。",
+    L"请确认以下卸载信息，单击“开始卸载”恢复 Windows 原生桌面。",
+    L"首次安装应用推荐默认体验配置（原地更新时自动保留现有个人设置）",
+    L"开机自动启动 Your Desk (YDesk)（当前用户 HKCU Run）",
+    L"在桌面和开始菜单创建快捷方式（Ydesk Settings / 恢复原生桌面）",
+    L"安装摘要：",
+    L"卸载将停止正在运行的 Your Desk 进程，立即恢复 Windows 原生任务栏与桌面图标，并移除开机自启与快捷方式。\r\n\r\n"
+    L"您的个人配置文件与日志将安全保留在 %LOCALAPPDATA%\\YDesk，以便日后重装时恢复。",
+
+    L"正在安装",
+    L"正在下载、校验并部署 Your Desk (YDesk)，请稍候…",
+    L"正在卸载",
+    L"正在停止 Your Desk 并恢复 Windows 原生桌面，请稍候…",
+
+    L"Your Desk (YDesk) 安装完成",
+    L"Your Desk (YDesk) 同步更新完成",
+    L"Your Desk (YDesk) 已完成卸载",
+    L"安装向导未能完成",
+    L"Your Desk (YDesk) 已成功安装到您的电脑上，所选组件均已通过 SHA-256 校验并配置就绪。\r\n\r\n"
+    L"随时可按 Ctrl+Alt+Shift+Q 或右键 Dock 退出并还原 Windows 原生任务栏。",
+    L"Your Desk (YDesk) 已完成原地同步更新，您的全部个人布局、固定项与设置均已完整保留。",
+    L"Your Desk 已卸载，Windows 原生任务栏与桌面已恢复。\r\n个人配置保留在 %LOCALAPPDATA%\\YDesk。",
+    L"立即启动 Your Desk (YDesk)",
+
     L"正在连接 GitHub Releases 获取最新版本与校验清单…",
-    L"正在下载组件：",
-    L"正在校验 SHA-256 文件完整性：",
+    L"正在下载：",
+    L"正在校验 SHA-256：",
+    L"SHA-256 校验通过：",
     L"正在平滑停止运行中的 YDesk 与后台模块宿主…",
-    L"正在解压并部署所选组件到安装目录…",
+    L"正在解压部署：",
     L"正在同步语言偏好、组件配置与默认布局…",
-    L"正在配置 Windows 外壳与输入法宿主（AppContainer）只读访问权限…",
-    L"正在启动 Your Desk (YDesk)…",
-    L"安装完成！Your Desk (YDesk) 已启动并应用你的语言与组件选择。",
-    L"同步更新完成！个人布局与设置均已保留，新版 YDesk 已启动。",
-    L"YDesk 已卸载，Windows 原生任务栏与桌面已恢复（个人数据保留在 %LOCALAPPDATA%\\YDesk）。",
-    L"无法连接 GitHub Releases 或未找到发布清单。请检查网络，或手动下载离线包放到下载目录。",
-    L"组件下载失败（可能被网络中断或 Windows Defender 拦截）。请确认已将下载目录加入排除项后重试。",
-    L"SHA-256 校验未通过，已自动删除损坏文件并中止安装。",
-    L"解压安装包失败，请检查磁盘空间或确认安装目录未被杀毒软件拦截。",
-    L"已取消当前操作。",
-    L"未找到可用的离线包，且未能从 GitHub 拉取所选组件。"
+    L"正在配置 Windows 外壳与输入法宿主（AppContainer）只读权限…",
+    L"全部步骤已完成。",
+    L"无法连接 GitHub Releases 或未找到发布清单。请检查网络连接，或手动下载离线包到下载目录。",
+    L"下载失败（可能因网络中断或被 Windows Defender 拦截）。请确认已将下载目录加入排除项后重试。",
+    L"SHA-256 校验未通过！已自动删除异常文件并中止安装。",
+    L"解压安装包失败，请检查磁盘空间或确认安装目录已加入 Windows Defender 排除项。",
+    L"用户已取消操作。",
+    L"未找到可用的离线包，且未能在线获取所选组件。",
+    L"退出安装向导",
+    L"安装尚未完成。如果现在退出，Your Desk 将不会被安装或更新。\r\n\r\n确定要退出安装程序吗？"
 };
 
 constexpr Strings kEn{
-    L"Your Desk (YDesk) Setup & Sync Updater v1.0.1",
-    L"Optical Liquid Glass · Floating Dock · Fullscreen Apps · Status Bar · Modular Suite",
-    L"Existing YDesk detected — supports in-place sync updates preserving all layouts & settings",
-    L"Fresh install — pick the components you need (all 3 recommended & checked by default)",
-    L"PowerToys Detected",
-    L"Step 1: Choose Components to Download & Install (All 3 Recommended)",
-    L"Core & Glass Beautification (Required · ~10 MB)",
-    L"Floating glass Dock, fullscreen Apps, status bar, Start menu, desktop shelf, Windows glass & Settings",
-    L"Curated PowerToys Suite (Optional · Recommended · ~486 MB)",
-    L"FancyZones, Peek, Color Picker, Command Palette, Text Extractor, Advanced Paste (skip if installed)",
-    L"Standalone PowerToys detected — uncheck to keep your existing install & avoid hotkey conflicts",
-    L"System Injection & Shell Enhancements (Optional · Recommended · ~7 MB)",
-    L"Explorer folder sizes, modern folder picker, resource redirect, browser tab wheel & classic menu",
-    L"Download / Cache Folder:",
-    L"Browse…",
-    L"Local .zip…",
-    L"Step 2: Windows Defender Exclusions (Glass & injection may trigger alerts; add both paths first)",
-    L"1. Download folder: ",
-    L"2. Install folder:  ",
+    L"Your Desk (YDesk) Setup v1.0.1",
+    L"Your Desk (YDesk) v1.0.1",
+    L"< &Back",
+    L"&Next >",
+    L"&Install",
+    L"&Update",
+    L"&Uninstall",
+    L"&Finish",
+    L"Cancel",
+
+    L"Welcome to the Your Desk Setup Wizard",
+    L"This wizard will install Your Desk (YDesk) v1.0.1 on your Windows 11 PC.\r\n\r\n"
+    L"Your Desk installs per-user with no administrator rights required, never replaces Explorer, and is 100% reversible.",
+    L"An existing Your Desk (YDesk) installation was detected.\r\n\r\n"
+    L"You can update in place (preserving 100% of your Dock pins, Apps layout & settings), modify components, or uninstall.",
+    L"Setup & Application Language:",
+    L"Choose an action",
+    L"Sync Update In-Place (Recommended — keeps all settings)",
+    L"Install or Modify Components (Choose from 3 modules)",
+    L"Uninstall Your Desk and restore Windows taskbar",
+    L"Click Next to continue, or Cancel to exit Setup.",
+
+    L"Select Components",
+    L"Choose which Your Desk components to download and install (all 3 recommended).",
+    L"Check the components you want to install and clear any optional ones you do not need.",
+    L"Core && Glass Beautification (Required · ~10.2 MB)",
+    L"Floating optical-glass Dock, fullscreen Apps, status bar, Start menu, Windows panel glass & Settings.",
+    L"Curated PowerToys Suite (Optional · Recommended · ~486.9 MB)",
+    L"FancyZones, Peek, Color Picker, Command Palette, Text Extractor & more (skip if PowerToys is installed).",
+    L"Notice: Standalone Microsoft PowerToys was detected. Uncheck to save ~486 MB and avoid hotkey conflicts.",
+    L"System Injection && Shell Enhancements (Optional · Recommended · ~6.7 MB)",
+    L"Explorer folder sizes, modern folder picker, resource redirect, browser tab wheel & classic context menu.",
+    L"Estimated download size: ",
+
+    L"Download Location & Security Exclusions",
+    L"Choose where to save component packages and exclude both paths in Windows Security first.",
+    L"Download / Offline Cache Folder (pick any folder on any drive):",
+    L"&Browse...",
+    L"Local .zip...",
+    L"Default Installation Directory (current user, no admin required):",
+    L"Windows Defender Exclusion Guide (Recommended Before Download)",
+    L"Because YDesk uses native panel glass adapters and optional Explorer injection, Defender may flag files.\r\n"
+    L"Click below to open Windows Security and add BOTH folders above as Folder Exclusions:",
     L"Open Defender Exclusions",
     L"Copy Download Path",
     L"Copy Install Path",
-    L"Copied download folder path!",
-    L"Copied install folder path!",
-    L"Local archives ready (offline mode)",
-    L"Will download selected components from GitHub Releases & verify SHA-256",
-    L"Selected local archive: ",
-    L"Apply curated experience defaults on fresh install (existing user settings are always preserved)",
-    L"Start YDesk at Windows sign-in (HKCU)",
-    L"Create Desktop & Start Menu shortcuts",
-    L"Download & Install Selected",
-    L"Install / Repair Selected",
-    L"Sync Update In-Place",
-    L"Uninstall & Restore Windows",
-    L"Close",
-    L"Cancel",
-    L"In-Place Update: No need to uninstall previous versions. Setup stops active hosts cleanly, updates binaries in place, and preserves 100% of your Dock pins, Apps collections, and preferences.",
+    L"Copied download folder path to clipboard!",
+    L"Copied install folder path to clipboard!",
+    L"Status: Local offline archives detected — ready for verified offline install.",
+    L"Status: Selected components will be downloaded from GitHub Releases & verified via SHA-256.",
+    L"Status: Selected local archive — ",
+
+    L"Additional Tasks & Ready to Install",
+    L"Review your choices and click the button below to begin.",
+    L"Review uninstall details below, then click Uninstall to restore Windows.",
+    L"Apply curated experience defaults on fresh install (updates always preserve user settings)",
+    L"Start Your Desk (YDesk) automatically when I sign in to Windows",
+    L"Create Desktop && Start Menu shortcuts (Ydesk Settings / Restore Windows)",
+    L"Summary:",
+    L"Uninstalling will stop running Your Desk processes, immediately restore the native Windows taskbar and desktop icons, and remove autostart entries and shortcuts.\r\n\r\n"
+    L"Your personal preferences and logs remain safely in %LOCALAPPDATA%\\YDesk.",
+
+    L"Installing",
+    L"Please wait while Setup downloads, verifies, and installs Your Desk (YDesk)…",
+    L"Uninstalling",
+    L"Please wait while Setup stops Your Desk and restores Windows…",
+
+    L"Completing the Your Desk Setup Wizard",
+    L"Your Desk In-Place Update Complete",
+    L"Your Desk Uninstalled",
+    L"Setup Did Not Complete",
+    L"Your Desk (YDesk) has been installed and all downloaded archives passed SHA-256 verification.\r\n\r\n"
+    L"You can exit anytime with Ctrl+Alt+Shift+Q or the Dock menu to restore the native taskbar.",
+    L"Your Desk (YDesk) has been updated in place. All your pins, collections, and preferences were preserved.",
+    L"Your Desk has been uninstalled and the native Windows taskbar is restored.\r\nYour data remains in %LOCALAPPDATA%\\YDesk.",
+    L"Launch Your Desk (YDesk) now",
+
     L"Querying GitHub Releases for latest version & checksums…",
-    L"Downloading component: ",
-    L"Verifying SHA-256 checksum: ",
+    L"Downloading: ",
+    L"Verifying SHA-256: ",
+    L"SHA-256 verified: ",
     L"Gracefully stopping running YDesk and module hosts…",
-    L"Extracting selected components to install directory…",
+    L"Extracting: ",
     L"Applying language, component defaults & curated layout…",
     L"Configuring read-only AppContainer ACLs for Windows shell & input hosts…",
-    L"Launching Your Desk (YDesk)…",
-    L"Installation complete! Your Desk (YDesk) is now running with your selected components.",
-    L"In-place sync update complete! Your layouts & settings were preserved and YDesk is running.",
-    L"YDesk uninstalled and native Windows taskbar restored (user data kept in %LOCALAPPDATA%\\YDesk).",
+    L"All steps completed successfully.",
     L"Could not reach GitHub Releases or release manifest. Check network or place local .zip files in the folder.",
-    L"Download failed (network error or blocked by Windows Defender). Add the download folder to Exclusions and retry.",
-    L"SHA-256 verification failed. The file was removed and installation was aborted for safety.",
-    L"Archive extraction failed. Check disk space or verify the install folder is excluded in Windows Defender.",
-    L"Operation cancelled.",
-    L"No matching local archive found and online download could not complete."
+    L"Download failed (network interrupted or blocked by Windows Defender). Add the download folder to Exclusions and retry.",
+    L"SHA-256 checksum mismatch! The file was removed and installation aborted.",
+    L"Archive extraction failed. Check disk space or confirm the install directory is excluded in Windows Defender.",
+    L"Operation cancelled by user.",
+    L"No matching local archive found and online download could not complete.",
+    L"Exit Setup",
+    L"Setup is not complete. If you exit now, Your Desk will not be installed or updated.\r\n\r\nAre you sure you want to exit?"
 };
 
 std::wstring KnownFolder(REFKNOWNFOLDERID id) {
@@ -295,7 +474,6 @@ std::string ReadSmallFile(std::wstring const& path, size_t maxBytes = 4u << 20) 
     return out;
 }
 
-// Streaming SHA-256 via bcrypt.dll (safe for 500+ MB files without allocating full file in RAM).
 std::string ComputeFileSha256(std::wstring const& path) {
     using OpenAlgFn = LONG(WINAPI*)(void**, LPCWSTR, LPCWSTR, ULONG);
     using GetPropFn = LONG(WINAPI*)(void*, LPCWSTR, PUCHAR, ULONG, PULONG, ULONG);
@@ -373,8 +551,7 @@ std::map<std::string, std::string> ParseSha256Sums(std::string const& text) {
         if (!validHex) continue;
         size_t namePos = line.find_first_not_of(" \t*", 64);
         if (namePos == std::string::npos) continue;
-        std::string name = LowerAscii(line.substr(namePos));
-        map[name] = hash;
+        map[LowerAscii(line.substr(namePos))] = hash;
     }
     return map;
 }
@@ -485,7 +662,6 @@ std::wstring SafeAssetFilename(std::wstring const& url) {
 
 struct DefaultKey { wchar_t const *section, *key, *value; };
 
-// Component 1 (Core & Glass Beautification) curated defaults
 constexpr DefaultKey kCoreDefaults[] = {
     {L"dock", L"fullscreen", L"shrink"},
     {L"dock", L"maximized", L"shrink"},
@@ -531,7 +707,6 @@ constexpr DefaultKey kCoreDefaults[] = {
     {L"productivity", L"enabled", L"0"},
 };
 
-// Component 2 (Curated PowerToys Suite) defaults — ONLY applied if user selected PowerToys
 constexpr DefaultKey kPowerToysDefaults[] = {
     {L"colorpicker", L"enabled", L"1"},
     {L"colorpicker", L"hotkey", L"Win+Shift+C"},
@@ -566,7 +741,6 @@ constexpr DefaultKey kPowerToysDefaults[] = {
     {L"fancyzones", L"hotkey.0", L""},
 };
 
-// Component 3 (System Injection & Shell Enhancements) defaults — ONLY applied if user selected Inject
 constexpr DefaultKey kInjectDefaults[] = {
     {L"browser", L"tabwheel", L"1"},
     {L"browser", L"tabmiddleclose", L"1"},
@@ -593,22 +767,8 @@ void SeedIniIfMissing(std::wstring const& ini, DefaultKey const (&items)[N]) {
     for (auto const& item : items) {
         wchar_t existing[64]{};
         GetPrivateProfileStringW(item.section, item.key, L"\x1", existing, 64, ini.c_str());
-        if (existing[0] == L'\x1') {
-            WritePrivateProfileStringW(item.section, item.key, item.value, ini.c_str());
-        }
+        if (existing[0] == L'\x1') WritePrivateProfileStringW(item.section, item.key, item.value, ini.c_str());
     }
-}
-
-void ApplyLanguageAndPreset(Lang lang, bool applyCurated, bool withPowerToys, bool withInject) {
-    std::wstring ini = SettingsIniPath();
-    EnsureIniFile(ini);
-    WritePrivateProfileStringW(L"ui", L"language", lang == Lang::Zh ? L"zh-CN" : L"en-US", ini.c_str());
-    if (applyCurated) {
-        SeedIniIfMissing(ini, kCoreDefaults);
-        if (withPowerToys) SeedIniIfMissing(ini, kPowerToysDefaults);
-        if (withInject) SeedIniIfMissing(ini, kInjectDefaults);
-    }
-    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
 }
 
 DWORD RunHiddenPowerShell(std::wstring const& script) {
@@ -758,11 +918,25 @@ void PrepareInUseFilesForOverwrite(std::wstring const& dir) {
     }
 }
 
+void LaunchInstalledYDesk() {
+    std::wstring dest = InstallDir();
+    std::wstring ydeskExe = dest + L"\\ydesk.exe";
+    if (!FileExists(ydeskExe)) return;
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + ydeskExe + L"\"";
+    if (CreateProcessW(ydeskExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dest.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 struct SetupOptions {
     bool updateMode = false;
     bool uninstallMode = false;
     bool silent = false;
     bool dryRun = false;
+    int previewPage = -1;
     Lang initialLang = Lang::Zh;
     bool langExplicit = false;
     bool optPowerToys = true;
@@ -786,9 +960,9 @@ struct ReleaseAssets {
     std::wstring fullUrl;
 };
 
-class SetupWindow {
+class NativeWizard {
 public:
-    SetupWindow(HINSTANCE instance, SetupOptions opts)
+    NativeWizard(HINSTANCE instance, SetupOptions opts)
         : m_instance(instance), m_opts(std::move(opts)), m_lang(m_opts.initialLang),
           m_optPowerToys(m_opts.optPowerToys), m_optInject(m_opts.optInject),
           m_optCurated(m_opts.optCurated), m_optAutostart(m_opts.optAutostart),
@@ -797,25 +971,42 @@ public:
         DetectEnvironment();
     }
 
+    ~NativeWizard() {
+        if (m_fontBody) DeleteObject(m_fontBody);
+        if (m_fontBold) DeleteObject(m_fontBold);
+        if (m_fontHeader) DeleteObject(m_fontHeader);
+        if (m_fontWelcome) DeleteObject(m_fontWelcome);
+        if (m_fontMono) DeleteObject(m_fontMono);
+        if (m_brushWhite) DeleteObject(m_brushWhite);
+        if (m_brushFace) DeleteObject(m_brushFace);
+        if (m_iconLarge) DestroyIcon(m_iconLarge);
+        if (m_iconHeader) DestroyIcon(m_iconHeader);
+    }
+
     int Run() {
         if (m_opts.dryRun) {
             PrintDryRunJson();
             return 0;
         }
         if (m_opts.silent) {
-            bool ok = ExecuteWork(nullptr, m_opts.uninstallMode, m_opts.updateMode && !m_explicitPkg.empty());
+            ActionMode mode = m_opts.uninstallMode ? ActionMode::Uninstall
+                            : (m_opts.updateMode ? ActionMode::SyncUpdate : ActionMode::InstallOrModify);
+            bool ok = ExecuteWork(nullptr, mode);
+            if (ok && mode != ActionMode::Uninstall) LaunchInstalledYDesk();
             return ok ? 0 : 1;
         }
 
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &m_d2d);
-        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&m_dwrite));
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
+        InitCommonControlsEx(&icc);
 
         WNDCLASSEXW wc{sizeof(wc)};
         wc.hInstance = m_instance;
         wc.lpfnWndProc = StaticProc;
-        wc.lpszClassName = L"YDeskSetupWindow";
+        wc.lpszClassName = L"YDeskNativeSetupWizard";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = LoadIconW(m_instance, MAKEINTRESOURCEW(1));
+        wc.hIcon = static_cast<HICON>(LoadImageW(m_instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(m_instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
         RegisterClassExW(&wc);
 
         POINT pt{};
@@ -830,58 +1021,84 @@ public:
                 fn(mon, 0, &dpiX, &dpiY);
             FreeLibrary(shcore);
         }
-        m_scale = std::max(1.0f, dpiX / 96.0f);
+        m_dpi = std::max<UINT>(96, dpiX);
+
+        m_brushWhite = CreateSolidBrush(RGB(255, 255, 255));
+        m_brushFace = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+        m_iconLarge = static_cast<HICON>(LoadImageW(m_instance, MAKEINTRESOURCEW(1), IMAGE_ICON, S(64), S(64), LR_DEFAULTCOLOR));
+        m_iconHeader = static_cast<HICON>(LoadImageW(m_instance, MAKEINTRESOURCEW(1), IMAGE_ICON, S(36), S(36), LR_DEFAULTCOLOR));
+        RecreateFonts();
+
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        RECT wr{0, 0, static_cast<LONG>(std::round(780 * m_scale)), static_cast<LONG>(std::round(620 * m_scale))};
-        AdjustWindowRectEx(&wr, style, FALSE, WS_EX_APPWINDOW);
+        RECT wr{0, 0, S(kClientW), S(kClientH)};
+        AdjustWindowRectExForDpi(&wr, style, FALSE, WS_EX_APPWINDOW, m_dpi);
         int w = wr.right - wr.left;
         int h = wr.bottom - wr.top;
         int x = mi.rcWork.left + std::max<int>(0, (mi.rcWork.right - mi.rcWork.left - w) / 2);
         int y = mi.rcWork.top + std::max<int>(0, (mi.rcWork.bottom - mi.rcWork.top - h) / 2);
 
-        m_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, Text().windowTitle, style,
+        m_hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, wc.lpszClassName, Text().windowTitle, style,
                                  x, y, w, h, nullptr, nullptr, m_instance, this);
         if (!m_hwnd) return 1;
 
-        BOOL dark = TRUE;
-        DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark));
-        DWORD corner = 2;
+        DWORD corner = 2; // DWMWCP_ROUND on Windows 11
         DwmSetWindowAttribute(m_hwnd, 33, &corner, sizeof(corner));
+
+        CreateAllControls();
+        RefreshLocalizedText();
+        if (m_opts.previewPage >= 0 && m_opts.previewPage <= 5) {
+            if (m_opts.previewPage == 4) {
+                SendMessageW(m_progBar, PBM_SETPOS, 540, 0);
+                SetWindowTextW(m_progStatus, (std::wstring(Text().stepDownload) + L"YDesk-PowerToys-v1.0.1.zip (262.4 / 486.9 MB)").c_str());
+                SetWindowTextW(m_progLog, L"[1/4] Querying GitHub Releases v1.0.1...\r\n[2/4] SHA-256 verified: YDesk-Core-v1.0.1.zip\r\n[3/4] Downloading YDesk-PowerToys-v1.0.1.zip (54%)...");
+            } else if (m_opts.previewPage == 5) {
+                m_workSucceeded = true;
+            }
+            ShowPage(m_opts.previewPage);
+        } else {
+            ShowPage(0);
+        }
 
         ShowWindow(m_hwnd, SW_SHOWNORMAL);
         UpdateWindow(m_hwnd);
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if (!IsDialogMessageW(m_hwnd, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
-        if (m_rt) m_rt->Release();
-        if (m_dwrite) m_dwrite->Release();
-        if (m_d2d) m_d2d->Release();
         return 0;
     }
 
 private:
-    struct ButtonHit {
-        D2D1_RECT_F rect;
-        int id;
-        bool enabled;
-    };
+    static constexpr int kClientW = 620;
+    static constexpr int kClientH = 446;
+    static constexpr int kSidebarW = 172;
+    static constexpr int kHeaderH = 64;
+    static constexpr int kFooterY = 394;
 
     HINSTANCE m_instance{};
     SetupOptions m_opts;
     HWND m_hwnd{};
-    ID2D1Factory* m_d2d{};
-    IDWriteFactory* m_dwrite{};
-    ID2D1HwndRenderTarget* m_rt{};
-    float m_scale = 1.0f;
+    UINT m_dpi = 96;
+
+    HFONT m_fontBody{};
+    HFONT m_fontBold{};
+    HFONT m_fontHeader{};
+    HFONT m_fontWelcome{};
+    HFONT m_fontMono{};
+    HBRUSH m_brushWhite{};
+    HBRUSH m_brushFace{};
+    HICON m_iconLarge{};
+    HICON m_iconHeader{};
 
     Lang m_lang = Lang::Zh;
     bool m_installed = false;
     bool m_hadPreferences = false;
     bool m_standalonePowerToys = false;
-    std::wstring m_standalonePtVersion;
+    ActionMode m_mode = ActionMode::InstallOrModify;
 
     bool m_optPowerToys = true;
     bool m_optInject = true;
@@ -899,25 +1116,64 @@ private:
     std::wstring m_localUpdatePkg;
     std::wstring m_stagedDir;
 
+    int m_page = 0;
     bool m_busy = false;
-    bool m_finished = false;
-    bool m_failed = false;
+    bool m_workSucceeded = false;
     std::atomic<bool> m_cancel{false};
-    float m_progress = 0.0f;
-    std::wstring m_statusLine;
-    ULONGLONG m_copiedUntil = 0;
-    std::wstring m_copiedMsg;
-    int m_hoverId = 0;
-    std::vector<ButtonHit> m_hits;
+    std::mutex m_uiMutex;
+    int m_progressPermille = 0;
+    std::wstring m_liveStatus;
+    std::wstring m_liveLog;
+    std::wstring m_lastError;
+    ULONGLONG m_toastUntil = 0;
+    std::wstring m_toastMsg;
 
+    // Footer buttons
+    HWND m_btnBack{}, m_btnNext{}, m_btnCancel{};
+    // Page 0 controls
+    HWND m_wTitle{}, m_wDesc{}, m_wLangLbl{}, m_wLangCombo{}, m_wModeGrp{}, m_wRadioUpdate{}, m_wRadioInstall{}, m_wRadioUninstall{}, m_wHint{};
+    // Page 1 controls
+    HWND m_cIntro{}, m_cChkCore{}, m_cDescCore{}, m_cChkPt{}, m_cDescPt{}, m_cPtWarn{}, m_cChkInj{}, m_cDescInj{}, m_cSizeSummary{};
+    // Page 2 controls
+    HWND m_dDlLbl{}, m_dDlEdit{}, m_dBtnBrowse{}, m_dBtnZip{}, m_dInstLbl{}, m_dInstEdit{};
+    HWND m_dDefGrp{}, m_dDefText{}, m_dBtnDefender{}, m_dBtnCopyDl{}, m_dBtnCopyInst{}, m_dStatus{};
+    // Page 3 controls
+    HWND m_rChkCurated{}, m_rChkAutostart{}, m_rChkShortcuts{}, m_rSumLbl{}, m_rSumEdit{};
+    // Page 4 controls
+    HWND m_progStatus{}, m_progBar{}, m_progLog{};
+    // Page 5 controls
+    HWND m_fTitle{}, m_fDesc{}, m_fChkLaunch{};
+
+    std::vector<HWND> m_pageControls[6];
+
+    int S(int dips) const { return MulDiv(dips, static_cast<int>(m_dpi), 96); }
     Strings const& Text() const { return m_lang == Lang::Zh ? kZh : kEn; }
+
+    HFONT MakeFont(int pt, int weight, wchar_t const* face) const {
+        return CreateFontW(-MulDiv(pt, static_cast<int>(m_dpi), 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, face);
+    }
+
+    void RecreateFonts() {
+        if (m_fontBody) DeleteObject(m_fontBody);
+        if (m_fontBold) DeleteObject(m_fontBold);
+        if (m_fontHeader) DeleteObject(m_fontHeader);
+        if (m_fontWelcome) DeleteObject(m_fontWelcome);
+        if (m_fontMono) DeleteObject(m_fontMono);
+        wchar_t const* uiFont = (m_lang == Lang::Zh) ? L"Microsoft YaHei UI" : L"Segoe UI";
+        m_fontBody = MakeFont(9, FW_NORMAL, uiFont);
+        m_fontBold = MakeFont(9, FW_SEMIBOLD, uiFont);
+        m_fontHeader = MakeFont(11, FW_SEMIBOLD, uiFont);
+        m_fontWelcome = MakeFont(15, FW_SEMIBOLD, uiFont);
+        m_fontMono = MakeFont(9, FW_NORMAL, L"Consolas");
+    }
 
     std::wstring ActiveRepo() const {
         if (!m_repo.empty()) return m_repo;
         wchar_t buf[128]{};
         GetPrivateProfileStringW(L"update", L"repo", L"", buf, ARRAYSIZE(buf), SettingsIniPath().c_str());
-        if (buf[0]) return buf;
-        return kDefaultRepo;
+        return buf[0] ? std::wstring(buf) : std::wstring(kDefaultRepo);
     }
 
     void DetectEnvironment() {
@@ -930,7 +1186,11 @@ private:
             else if (_wcsicmp(langBuf, L"zh-CN") == 0) m_lang = Lang::Zh;
         }
         m_installed = FileExists(InstallDir() + L"\\ydesk.exe");
-        m_standalonePowerToys = DetectStandalonePowerToys(&m_standalonePtVersion);
+        m_standalonePowerToys = DetectStandalonePowerToys();
+
+        if (m_opts.uninstallMode) m_mode = ActionMode::Uninstall;
+        else if (m_opts.updateMode || m_installed) m_mode = ActionMode::SyncUpdate;
+        else m_mode = ActionMode::InstallOrModify;
 
         if (m_downloadDir.empty()) {
             std::wstring selfDir = SelfDir();
@@ -966,8 +1226,7 @@ private:
             if (m_stagedDir.empty() && FileExists(d + L"\\payload\\ydesk.exe")) m_stagedDir = d + L"\\payload";
             for (auto const& entry : fs::directory_iterator(d, ec)) {
                 if (!entry.is_regular_file(ec)) continue;
-                std::wstring ext = LowerWide(entry.path().extension().wstring());
-                if (ext != L".zip") continue;
+                if (LowerWide(entry.path().extension().wstring()) != L".zip") continue;
                 std::wstring lower = LowerWide(entry.path().filename().wstring());
                 if (lower.find(L"ydesk-core") != std::wstring::npos && m_localCorePkg.empty()) m_localCorePkg = entry.path().wstring();
                 else if (lower.find(L"ydesk-powertoys") != std::wstring::npos && m_localPtPkg.empty()) m_localPtPkg = entry.path().wstring();
@@ -980,20 +1239,9 @@ private:
 
     bool HasAllLocalForSelection() const {
         if (!m_explicitPkg.empty() && FileExists(m_explicitPkg)) return true;
-        if (!m_localFullPkg.empty()) return true;
-        if (!m_stagedDir.empty()) return true;
-        bool coreOk = !m_localCorePkg.empty();
-        bool ptOk = !m_optPowerToys || !m_localPtPkg.empty();
-        bool injOk = !m_optInject || !m_localInjectPkg.empty();
-        return coreOk && ptOk && injOk;
-    }
-
-    std::wstring PackageSourceSummary() const {
-        auto const& t = Text();
-        if (!m_explicitPkg.empty() && FileExists(m_explicitPkg))
-            return std::wstring(t.srcExplicitPkg) + fs::path(m_explicitPkg).filename().wstring();
-        if (HasAllLocalForSelection()) return t.srcLocalReady;
-        return t.srcOnlineReady;
+        if (m_mode == ActionMode::SyncUpdate) return !m_localUpdatePkg.empty();
+        if (!m_localFullPkg.empty() || !m_stagedDir.empty()) return true;
+        return !m_localCorePkg.empty() && (!m_optPowerToys || !m_localPtPkg.empty()) && (!m_optInject || !m_localInjectPkg.empty());
     }
 
     void PrintDryRunJson() const {
@@ -1021,14 +1269,460 @@ private:
         }
     }
 
-    void PickDownloadFolderDialog() {
+    HWND AddCtrl(int page, wchar_t const* cls, wchar_t const* text, DWORD style, DWORD exStyle,
+                 int x, int y, int w, int h, int id, HFONT font = nullptr) {
+        if (_wcsicmp(cls, L"STATIC") == 0) style |= SS_NOPREFIX;
+        HWND c = CreateWindowExW(exStyle, cls, text, WS_CHILD | style, S(x), S(y), S(w), S(h),
+                                 m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), m_instance, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : m_fontBody), TRUE);
+        if (page >= 0 && page < 6) m_pageControls[page].push_back(c);
+        return c;
+    }
+
+    void CreateAllControls() {
+        // Footer buttons (always visible, styled per page)
+        int btnY = kFooterY + 13;
+        m_btnBack = AddCtrl(-1, L"BUTTON", L"", WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, kClientW - 310, btnY, 92, 26, ID_BTN_BACK);
+        m_btnNext = AddCtrl(-1, L"BUTTON", L"", WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, kClientW - 210, btnY, 96, 26, ID_BTN_NEXT);
+        m_btnCancel = AddCtrl(-1, L"BUTTON", L"", WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, kClientW - 104, btnY, 88, 26, ID_BTN_CANCEL);
+
+        // ---- Page 0: Welcome (right of sidebar x=192..600) ----
+        int rx = kSidebarW + 22;
+        int rw = kClientW - rx - 20;
+        m_wTitle = AddCtrl(0, L"STATIC", L"", SS_LEFT, 0, rx, 22, rw, 50, ID_W_TITLE, m_fontWelcome);
+        m_wDesc = AddCtrl(0, L"STATIC", L"", SS_LEFT, 0, rx, 76, rw, 78, ID_W_DESC);
+        m_wLangLbl = AddCtrl(0, L"STATIC", L"", SS_LEFT, 0, rx, 162, rw, 18, ID_W_LANG_LBL, m_fontBold);
+        m_wLangCombo = AddCtrl(0, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, rx, 184, 210, 120, ID_W_LANG_COMBO);
+        SendMessageW(m_wLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"简体中文 (zh-CN)"));
+        SendMessageW(m_wLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English (en-US)"));
+        SendMessageW(m_wLangCombo, CB_SETCURSEL, m_lang == Lang::Zh ? 0 : 1, 0);
+
+        m_wModeGrp = AddCtrl(0, L"BUTTON", L"", BS_GROUPBOX, 0, rx, 222, rw, 108, ID_W_MODE_GRP);
+        m_wRadioUpdate = AddCtrl(0, L"BUTTON", L"", WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 0, rx + 14, 244, rw - 24, 22, ID_W_RADIO_UPDATE);
+        m_wRadioInstall = AddCtrl(0, L"BUTTON", L"", WS_TABSTOP | BS_AUTORADIOBUTTON, 0, rx + 14, 270, rw - 24, 22, ID_W_RADIO_INSTALL);
+        m_wRadioUninstall = AddCtrl(0, L"BUTTON", L"", WS_TABSTOP | BS_AUTORADIOBUTTON, 0, rx + 14, 296, rw - 24, 22, ID_W_RADIO_UNINSTALL);
+        SendMessageW(m_mode == ActionMode::Uninstall ? m_wRadioUninstall
+                     : (m_mode == ActionMode::SyncUpdate ? m_wRadioUpdate : m_wRadioInstall), BM_SETCHECK, BST_CHECKED, 0);
+
+        m_wHint = AddCtrl(0, L"STATIC", L"", SS_LEFT, 0, rx, 356, rw, 24, ID_W_HINT);
+
+        // ---- Page 1: Select Components ----
+        int ix = 26, iw = kClientW - 52;
+        m_cIntro = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix, kHeaderH + 16, iw, 20, ID_C_INTRO);
+
+        m_cChkCore = AddCtrl(1, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX | WS_DISABLED, 0, ix + 4, kHeaderH + 46, iw - 8, 22, ID_C_CHK_CORE, m_fontBold);
+        SendMessageW(m_cChkCore, BM_SETCHECK, BST_CHECKED, 0);
+        m_cDescCore = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix + 24, kHeaderH + 68, iw - 28, 34, ID_C_DESC_CORE);
+
+        m_cChkPt = AddCtrl(1, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, ix + 4, kHeaderH + 110, iw - 8, 22, ID_C_CHK_PT, m_fontBold);
+        SendMessageW(m_cChkPt, BM_SETCHECK, m_optPowerToys ? BST_CHECKED : BST_UNCHECKED, 0);
+        m_cDescPt = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix + 24, kHeaderH + 132, iw - 28, 34, ID_C_DESC_PT);
+        m_cPtWarn = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix + 24, kHeaderH + 166, iw - 28, 30, ID_C_PT_WARN, m_fontBold);
+
+        int injY = m_standalonePowerToys ? (kHeaderH + 204) : (kHeaderH + 178);
+        m_cChkInj = AddCtrl(1, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, ix + 4, injY, iw - 8, 22, ID_C_CHK_INJ, m_fontBold);
+        SendMessageW(m_cChkInj, BM_SETCHECK, m_optInject ? BST_CHECKED : BST_UNCHECKED, 0);
+        m_cDescInj = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix + 24, injY + 22, iw - 28, 34, ID_C_DESC_INJ);
+
+        m_cSizeSummary = AddCtrl(1, L"STATIC", L"", SS_LEFT, 0, ix, kFooterY - 30, iw, 20, ID_C_SIZE_SUMMARY, m_fontBold);
+
+        // ---- Page 2: Download Folder & Defender Exclusions ----
+        m_dDlLbl = AddCtrl(2, L"STATIC", L"", SS_LEFT, 0, ix, kHeaderH + 16, iw, 18, ID_D_DL_LBL, m_fontBold);
+        m_dDlEdit = AddCtrl(2, L"EDIT", m_downloadDir.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE, ix, kHeaderH + 38, iw - 196, 24, ID_D_DL_EDIT, m_fontMono);
+        m_dBtnBrowse = AddCtrl(2, L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, 0, ix + iw - 188, kHeaderH + 37, 90, 26, ID_D_BTN_BROWSE);
+        m_dBtnZip = AddCtrl(2, L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, 0, ix + iw - 92, kHeaderH + 37, 92, 26, ID_D_BTN_ZIP);
+
+        m_dInstLbl = AddCtrl(2, L"STATIC", L"", SS_LEFT, 0, ix, kHeaderH + 74, iw, 18, ID_D_INST_LBL, m_fontBold);
+        m_dInstEdit = AddCtrl(2, L"EDIT", InstallDir().c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE, ix, kHeaderH + 96, iw, 24, ID_D_INST_EDIT, m_fontMono);
+
+        m_dDefGrp = AddCtrl(2, L"STATIC", L"", SS_LEFT, 0, ix + 14, kHeaderH + 144, iw - 28, 20, ID_D_DEF_GRP, m_fontBold);
+        m_dDefText = AddCtrl(2, L"STATIC", L"", SS_LEFT, 0, ix + 14, kHeaderH + 168, iw - 28, 48, ID_D_DEF_TEXT);
+        m_dBtnDefender = AddCtrl(2, L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, 0, ix + 14, kHeaderH + 224, 178, 28, ID_D_BTN_DEFENDER);
+        m_dBtnCopyDl = AddCtrl(2, L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, 0, ix + 202, kHeaderH + 224, 144, 28, ID_D_BTN_COPY_DL);
+        m_dBtnCopyInst = AddCtrl(2, L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, 0, ix + 356, kHeaderH + 224, 144, 28, ID_D_BTN_COPY_INST);
+
+        m_dStatus = AddCtrl(2, L"STATIC", L"", SS_LEFT, 0, ix, kFooterY - 30, iw, 20, ID_D_STATUS);
+
+        // ---- Page 3: Additional Tasks & Ready ----
+        m_rChkCurated = AddCtrl(3, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, ix + 4, kHeaderH + 16, iw - 8, 22, ID_R_CHK_CURATED);
+        m_rChkAutostart = AddCtrl(3, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, ix + 4, kHeaderH + 42, iw - 8, 22, ID_R_CHK_AUTOSTART);
+        m_rChkShortcuts = AddCtrl(3, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, ix + 4, kHeaderH + 68, iw - 8, 22, ID_R_CHK_SHORTCUTS);
+        SendMessageW(m_rChkCurated, BM_SETCHECK, m_optCurated ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(m_rChkAutostart, BM_SETCHECK, m_optAutostart ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(m_rChkShortcuts, BM_SETCHECK, m_optShortcuts ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        m_rSumLbl = AddCtrl(3, L"STATIC", L"", SS_LEFT, 0, ix, kHeaderH + 102, iw, 18, ID_R_SUM_LBL, m_fontBold);
+        m_rSumEdit = AddCtrl(3, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
+                             ix, kHeaderH + 124, iw, 186, ID_R_SUM_EDIT);
+
+        // ---- Page 4: Progress ----
+        m_progStatus = AddCtrl(4, L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 0, ix, kHeaderH + 20, iw, 20, ID_P_STATUS);
+        m_progBar = AddCtrl(4, PROGRESS_CLASSW, L"", PBS_SMOOTH, 0, ix, kHeaderH + 46, iw, 22, ID_P_BAR);
+        SendMessageW(m_progBar, PBM_SETRANGE32, 0, 1000);
+        m_progLog = AddCtrl(4, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL,
+                            WS_EX_CLIENTEDGE, ix, kHeaderH + 80, iw, 224, ID_P_LOG, m_fontMono);
+
+        // ---- Page 5: Finish ----
+        m_fTitle = AddCtrl(5, L"STATIC", L"", SS_LEFT, 0, rx, 24, rw, 52, ID_F_TITLE, m_fontWelcome);
+        m_fDesc = AddCtrl(5, L"STATIC", L"", SS_LEFT, 0, rx, 84, rw, 150, ID_F_DESC);
+        m_fChkLaunch = AddCtrl(5, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0, rx, 246, rw, 24, ID_F_CHK_LAUNCH, m_fontBold);
+        SendMessageW(m_fChkLaunch, BM_SETCHECK, BST_CHECKED, 0);
+    }
+
+    void ApplyFontsToAll() {
+        auto setF = [](HWND h, HFONT f) { if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE); };
+        setF(m_btnBack, m_fontBody); setF(m_btnNext, m_fontBody); setF(m_btnCancel, m_fontBody);
+        for (int p = 0; p < 6; ++p)
+            for (HWND c : m_pageControls[p]) setF(c, m_fontBody);
+        setF(m_wTitle, m_fontWelcome);
+        setF(m_wLangLbl, m_fontBold);
+        setF(m_cChkCore, m_fontBold); setF(m_cChkPt, m_fontBold); setF(m_cPtWarn, m_fontBold); setF(m_cChkInj, m_fontBold); setF(m_cSizeSummary, m_fontBold);
+        setF(m_dDlLbl, m_fontBold); setF(m_dDlEdit, m_fontMono); setF(m_dInstLbl, m_fontBold); setF(m_dInstEdit, m_fontMono); setF(m_dDefGrp, m_fontBold);
+        setF(m_rSumLbl, m_fontBold);
+        setF(m_progLog, m_fontMono);
+        setF(m_fTitle, m_fontWelcome); setF(m_fChkLaunch, m_fontBold);
+    }
+
+    void RefreshLocalizedText() {
+        auto const& t = Text();
+        SetWindowTextW(m_hwnd, t.windowTitle);
+        SetWindowTextW(m_btnBack, t.btnBack);
+        SetWindowTextW(m_btnCancel, t.btnCancel);
+
+        // Page 0
+        SetWindowTextW(m_wTitle, t.welcomeTitle);
+        SetWindowTextW(m_wDesc, m_installed ? t.welcomeInstalled : t.welcomeFresh);
+        SetWindowTextW(m_wLangLbl, t.langLabel);
+        SetWindowTextW(m_wModeGrp, t.modeGroup);
+        SetWindowTextW(m_wRadioUpdate, t.radioUpdate);
+        SetWindowTextW(m_wRadioInstall, t.radioInstall);
+        SetWindowTextW(m_wRadioUninstall, t.radioUninstall);
+        SetWindowTextW(m_wHint, t.welcomeHint);
+
+        // Page 1
+        SetWindowTextW(m_cIntro, t.compIntro);
+        SetWindowTextW(m_cChkCore, t.compCoreTitle);
+        SetWindowTextW(m_cDescCore, t.compCoreDesc);
+        SetWindowTextW(m_cChkPt, t.compPtTitle);
+        SetWindowTextW(m_cDescPt, t.compPtDesc);
+        SetWindowTextW(m_cPtWarn, t.compPtWarn);
+        SetWindowTextW(m_cChkInj, t.compInjTitle);
+        SetWindowTextW(m_cDescInj, t.compInjDesc);
+        UpdateComponentSizeLabel();
+
+        // Page 2
+        SetWindowTextW(m_dDlLbl, t.dlFolderLbl);
+        SetWindowTextW(m_dDlEdit, m_downloadDir.c_str());
+        SetWindowTextW(m_dBtnBrowse, t.btnBrowse);
+        SetWindowTextW(m_dBtnZip, t.btnLocalZip);
+        SetWindowTextW(m_dInstLbl, t.instFolderLbl);
+        SetWindowTextW(m_dInstEdit, InstallDir().c_str());
+        SetWindowTextW(m_dDefGrp, t.defGroup);
+        SetWindowTextW(m_dDefText, t.defText);
+        SetWindowTextW(m_dBtnDefender, t.btnOpenDefender);
+        SetWindowTextW(m_dBtnCopyDl, t.btnCopyDl);
+        SetWindowTextW(m_dBtnCopyInst, t.btnCopyInst);
+        UpdateDownloadStatusLabel();
+
+        // Page 3
+        SetWindowTextW(m_rChkCurated, t.optCurated);
+        SetWindowTextW(m_rChkAutostart, t.optAutostart);
+        SetWindowTextW(m_rChkShortcuts, t.optShortcuts);
+        SetWindowTextW(m_rSumLbl, t.summaryLbl);
+        UpdateReadySummary();
+
+        // Page 5
+        SetWindowTextW(m_fChkLaunch, t.chkLaunchNow);
+        UpdateFinishTexts();
+        UpdateFooterButtons();
+        InvalidateRect(m_hwnd, nullptr, TRUE);
+    }
+
+    void UpdateComponentSizeLabel() {
+        double mb = 10.19;
+        if (m_optPowerToys) mb += 486.89;
+        if (m_optInject) mb += 6.72;
+        wchar_t buf[128]{};
+        swprintf_s(buf, L"%ls%.1f MB", Text().compSizePrefix, mb);
+        SetWindowTextW(m_cSizeSummary, buf);
+    }
+
+    void UpdateDownloadStatusLabel() {
+        auto const& t = Text();
+        if (GetTickCount64() < m_toastUntil && !m_toastMsg.empty()) {
+            SetWindowTextW(m_dStatus, m_toastMsg.c_str());
+            return;
+        }
+        if (!m_explicitPkg.empty() && FileExists(m_explicitPkg)) {
+            SetWindowTextW(m_dStatus, (std::wstring(t.srcExplicitZip) + fs::path(m_explicitPkg).filename().wstring()).c_str());
+        } else if (HasAllLocalForSelection()) {
+            SetWindowTextW(m_dStatus, t.srcLocalReady);
+        } else {
+            SetWindowTextW(m_dStatus, t.srcOnlineReady);
+        }
+    }
+
+    void UpdateReadySummary() {
+        auto const& t = Text();
+        if (m_mode == ActionMode::Uninstall) {
+            SetWindowTextW(m_rSumEdit, t.uninstallWarning);
+            return;
+        }
+        std::wstring s;
+        if (m_lang == Lang::Zh) {
+            s += L"操作模式：\r\n  ";
+            s += (m_mode == ActionMode::SyncUpdate ? L"原地同步更新（保留个人布局与设置）\r\n\r\n" : L"安装 / 部署所选组件\r\n\r\n");
+            s += L"已选组件：\r\n";
+            if (m_mode == ActionMode::SyncUpdate) {
+                s += L"  • YDesk 核心更新包（YDesk-Update，约 12.0 MB）\r\n\r\n";
+            } else {
+                s += L"  • 核心美化与桌面接管（约 10.2 MB）\r\n";
+                if (m_optPowerToys) s += L"  • 精选 PowerToys 效率工具集（约 486.9 MB）\r\n";
+                if (m_optInject) s += L"  • 系统注入与交互增强组件（约 6.7 MB）\r\n";
+                s += L"\r\n";
+            }
+            s += L"下载目录：\r\n  " + m_downloadDir + L"\r\n\r\n";
+            s += L"安装目标目录：\r\n  " + InstallDir() + L"\r\n";
+            if (!m_explicitPkg.empty()) s += L"\r\n指定本地包：\r\n  " + m_explicitPkg + L"\r\n";
+        } else {
+            s += L"Action:\r\n  ";
+            s += (m_mode == ActionMode::SyncUpdate ? L"In-Place Sync Update (preserves user layouts & settings)\r\n\r\n" : L"Install / Modify Selected Components\r\n\r\n");
+            s += L"Components:\r\n";
+            if (m_mode == ActionMode::SyncUpdate) {
+                s += L"  • YDesk Update Package (YDesk-Update, ~12.0 MB)\r\n\r\n";
+            } else {
+                s += L"  • Core & Glass Beautification (~10.2 MB)\r\n";
+                if (m_optPowerToys) s += L"  • Curated PowerToys Suite (~486.9 MB)\r\n";
+                if (m_optInject) s += L"  • System Injection & Shell Enhancements (~6.7 MB)\r\n";
+                s += L"\r\n";
+            }
+            s += L"Download / Cache Folder:\r\n  " + m_downloadDir + L"\r\n\r\n";
+            s += L"Install Directory:\r\n  " + InstallDir() + L"\r\n";
+            if (!m_explicitPkg.empty()) s += L"\r\nSelected Local Archive:\r\n  " + m_explicitPkg + L"\r\n";
+        }
+        SetWindowTextW(m_rSumEdit, s.c_str());
+    }
+
+    void UpdateFinishTexts() {
+        auto const& t = Text();
+        if (!m_workSucceeded) {
+            SetWindowTextW(m_fTitle, t.finishTitleFail);
+            SetWindowTextW(m_fDesc, m_lastError.empty() ? t.errNoPkg : m_lastError.c_str());
+        } else if (m_mode == ActionMode::Uninstall) {
+            SetWindowTextW(m_fTitle, t.finishTitleUninstall);
+            SetWindowTextW(m_fDesc, t.finishDescUninstall);
+        } else if (m_mode == ActionMode::SyncUpdate) {
+            SetWindowTextW(m_fTitle, t.finishTitleUpdate);
+            SetWindowTextW(m_fDesc, t.finishDescUpdate);
+        } else {
+            SetWindowTextW(m_fTitle, t.finishTitleOk);
+            SetWindowTextW(m_fDesc, t.finishDescOk);
+        }
+    }
+
+    void UpdateFooterButtons() {
+        auto const& t = Text();
+        int btnY = kFooterY + 13;
+        if (m_page == 5) {
+            MoveWindow(m_btnBack, S(kClientW - 210), S(btnY), S(92), S(26), TRUE);
+            MoveWindow(m_btnNext, S(kClientW - 110), S(btnY), S(94), S(26), TRUE);
+            ShowWindow(m_btnBack, m_workSucceeded ? SW_HIDE : SW_SHOW);
+            EnableWindow(m_btnBack, !m_workSucceeded);
+            ShowWindow(m_btnNext, SW_SHOW);
+            EnableWindow(m_btnNext, TRUE);
+            SetWindowTextW(m_btnNext, t.btnFinish);
+            ShowWindow(m_btnCancel, SW_HIDE);
+            return;
+        }
+        MoveWindow(m_btnBack, S(kClientW - 310), S(btnY), S(92), S(26), TRUE);
+        MoveWindow(m_btnNext, S(kClientW - 210), S(btnY), S(96), S(26), TRUE);
+        MoveWindow(m_btnCancel, S(kClientW - 104), S(btnY), S(88), S(26), TRUE);
+        if (m_page == 0) {
+            ShowWindow(m_btnBack, SW_HIDE);
+            ShowWindow(m_btnNext, SW_SHOW);
+            ShowWindow(m_btnCancel, SW_SHOW);
+            EnableWindow(m_btnNext, TRUE);
+            EnableWindow(m_btnCancel, TRUE);
+            SetWindowTextW(m_btnNext, t.btnNext);
+        } else if (m_page == 1 || m_page == 2) {
+            ShowWindow(m_btnBack, SW_SHOW);
+            ShowWindow(m_btnNext, SW_SHOW);
+            ShowWindow(m_btnCancel, SW_SHOW);
+            EnableWindow(m_btnBack, TRUE);
+            EnableWindow(m_btnNext, TRUE);
+            EnableWindow(m_btnCancel, TRUE);
+            SetWindowTextW(m_btnNext, t.btnNext);
+        } else if (m_page == 3) {
+            ShowWindow(m_btnBack, SW_SHOW);
+            ShowWindow(m_btnNext, SW_SHOW);
+            ShowWindow(m_btnCancel, SW_SHOW);
+            EnableWindow(m_btnBack, TRUE);
+            EnableWindow(m_btnNext, TRUE);
+            EnableWindow(m_btnCancel, TRUE);
+            SetWindowTextW(m_btnNext, m_mode == ActionMode::Uninstall ? t.btnUninstall
+                                     : (m_mode == ActionMode::SyncUpdate ? t.btnUpdate : t.btnInstall));
+        } else if (m_page == 4) {
+            ShowWindow(m_btnBack, SW_SHOW);
+            ShowWindow(m_btnNext, SW_SHOW);
+            ShowWindow(m_btnCancel, SW_SHOW);
+            EnableWindow(m_btnBack, FALSE);
+            EnableWindow(m_btnNext, FALSE);
+            EnableWindow(m_btnCancel, TRUE);
+            SetWindowTextW(m_btnNext, t.btnNext);
+        }
+    }
+
+    void ShowPage(int page) {
+        m_page = page;
+        for (int p = 0; p < 6; ++p) {
+            int cmd = (p == page) ? SW_SHOW : SW_HIDE;
+            for (HWND c : m_pageControls[p]) ShowWindow(c, cmd);
+        }
+        // Conditional visibility inside pages
+        if (page == 0 && !m_installed) {
+            ShowWindow(m_wModeGrp, SW_HIDE);
+            ShowWindow(m_wRadioUpdate, SW_HIDE);
+            ShowWindow(m_wRadioInstall, SW_HIDE);
+            ShowWindow(m_wRadioUninstall, SW_HIDE);
+        }
+        if (page == 1 && !m_standalonePowerToys) {
+            ShowWindow(m_cPtWarn, SW_HIDE);
+        }
+        if (page == 2) {
+            ScanLocalArchives();
+            UpdateDownloadStatusLabel();
+        }
+        if (page == 3) {
+            bool isUninst = (m_mode == ActionMode::Uninstall);
+            ShowWindow(m_rChkCurated, isUninst ? SW_HIDE : SW_SHOW);
+            ShowWindow(m_rChkAutostart, isUninst ? SW_HIDE : SW_SHOW);
+            ShowWindow(m_rChkShortcuts, isUninst ? SW_HIDE : SW_SHOW);
+            if (isUninst) {
+                MoveWindow(m_rSumLbl, S(26), S(kHeaderH + 16), S(kClientW - 52), S(18), TRUE);
+                MoveWindow(m_rSumEdit, S(26), S(kHeaderH + 40), S(kClientW - 52), S(264), TRUE);
+            } else {
+                MoveWindow(m_rSumLbl, S(26), S(kHeaderH + 102), S(kClientW - 52), S(18), TRUE);
+                MoveWindow(m_rSumEdit, S(26), S(kHeaderH + 124), S(kClientW - 52), S(186), TRUE);
+            }
+            UpdateReadySummary();
+        }
+        if (page == 5) {
+            UpdateFinishTexts();
+            bool canLaunch = m_workSucceeded && m_mode != ActionMode::Uninstall && FileExists(InstallDir() + L"\\ydesk.exe");
+            ShowWindow(m_fChkLaunch, canLaunch ? SW_SHOW : SW_HIDE);
+        }
+        UpdateFooterButtons();
+        InvalidateRect(m_hwnd, nullptr, TRUE);
+    }
+
+    void PaintWizardChrome(HDC hdc) {
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+
+        // Fill base dialog background
+        FillRect(hdc, &rc, m_brushFace);
+
+        if (m_page == 0 || m_page == 5) {
+            // Left branded graphic sidebar (refined deep calm blue gradient)
+            TRIVERTEX v[2]{};
+            v[0].x = 0; v[0].y = 0;
+            v[0].Red = 0x1D00; v[0].Green = 0x3D00; v[0].Blue = 0x7200; v[0].Alpha = 0xFF00;
+            v[1].x = S(kSidebarW); v[1].y = S(kFooterY);
+            v[1].Red = 0x0E00; v[1].Green = 0x2200; v[1].Blue = 0x4400; v[1].Alpha = 0xFF00;
+            GRADIENT_RECT gr{0, 1};
+            GradientFill(hdc, v, 2, &gr, 1, GRADIENT_FILL_RECT_V);
+
+            // Subtle decorative frosted-accent strip & icon in sidebar
+            if (m_iconLarge) {
+                DrawIconEx(hdc, S((kSidebarW - 64) / 2), S(54), m_iconLarge, S(64), S(64), 0, nullptr, DI_NORMAL);
+            }
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            HGDIOBJ oldFont = SelectObject(hdc, m_fontHeader);
+            RECT tRc{S(12), S(132), S(kSidebarW - 12), S(158)};
+            DrawTextW(hdc, L"Your Desk", -1, &tRc, DT_CENTER | DT_SINGLELINE);
+            SelectObject(hdc, m_fontBody);
+            SetTextColor(hdc, RGB(182, 204, 236));
+            RECT vRc{S(12), S(158), S(kSidebarW - 12), S(180)};
+            DrawTextW(hdc, L"YDesk v1.0.1", -1, &vRc, DT_CENTER | DT_SINGLELINE);
+            RECT tagRc{S(14), S(kFooterY - 46), S(kSidebarW - 14), S(kFooterY - 14)};
+            SetTextColor(hdc, RGB(145, 174, 214));
+            DrawTextW(hdc, L"Windows 11\nOptical Glass", -1, &tagRc, DT_CENTER | DT_WORDBREAK);
+            SelectObject(hdc, oldFont);
+
+            // Pure white right content canvas
+            RECT rightPanel{S(kSidebarW), 0, rc.right, S(kFooterY)};
+            FillRect(hdc, &rightPanel, m_brushWhite);
+        } else {
+            // Classic white wizard header banner
+            RECT hdr{0, 0, rc.right, S(kHeaderH)};
+            FillRect(hdc, &hdr, m_brushWhite);
+
+            auto const& t = Text();
+            wchar_t const* hTitle = L"";
+            wchar_t const* hSub = L"";
+            if (m_page == 1) { hTitle = t.compHeader; hSub = t.compSub; }
+            else if (m_page == 2) { hTitle = t.dlHeader; hSub = t.dlSub; }
+            else if (m_page == 3) { hTitle = t.readyHeader; hSub = m_mode == ActionMode::Uninstall ? t.readySubUninstall : t.readySub; }
+            else if (m_page == 4) {
+                hTitle = m_mode == ActionMode::Uninstall ? t.progHeaderUninstall : t.progHeader;
+                hSub = m_mode == ActionMode::Uninstall ? t.progSubUninstall : t.progSub;
+            }
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ oldFont = SelectObject(hdc, m_fontHeader);
+            SetTextColor(hdc, RGB(24, 24, 24));
+            RECT tr{S(24), S(11), S(kClientW - 76), S(33)};
+            DrawTextW(hdc, hTitle, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(hdc, m_fontBody);
+            SetTextColor(hdc, RGB(96, 96, 96));
+            RECT sr{S(32), S(35), S(kClientW - 76), S(56)};
+            DrawTextW(hdc, hSub, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(hdc, oldFont);
+
+            if (m_iconHeader) {
+                DrawIconEx(hdc, S(kClientW - 56), S(14), m_iconHeader, S(36), S(36), 0, nullptr, DI_NORMAL);
+            }
+
+            // Header bottom divider
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(217, 217, 217));
+            HGDIOBJ oldPen = SelectObject(hdc, pen);
+            MoveToEx(hdc, 0, S(kHeaderH), nullptr);
+            LineTo(hdc, rc.right, S(kHeaderH));
+
+            // Crisp native white inset card for Defender Exclusion Guide on Page 2
+            if (m_page == 2) {
+                HGDIOBJ oldBrush = SelectObject(hdc, m_brushWhite);
+                Rectangle(hdc, S(26), S(kHeaderH + 134), S(kClientW - 26), S(kHeaderH + 270));
+                SelectObject(hdc, oldBrush);
+            }
+            SelectObject(hdc, oldPen);
+            DeleteObject(pen);
+        }
+
+        // Standard Windows Wizard bottom footer divider + subtle watermark
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(217, 217, 217));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        MoveToEx(hdc, 0, S(kFooterY), nullptr);
+        LineTo(hdc, rc.right, S(kFooterY));
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(128, 128, 128));
+        HGDIOBJ oldFont = SelectObject(hdc, m_fontBody);
+        RECT wm{S(16), S(kFooterY + 17), S(260), S(kFooterY + 37)};
+        DrawTextW(hdc, Text().footerBrand, -1, &wm, DT_LEFT | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+    }
+
+    void PickDownloadFolder() {
         IFileOpenDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
             DWORD opts = 0;
             dlg->GetOptions(&opts);
             dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
-            dlg->SetTitle(m_lang == Lang::Zh ? L"选择下载与离线包保存目录（建议已加入 Defender 排除项的目录）"
-                                             : L"Choose Download & Cache Folder (recommended: Defender-excluded folder)");
+            dlg->SetTitle(m_lang == Lang::Zh ? L"选择下载与离线包目录" : L"Choose Download & Cache Folder");
             if (!m_downloadDir.empty() && DirExists(m_downloadDir)) {
                 IShellItem* init = nullptr;
                 if (SUCCEEDED(SHCreateItemFromParsingName(m_downloadDir.c_str(), nullptr, IID_PPV_ARGS(&init))) && init) {
@@ -1044,8 +1738,9 @@ private:
                         m_downloadDir = path;
                         CoTaskMemFree(path);
                         m_explicitPkg.clear();
+                        SetWindowTextW(m_dDlEdit, m_downloadDir.c_str());
                         ScanLocalArchives();
-                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                        UpdateDownloadStatusLabel();
                     }
                     item->Release();
                 }
@@ -1054,7 +1749,7 @@ private:
         }
     }
 
-    void PickPackageDialog() {
+    void PickLocalZip() {
         wchar_t file[MAX_PATH]{};
         OPENFILENAMEW ofn{sizeof(ofn)};
         ofn.hwndOwner = m_hwnd;
@@ -1062,11 +1757,24 @@ private:
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        ofn.lpstrTitle = m_lang == Lang::Zh ? L"选择本地 YDesk 安装包或更新包 (.zip)" : L"Select Local YDesk Setup or Update Package (.zip)";
+        ofn.lpstrTitle = m_lang == Lang::Zh ? L"选择本地 YDesk 安装包或更新包 (.zip)" : L"Select Local YDesk Archive (.zip)";
         if (GetOpenFileNameW(&ofn)) {
             m_explicitPkg = file;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            UpdateDownloadStatusLabel();
         }
+    }
+
+    void PushProgress(HWND notifyHwnd, int permille, std::wstring const& status, std::wstring const& logLine = L"") {
+        {
+            std::lock_guard lock(m_uiMutex);
+            m_progressPermille = std::clamp(permille, 0, 1000);
+            m_liveStatus = status;
+            if (!logLine.empty()) {
+                if (!m_liveLog.empty()) m_liveLog += L"\r\n";
+                m_liveLog += logLine;
+            }
+        }
+        if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
     }
 
     bool QueryLatestRelease(ReleaseAssets& out, std::wstring const& cacheDir) {
@@ -1077,8 +1785,7 @@ private:
         DeleteFileW(jsonPath.c_str());
         if (json.empty()) return false;
 
-        auto tagAt = json.find("\"tag_name\"");
-        if (tagAt != std::string::npos) {
+        if (auto tagAt = json.find("\"tag_name\""); tagAt != std::string::npos) {
             std::string tag = JsonStringAfter(json, tagAt);
             while (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) tag.erase(tag.begin());
             out.version.assign(tag.begin(), tag.end());
@@ -1103,7 +1810,7 @@ private:
 
     bool VerifyOrDownloadAsset(HWND notifyHwnd, std::wstring const& url, std::wstring const& dir,
                                std::map<std::string, std::string> const& sums,
-                               float pctStart, float pctSpan, std::wstring& outPath) {
+                               int pmStart, int pmSpan, std::wstring& outPath) {
         auto const& t = Text();
         std::wstring name = SafeAssetFilename(url);
         if (name.empty()) return false;
@@ -1111,67 +1818,52 @@ private:
         std::string lowerName = LowerAscii(std::string(name.begin(), name.end()));
         auto sumIt = sums.find(lowerName);
 
-        // Reuse already-downloaded file in user's download folder if its SHA-256 matches!
         if (FileExists(dest) && sumIt != sums.end()) {
-            m_statusLine = std::wstring(t.stepVerifying) + name;
-            m_progress = pctStart;
-            if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
+            PushProgress(notifyHwnd, pmStart, std::wstring(t.stepVerify) + name);
             if (ComputeFileSha256(dest) == sumIt->second) {
+                PushProgress(notifyHwnd, pmStart + pmSpan, std::wstring(t.stepVerifiedOk) + name, std::wstring(t.stepVerifiedOk) + name);
                 outPath = dest;
                 return true;
             }
             DeleteFileW(dest.c_str());
         }
 
+        PushProgress(notifyHwnd, pmStart, std::wstring(t.stepDownload) + name, std::wstring(t.stepDownload) + name);
         ULONGLONG lastUi = 0;
         bool ok = DownloadUrlToFile(url, dest, m_cancel, [&](ULONG cur, ULONG total) {
             ULONGLONG now = GetTickCount64();
             if (now - lastUi < 120 && cur < total) return;
             lastUi = now;
-            float frac = (total > 0) ? std::clamp(static_cast<float>(cur) / static_cast<float>(total), 0.0f, 1.0f) : 0.0f;
-            m_progress = pctStart + pctSpan * frac;
+            int pm = pmStart + (total > 0 ? static_cast<int>((static_cast<double>(cur) / total) * pmSpan) : 0);
             wchar_t extra[96]{};
-            if (total > 0) {
-                swprintf_s(extra, L" (%.1f / %.1f MB)", cur / 1048576.0, total / 1048576.0);
-            } else if (cur > 0) {
-                swprintf_s(extra, L" (%.1f MB)", cur / 1048576.0);
-            }
-            m_statusLine = std::wstring(t.stepDownloading) + name + extra;
-            if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
+            if (total > 0) swprintf_s(extra, L" (%.1f / %.1f MB)", cur / 1048576.0, total / 1048576.0);
+            else if (cur > 0) swprintf_s(extra, L" (%.1f MB)", cur / 1048576.0);
+            PushProgress(notifyHwnd, pm, std::wstring(t.stepDownload) + name + extra);
         });
         if (!ok) return false;
 
         if (sumIt != sums.end()) {
-            m_statusLine = std::wstring(t.stepVerifying) + name;
-            m_progress = pctStart + pctSpan;
-            if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
-            std::string got = ComputeFileSha256(dest);
-            if (got != sumIt->second) {
+            PushProgress(notifyHwnd, pmStart + pmSpan, std::wstring(t.stepVerify) + name);
+            if (ComputeFileSha256(dest) != sumIt->second) {
                 DeleteFileW(dest.c_str());
-                m_statusLine = t.errVerifyFailed;
-                m_failed = true;
-                if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
+                m_lastError = t.errVerify;
+                PushProgress(notifyHwnd, pmStart + pmSpan, t.errVerify, t.errVerify);
                 return false;
             }
+            PushProgress(notifyHwnd, pmStart + pmSpan, std::wstring(t.stepVerifiedOk) + name, std::wstring(t.stepVerifiedOk) + name);
         }
         outPath = dest;
         return true;
     }
 
-    bool ExecuteWork(HWND notifyHwnd, bool uninstall, bool syncUpdateOnly) {
-        auto report = [&](float frac, std::wstring const& msg) {
-            m_progress = std::clamp(frac, 0.0f, 1.0f);
-            m_statusLine = msg;
-            if (notifyHwnd) PostMessageW(notifyHwnd, WM_SETUP_PROGRESS, 0, 0);
-        };
-
+    bool ExecuteWork(HWND notifyHwnd, ActionMode mode) {
+        auto const& t = Text();
         std::wstring dest = InstallDir();
         std::wstring data = DataDir();
-        auto const& t = Text();
-        m_failed = false;
+        m_lastError.clear();
 
-        if (uninstall) {
-            report(0.15f, t.stepStopping);
+        if (mode == ActionMode::Uninstall) {
+            PushProgress(notifyHwnd, 150, t.stepStop, t.stepStop);
             StopRunningYDeskProcesses(dest);
             std::wstring exe = dest + L"\\ydesk.exe";
             if (FileExists(exe)) {
@@ -1184,7 +1876,7 @@ private:
                     CloseHandle(pi.hProcess);
                 }
             }
-            report(0.60f, t.stepConfiguring);
+            PushProgress(notifyHwnd, 650, t.stepConfig, t.stepConfig);
             std::wstring ps = L"$ErrorActionPreference='SilentlyContinue'; "
                               L"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'YDesk'; "
                               L"$taskName = 'YDesk-Startup-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
@@ -1195,149 +1887,132 @@ private:
                               L"if (Test-Path $desk) { Remove-Item $desk -Force };";
             RunHiddenPowerShell(ps);
             m_installed = false;
-            report(1.0f, t.stepDoneUninstall);
+            PushProgress(notifyHwnd, 1000, t.stepDone, t.stepDone);
             return true;
         }
 
-        // Resolve archives to deploy (explicit local zip, local modular zips, or GitHub Releases download)
-        std::vector<std::wstring> archivesToExtract;
+        bool syncUpdateOnly = (mode == ActionMode::SyncUpdate);
+        std::vector<std::wstring> archives;
         bool useStagedCopy = false;
 
         if (!m_explicitPkg.empty() && FileExists(m_explicitPkg)) {
-            archivesToExtract.push_back(m_explicitPkg);
+            archives.push_back(m_explicitPkg);
         } else {
             ScanLocalArchives();
-            std::wstring dlDir = m_downloadDir;
             std::error_code ec;
-            fs::create_directories(dlDir, ec);
+            fs::create_directories(m_downloadDir, ec);
 
             if (syncUpdateOnly && !m_localUpdatePkg.empty()) {
-                archivesToExtract.push_back(m_localUpdatePkg);
+                archives.push_back(m_localUpdatePkg);
             } else if (!syncUpdateOnly && !m_localFullPkg.empty() && m_optPowerToys && m_optInject) {
-                archivesToExtract.push_back(m_localFullPkg);
+                archives.push_back(m_localFullPkg);
             } else if (!syncUpdateOnly && !m_stagedDir.empty()) {
                 useStagedCopy = true;
             } else {
-                // Modular mode: gather local zips first, download missing ones from GitHub Releases
                 bool needCore = true;
                 bool needPt = !syncUpdateOnly && m_optPowerToys;
-                bool needInject = (!syncUpdateOnly && m_optInject) || (syncUpdateOnly && DirExists(dest + L"\\Modules\\Inject"));
-
+                bool needInj = (!syncUpdateOnly && m_optInject) || (syncUpdateOnly && DirExists(dest + L"\\Modules\\Inject"));
                 std::wstring coreZip = m_localCorePkg;
                 std::wstring ptZip = needPt ? m_localPtPkg : L"";
-                std::wstring injZip = needInject ? m_localInjectPkg : L"";
+                std::wstring injZip = needInj ? m_localInjectPkg : L"";
                 std::wstring updZip = syncUpdateOnly ? m_localUpdatePkg : L"";
 
                 bool needRemote = syncUpdateOnly ? updZip.empty()
-                                                 : (coreZip.empty() || (needPt && ptZip.empty()) || (needInject && injZip.empty()));
+                                                 : (coreZip.empty() || (needPt && ptZip.empty()) || (needInj && injZip.empty()));
                 if (needRemote) {
-                    report(0.05f, t.stepQueryRelease);
+                    PushProgress(notifyHwnd, 40, t.stepQuery, t.stepQuery);
                     ReleaseAssets assets;
-                    if (!QueryLatestRelease(assets, dlDir)) {
-                        if (m_cancel.load()) { report(0.0f, t.errCancelled); m_failed = true; return false; }
-                        report(0.0f, t.errNoRelease);
-                        m_failed = true;
+                    if (!QueryLatestRelease(assets, m_downloadDir)) {
+                        m_lastError = m_cancel.load() ? t.errCancel : t.errNoRelease;
                         return false;
                     }
                     std::map<std::string, std::string> sums;
                     if (!assets.sumsUrl.empty()) {
-                        std::wstring sumsPath = dlDir + L"\\SHA256SUMS.txt";
+                        std::wstring sumsPath = m_downloadDir + L"\\SHA256SUMS.txt";
                         if (DownloadUrlToFile(assets.sumsUrl, sumsPath, m_cancel)) {
                             sums = ParseSha256Sums(ReadSmallFile(sumsPath));
                         }
                     }
-                    if (m_cancel.load()) { report(0.0f, t.errCancelled); m_failed = true; return false; }
+                    if (m_cancel.load()) { m_lastError = t.errCancel; return false; }
 
                     if (syncUpdateOnly) {
-                        std::wstring targetUrl = !assets.updateUrl.empty() ? assets.updateUrl : assets.coreUrl;
-                        if (targetUrl.empty() || !VerifyOrDownloadAsset(notifyHwnd, targetUrl, dlDir, sums, 0.08f, 0.44f, updZip)) {
-                            if (!m_failed) report(0.0f, m_cancel.load() ? t.errCancelled : t.errDownloadFailed);
-                            m_failed = true;
+                        std::wstring url = !assets.updateUrl.empty() ? assets.updateUrl : assets.coreUrl;
+                        if (url.empty() || !VerifyOrDownloadAsset(notifyHwnd, url, m_downloadDir, sums, 80, 460, updZip)) {
+                            if (m_lastError.empty()) m_lastError = m_cancel.load() ? t.errCancel : t.errDownload;
                             return false;
                         }
                     } else {
                         if (coreZip.empty()) {
                             std::wstring url = !assets.coreUrl.empty() ? assets.coreUrl : (!assets.fullUrl.empty() ? assets.fullUrl : assets.updateUrl);
-                            if (url.empty() || !VerifyOrDownloadAsset(notifyHwnd, url, dlDir, sums, 0.08f, 0.14f, coreZip)) {
-                                if (!m_failed) report(0.0f, m_cancel.load() ? t.errCancelled : t.errDownloadFailed);
-                                m_failed = true;
+                            if (url.empty() || !VerifyOrDownloadAsset(notifyHwnd, url, m_downloadDir, sums, 80, 140, coreZip)) {
+                                if (m_lastError.empty()) m_lastError = m_cancel.load() ? t.errCancel : t.errDownload;
                                 return false;
                             }
                         }
                         if (needPt && ptZip.empty() && !assets.powerToysUrl.empty()) {
-                            if (!VerifyOrDownloadAsset(notifyHwnd, assets.powerToysUrl, dlDir, sums, 0.22f, 0.24f, ptZip)) {
-                                if (!m_failed) report(0.0f, m_cancel.load() ? t.errCancelled : t.errDownloadFailed);
-                                m_failed = true;
+                            if (!VerifyOrDownloadAsset(notifyHwnd, assets.powerToysUrl, m_downloadDir, sums, 220, 260, ptZip)) {
+                                if (m_lastError.empty()) m_lastError = m_cancel.load() ? t.errCancel : t.errDownload;
                                 return false;
                             }
                         }
-                        if (needInject && injZip.empty() && !assets.injectUrl.empty()) {
-                            if (!VerifyOrDownloadAsset(notifyHwnd, assets.injectUrl, dlDir, sums, 0.46f, 0.08f, injZip)) {
-                                if (!m_failed) report(0.0f, m_cancel.load() ? t.errCancelled : t.errDownloadFailed);
-                                m_failed = true;
+                        if (needInj && injZip.empty() && !assets.injectUrl.empty()) {
+                            if (!VerifyOrDownloadAsset(notifyHwnd, assets.injectUrl, m_downloadDir, sums, 480, 70, injZip)) {
+                                if (m_lastError.empty()) m_lastError = m_cancel.load() ? t.errCancel : t.errDownload;
                                 return false;
                             }
                         }
                     }
                 }
-
-                if (syncUpdateOnly && !updZip.empty()) {
-                    archivesToExtract.push_back(updZip);
-                } else {
-                    if (needCore && !coreZip.empty()) archivesToExtract.push_back(coreZip);
-                    if (needPt && !ptZip.empty()) archivesToExtract.push_back(ptZip);
-                    if (needInject && !injZip.empty()) archivesToExtract.push_back(injZip);
+                if (syncUpdateOnly && !updZip.empty()) archives.push_back(updZip);
+                else {
+                    if (needCore && !coreZip.empty()) archives.push_back(coreZip);
+                    if (needPt && !ptZip.empty()) archives.push_back(ptZip);
+                    if (needInj && !injZip.empty()) archives.push_back(injZip);
                 }
             }
         }
 
         bool hasSelfCopy = FileExists(SelfDir() + L"\\ydesk.exe") && (_wcsicmp(SelfDir().c_str(), dest.c_str()) != 0);
-        if (archivesToExtract.empty() && !useStagedCopy && !hasSelfCopy && !m_installed) {
-            report(0.0f, t.errNoPackage);
-            m_failed = true;
+        if (archives.empty() && !useStagedCopy && !hasSelfCopy && !m_installed) {
+            m_lastError = t.errNoPkg;
             return false;
         }
-        if (m_cancel.load()) { report(0.0f, t.errCancelled); m_failed = true; return false; }
+        if (m_cancel.load()) { m_lastError = t.errCancel; return false; }
 
-        report(0.56f, t.stepStopping);
+        PushProgress(notifyHwnd, 580, t.stepStop, t.stepStop);
         StopRunningYDeskProcesses(dest);
 
         bool hadPtBefore = DirExists(dest + L"\\Modules\\PowerToys");
         bool hadInjBefore = DirExists(dest + L"\\Modules\\Inject");
 
-        report(0.62f, t.stepExtracting);
         fs::create_directories(dest);
         PrepareInUseFilesForOverwrite(dest);
 
-        if (!archivesToExtract.empty()) {
-            float step = 0.20f / static_cast<float>(archivesToExtract.size());
-            for (size_t i = 0; i < archivesToExtract.size(); ++i) {
-                auto const& zip = archivesToExtract[i];
-                report(0.62f + step * static_cast<float>(i), std::wstring(t.stepExtracting) + L" " + fs::path(zip).filename().wstring());
-                if (!ExtractArchive(zip, dest)) {
-                    report(0.0f, t.errExtractFailed);
-                    m_failed = true;
+        if (!archives.empty()) {
+            int span = 220 / static_cast<int>(archives.size());
+            for (size_t i = 0; i < archives.size(); ++i) {
+                std::wstring fn = fs::path(archives[i]).filename().wstring();
+                PushProgress(notifyHwnd, 610 + span * static_cast<int>(i), std::wstring(t.stepExtract) + fn, std::wstring(t.stepExtract) + fn);
+                if (!ExtractArchive(archives[i], dest)) {
+                    m_lastError = t.errExtract;
                     return false;
                 }
             }
         } else if (useStagedCopy) {
-            std::wstring psCopy = L"robocopy " + PsQuote(m_stagedDir) + L" " + PsQuote(dest) + L" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null; exit 0";
-            RunHiddenPowerShell(psCopy);
+            RunHiddenPowerShell(L"robocopy " + PsQuote(m_stagedDir) + L" " + PsQuote(dest) + L" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null; exit 0");
         } else if (hasSelfCopy) {
-            std::wstring psCopy = L"robocopy " + PsQuote(SelfDir()) + L" " + PsQuote(dest) + L" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null; exit 0";
-            RunHiddenPowerShell(psCopy);
+            RunHiddenPowerShell(L"robocopy " + PsQuote(SelfDir()) + L" " + PsQuote(dest) + L" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null; exit 0");
         }
 
-        // Keep installed ydesk-setup.exe current so Ydesk Settings can call it for in-place updates
         std::wstring installedSetup = dest + L"\\ydesk-setup.exe";
         if (_wcsicmp(SelfPath().c_str(), installedSetup.c_str()) != 0) {
             CopyFileW(SelfPath().c_str(), installedSetup.c_str(), FALSE);
         }
 
-        report(0.84f, t.stepConfiguring);
+        PushProgress(notifyHwnd, 850, t.stepConfig, t.stepConfig);
         bool freshSeed = m_optCurated && !m_installed && !m_hadPreferences;
-        bool seedPt = m_optPowerToys && (freshSeed || (m_optCurated && !hadPtBefore && DirExists(dest + L"\\Modules\\PowerToys")));
-        bool seedInj = m_optInject && (freshSeed || (m_optCurated && !hadInjBefore && DirExists(dest + L"\\Modules\\Inject")));
+        bool seedPt = !syncUpdateOnly && m_optPowerToys && (freshSeed || (m_optCurated && !hadPtBefore && DirExists(dest + L"\\Modules\\PowerToys")));
+        bool seedInj = !syncUpdateOnly && m_optInject && (freshSeed || (m_optCurated && !hadInjBefore && DirExists(dest + L"\\Modules\\Inject")));
         {
             std::wstring ini = SettingsIniPath();
             EnsureIniFile(ini);
@@ -1348,7 +2023,6 @@ private:
             WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
         }
 
-        // Seed DefaultProfile files ONLY if the user does not already have them in %LOCALAPPDATA%\YDesk
         std::wstring seedDir = dest + L"\\DefaultProfile";
         if (DirExists(seedDir)) {
             fs::create_directories(data);
@@ -1356,9 +2030,7 @@ private:
             for (auto const& name : {L"dock.tsv", L"launcher-layout.tsv", L"start-pins.txt", L"statusbar-layout.ini"}) {
                 fs::path srcFile = fs::path(seedDir) / name;
                 fs::path dstFile = fs::path(data) / name;
-                if (fs::exists(srcFile, ec) && !fs::exists(dstFile, ec)) {
-                    fs::copy_file(srcFile, dstFile, fs::copy_options::none, ec);
-                }
+                if (fs::exists(srcFile, ec) && !fs::exists(dstFile, ec)) fs::copy_file(srcFile, dstFile, fs::copy_options::none, ec);
             }
             if (m_optInject || DirExists(dest + L"\\Modules\\Inject")) {
                 fs::path srcInject = fs::path(seedDir) / L"inject";
@@ -1377,9 +2049,9 @@ private:
             }
         }
 
-        report(0.90f, t.stepPermissions);
-        std::wstring ptInstalledFlag = DirExists(dest + L"\\Modules\\PowerToys") ? L"$true" : L"$false";
-        std::wstring injInstalledFlag = DirExists(dest + L"\\Modules\\Inject") ? L"$true" : L"$false";
+        PushProgress(notifyHwnd, 920, t.stepAcl, t.stepAcl);
+        std::wstring ptFlag = DirExists(dest + L"\\Modules\\PowerToys") ? L"$true" : L"$false";
+        std::wstring injFlag = DirExists(dest + L"\\Modules\\Inject") ? L"$true" : L"$false";
         std::wstring psSetup = L"$ErrorActionPreference='Stop'; "
                                L"$dest = " + PsQuote(dest) + L"; "
                                L"$data = " + PsQuote(data) + L"; "
@@ -1404,321 +2076,163 @@ private:
                    L"  $journal = Join-Path $data 'install.json'; "
                    L"  $version = '" + std::wstring(kVersion) + L"'; $versionFile = Join-Path $dest 'version.txt'; "
                    L"  if (Test-Path -LiteralPath $versionFile) { $value = (Get-Content -LiteralPath $versionFile -Raw).Trim(); if ($value -match '^[0-9]+[.][0-9]+[.][0-9]+$') { $version = $value } }; "
-                   L"  [ordered]@{ version = $version; installedAt = (Get-Date).ToString('s'); language = '" + std::wstring(m_lang == Lang::Zh ? L"zh-CN" : L"en-US") + L"'; program = $dest; downloadDir = " + PsQuote(m_downloadDir) + L"; components = [ordered]@{ core = $true; powertoys = " + ptInstalledFlag + L"; inject = " + injInstalledFlag + L" }; sha256 = (Get-FileHash $exe).Hash } | ConvertTo-Json -Depth 4 | Out-File -LiteralPath $journal -Encoding utf8 "
+                   L"  [ordered]@{ version = $version; installedAt = (Get-Date).ToString('s'); language = '" + std::wstring(m_lang == Lang::Zh ? L"zh-CN" : L"en-US") + L"'; program = $dest; downloadDir = " + PsQuote(m_downloadDir) + L"; components = [ordered]@{ core = $true; powertoys = " + ptFlag + L"; inject = " + injFlag + L" }; sha256 = (Get-FileHash $exe).Hash } | ConvertTo-Json -Depth 4 | Out-File -LiteralPath $journal -Encoding utf8 "
                    L"};";
         RunHiddenPowerShell(psSetup);
 
-        std::wstring ydeskExe = dest + L"\\ydesk.exe";
-        if (FileExists(ydeskExe)) {
-            report(0.96f, t.stepStarting);
-            STARTUPINFOW si{sizeof(si)};
-            PROCESS_INFORMATION pi{};
-            std::wstring cmd = L"\"" + ydeskExe + L"\"";
-            if (CreateProcessW(ydeskExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dest.c_str(), &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
-        }
-
-        bool wasInstalled = m_installed;
-        m_installed = FileExists(ydeskExe);
-        report(1.0f, wasInstalled ? t.stepDoneUpdate : t.stepDoneInstall);
+        m_installed = FileExists(dest + L"\\ydesk.exe");
+        PushProgress(notifyHwnd, 1000, t.stepDone, t.stepDone);
         return true;
     }
 
-    void StartWorker(bool uninstall, bool syncUpdateOnly) {
+    void StartWorker() {
         if (m_busy) return;
         m_busy = true;
-        m_finished = false;
-        m_failed = false;
+        m_workSucceeded = false;
         m_cancel = false;
-        m_progress = 0.03f;
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+        {
+            std::lock_guard lock(m_uiMutex);
+            m_progressPermille = 15;
+            m_liveStatus.clear();
+            m_liveLog.clear();
+        }
+        SendMessageW(m_progBar, PBM_SETPOS, 15, 0);
+        SetWindowTextW(m_progStatus, L"");
+        SetWindowTextW(m_progLog, L"");
+        ShowPage(4);
+
         HWND hwnd = m_hwnd;
-        std::thread([this, hwnd, uninstall, syncUpdateOnly] {
+        ActionMode mode = m_mode;
+        std::thread([this, hwnd, mode] {
             bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-            bool ok = ExecuteWork(hwnd, uninstall, syncUpdateOnly);
+            bool ok = ExecuteWork(hwnd, mode);
             if (com) CoUninitialize();
             PostMessageW(hwnd, WM_SETUP_DONE, ok ? 1 : 0, 0);
         }).detach();
     }
 
-    void DrawTextBlock(std::wstring const& text, D2D1_RECT_F rect, float size, D2D1_COLOR_F color, bool bold = false,
-                       DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool monospace = false) {
-        if (!m_rt || !m_dwrite || text.empty()) return;
-        wchar_t const* font = monospace ? L"Consolas" : ((m_lang == Lang::Zh) ? L"Microsoft YaHei UI" : L"Segoe UI Variable Text");
-        IDWriteTextFormat* fmt = nullptr;
-        if (FAILED(m_dwrite->CreateTextFormat(font, nullptr, bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                                              DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &fmt)))
-            return;
-        fmt->SetTextAlignment(align);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        IDWriteInlineObject* ellipsis = nullptr;
-        if (SUCCEEDED(m_dwrite->CreateEllipsisTrimmingSign(fmt, &ellipsis)) && ellipsis) {
-            fmt->SetTrimming(&trim, ellipsis);
-        }
-        ID2D1SolidColorBrush* brush = nullptr;
-        m_rt->CreateSolidColorBrush(color, &brush);
-        if (brush) {
-            m_rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            brush->Release();
-        }
-        if (ellipsis) ellipsis->Release();
-        fmt->Release();
-    }
-
-    void FillRounded(D2D1_RECT_F rect, float radius, D2D1_COLOR_F fill, D2D1_COLOR_F stroke = {0, 0, 0, 0}, float strokeWidth = 1.0f) {
-        D2D1_ROUNDED_RECT rr{rect, radius, radius};
-        ID2D1SolidColorBrush* b = nullptr;
-        if (SUCCEEDED(m_rt->CreateSolidColorBrush(fill, &b))) {
-            m_rt->FillRoundedRectangle(rr, b);
-            b->Release();
-        }
-        if (stroke.a > 0.001f && SUCCEEDED(m_rt->CreateSolidColorBrush(stroke, &b))) {
-            m_rt->DrawRoundedRectangle(rr, b, strokeWidth);
-            b->Release();
+    void OnNext() {
+        if (m_page == 0) {
+            if (m_mode == ActionMode::Uninstall) ShowPage(3);
+            else if (m_mode == ActionMode::SyncUpdate) ShowPage(2);
+            else ShowPage(1);
+        } else if (m_page == 1) {
+            ShowPage(2);
+        } else if (m_page == 2) {
+            ShowPage(3);
+        } else if (m_page == 3) {
+            StartWorker();
+        } else if (m_page == 5) {
+            if (m_workSucceeded && m_mode != ActionMode::Uninstall &&
+                SendMessageW(m_fChkLaunch, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                LaunchInstalledYDesk();
+            }
+            DestroyWindow(m_hwnd);
         }
     }
 
-    void Render() {
-        if (!m_hwnd || !m_d2d) return;
-        RECT rc{};
-        GetClientRect(m_hwnd, &rc);
-        if (!m_rt) {
-            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-            props.dpiX = 96.0f * m_scale;
-            props.dpiY = 96.0f * m_scale;
-            D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
-                m_hwnd, D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top));
-            if (FAILED(m_d2d->CreateHwndRenderTarget(props, hwndProps, &m_rt))) return;
-        }
+    void OnBack() {
+        if (m_page == 1) ShowPage(0);
+        else if (m_page == 2) ShowPage(m_mode == ActionMode::SyncUpdate ? 0 : 1);
+        else if (m_page == 3) ShowPage(m_mode == ActionMode::Uninstall ? 0 : 2);
+        else if (m_page == 5 && !m_workSucceeded) ShowPage(3);
+    }
 
-        m_hits.clear();
-        m_rt->BeginDraw();
-        m_rt->Clear(D2D1::ColorF(0x0D121B));
-
-        auto const& t = Text();
-        float W = (rc.right - rc.left) / m_scale;
-
-        auto drawPill = [&](int id, wchar_t const* label, float l, float top, float r, float b,
-                            bool selected, bool accent = false, bool enabled = true, bool warn = false) {
-            bool hot = (m_hoverId == id) && enabled;
-            D2D1_COLOR_F fill = !enabled ? D2D1::ColorF(0x1B2330, 0.50f)
-                              : selected ? D2D1::ColorF(0x0A84FF, 0.95f)
-                              : accent   ? D2D1::ColorF(0x0A84FF, hot ? 1.0f : 0.90f)
-                              : warn     ? D2D1::ColorF(0x3A2D18, hot ? 0.95f : 0.80f)
-                                         : D2D1::ColorF(0x232F43, hot ? 0.96f : 0.78f);
-            D2D1_COLOR_F border = (selected || accent) ? D2D1::ColorF(0x66B2FF, 0.48f)
-                                : warn                 ? D2D1::ColorF(0xF5B841, 0.45f)
-                                                       : D2D1::ColorF(0xFFFFFF, hot ? 0.28f : 0.12f);
-            FillRounded({l, top, r, b}, 9, fill, border);
-            DrawTextBlock(label, {l + 6, top, r - 6, b}, 12.2f,
-                          D2D1::ColorF(warn ? 0xFFD98A : 0xFFFFFF, enabled ? 0.98f : 0.42f),
-                          selected || accent, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_hits.push_back({{l, top, r, b}, id, enabled});
-        };
-
-        // 1. Header Card + Language Switcher
-        FillRounded({16, 12, W - 16, 68}, 14, D2D1::ColorF(0x162030, 0.96f), D2D1::ColorF(0xFFFFFF, 0.12f));
-        FillRounded({28, 22, 64, 58}, 10, D2D1::ColorF(0x0A84FF, 0.92f));
-        DrawTextBlock(L"Y", {28, 22, 64, 58}, 21, D2D1::ColorF(0xFFFFFF), true, DWRITE_TEXT_ALIGNMENT_CENTER);
-        DrawTextBlock(t.windowTitle, {76, 17, W - 260, 41}, 16.0f, D2D1::ColorF(0xFFFFFF), true);
-        DrawTextBlock(t.subtitle, {76, 41, W - 260, 62}, 11.3f, D2D1::ColorF(0xA8B9D4));
-        drawPill(1, L"简体中文", W - 240, 24, W - 138, 54, m_lang == Lang::Zh, false, !m_busy);
-        drawPill(2, L"English", W - 130, 24, W - 28, 54, m_lang == Lang::En, false, !m_busy);
-
-        // 2. Environment Status Strip
-        FillRounded({16, 74, W - 16, 102}, 10, D2D1::ColorF(0x131B28, 0.95f), D2D1::ColorF(0xFFFFFF, 0.08f));
-        float statusRight = m_standalonePowerToys ? (W - 188) : (W - 28);
-        DrawTextBlock(m_installed ? t.statusDetectedInstalled : t.statusFreshInstall,
-                      {28, 75, statusRight, 101}, 11.8f,
-                      m_installed ? D2D1::ColorF(0x5CE0A0) : D2D1::ColorF(0x7AB8FF), true);
-        if (m_standalonePowerToys) {
-            FillRounded({W - 182, 78, W - 24, 98}, 8, D2D1::ColorF(0x3D2E14, 0.92f), D2D1::ColorF(0xF5B841, 0.45f));
-            DrawTextBlock(t.ptDetectedTag, {W - 178, 78, W - 28, 98}, 10.8f, D2D1::ColorF(0xFFD98A), true, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-
-        // 3. Card 1: Modular 3-Component Selection
-        FillRounded({16, 108, W - 16, 264}, 14, D2D1::ColorF(0x141C29, 0.96f), D2D1::ColorF(0xFFFFFF, 0.10f));
-        DrawTextBlock(t.compHeader, {28, 113, W - 28, 132}, 12.2f, D2D1::ColorF(0xE8F0FC), true);
-
-        auto drawComponent = [&](int id, float y, bool checked, bool locked, wchar_t const* title, wchar_t const* desc, bool amberDesc = false) {
-            bool hot = !locked && (m_hoverId == id) && !m_busy;
-            D2D1_COLOR_F rowFill = checked ? D2D1::ColorF(0x1A273B, hot ? 0.98f : 0.80f) : D2D1::ColorF(0x121824, hot ? 0.95f : 0.70f);
-            D2D1_COLOR_F rowBorder = checked ? D2D1::ColorF(0x0A84FF, hot ? 0.50f : 0.25f) : D2D1::ColorF(0xFFFFFF, hot ? 0.20f : 0.08f);
-            FillRounded({26, y, W - 26, y + 39}, 9, rowFill, rowBorder);
-            D2D1_COLOR_F boxFill = locked ? D2D1::ColorF(0x2D7A56) : (checked ? D2D1::ColorF(0x0A84FF) : D2D1::ColorF(0x243044));
-            FillRounded({36, y + 10, 54, y + 28}, 5, boxFill, D2D1::ColorF(0xFFFFFF, 0.25f));
-            if (checked) DrawTextBlock(L"✓", {36, y + 9, 54, y + 28}, 12.5f, D2D1::ColorF(0xFFFFFF), true, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTextBlock(title, {64, y + 2, W - 36, y + 20}, 12.2f, D2D1::ColorF(0xF2F6FC), true);
-            DrawTextBlock(desc, {64, y + 19, W - 36, y + 37}, 10.9f, amberDesc ? D2D1::ColorF(0xFFD27A) : D2D1::ColorF(0x9EB0CC));
-            if (!locked) m_hits.push_back({{26, y, W - 26, y + 39}, id, !m_busy});
-        };
-
-        drawComponent(100, 134, true, true, t.compCoreTitle, t.compCoreDesc);
-        drawComponent(101, 177, m_optPowerToys, false, t.compPtTitle,
-                      m_standalonePowerToys ? t.compPtDescDetected : t.compPtDesc, m_standalonePowerToys);
-        drawComponent(102, 220, m_optInject, false, t.compInjectTitle, t.compInjectDesc);
-
-        // 4. Card 2: Download Folder & Windows Defender Exclusion Guide
-        FillRounded({16, 272, W - 16, 418}, 14, D2D1::ColorF(0x141C29, 0.96f), D2D1::ColorF(0xFFFFFF, 0.10f));
-        DrawTextBlock(t.downloadDirLabel, {28, 280, 160, 306}, 12.0f, D2D1::ColorF(0xDCE6F7), true);
-        FillRounded({162, 280, W - 216, 306}, 7, D2D1::ColorF(0x0D131D), D2D1::ColorF(0xFFFFFF, 0.14f));
-        DrawTextBlock(m_downloadDir, {170, 280, W - 224, 306}, 11.2f, D2D1::ColorF(0xCFE0FA), false, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        drawPill(30, t.btnBrowseDir, W - 208, 280, W - 120, 306, false, false, !m_busy);
-        drawPill(3, t.btnPickPackage, W - 112, 280, W - 26, 306, false, false, !m_busy);
-
-        DrawTextBlock(t.defenderTitle, {28, 312, W - 28, 330}, 11.4f, D2D1::ColorF(0xF7C96B), true);
-        FillRounded({26, 333, W - 26, 374}, 8, D2D1::ColorF(0x0C1119), D2D1::ColorF(0xF5B841, 0.25f));
-        DrawTextBlock(std::wstring(t.defenderPath1Label) + m_downloadDir, {34, 335, W - 34, 353}, 11.0f, D2D1::ColorF(0xD8E6FA), false, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        DrawTextBlock(std::wstring(t.defenderPath2Label) + InstallDir(), {34, 354, W - 34, 372}, 11.0f, D2D1::ColorF(0xD8E6FA), false, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-
-        drawPill(31, t.btnOpenDefender, 26, 381, 208, 409, false, false, true, true);
-        drawPill(32, t.btnCopyDownloadPath, 216, 381, 362, 409, false, false, true);
-        drawPill(33, t.btnCopyInstallPath, 370, 381, 508, 409, false, false, true);
-        bool showCopied = GetTickCount64() < m_copiedUntil;
-        DrawTextBlock(showCopied ? m_copiedMsg : PackageSourceSummary(),
-                      {518, 381, W - 26, 409}, 10.8f,
-                      showCopied ? D2D1::ColorF(0x5CE0A0) : D2D1::ColorF(0x9BB1CF), showCopied);
-
-        // 5. Card 3: Install Preferences
-        FillRounded({16, 426, W - 16, 502}, 14, D2D1::ColorF(0x141C29, 0.96f), D2D1::ColorF(0xFFFFFF, 0.10f));
-        auto drawCheck = [&](int id, float l, float y, float r, bool checked, wchar_t const* text) {
-            bool hot = (m_hoverId == id) && !m_busy;
-            FillRounded({l, y + 4, l + 18, y + 22}, 5, checked ? D2D1::ColorF(0x0A84FF) : D2D1::ColorF(0x243044),
-                        D2D1::ColorF(0xFFFFFF, hot ? 0.35f : 0.18f));
-            if (checked) DrawTextBlock(L"✓", {l, y + 3, l + 18, y + 22}, 12.0f, D2D1::ColorF(0xFFFFFF), true, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTextBlock(text, {l + 26, y, r, y + 26}, 11.8f, D2D1::ColorF(0xDCE4F2));
-            m_hits.push_back({{l, y, r, y + 26}, id, !m_busy});
-        };
-        drawCheck(10, 28, 434, W - 28, m_optCurated, t.optDefaultExperience);
-        drawCheck(11, 28, 466, W * 0.50f, m_optAutostart, t.optAutostart);
-        drawCheck(12, W * 0.52f, 466, W - 28, m_optShortcuts, t.optDesktopShortcut);
-
-        // 6. Progress / Info Bar
-        FillRounded({16, 510, W - 16, 562}, 12, D2D1::ColorF(0x111722, 0.96f), D2D1::ColorF(0xFFFFFF, 0.08f));
-        if (m_busy || m_finished || !m_statusLine.empty()) {
-            float barW = (W - 60) * std::clamp(m_progress, 0.0f, 1.0f);
-            FillRounded({30, 519, W - 30, 529}, 5, D2D1::ColorF(0x212D40));
-            D2D1_COLOR_F barCol = m_failed ? D2D1::ColorF(0xE85A5A) : (m_finished ? D2D1::ColorF(0x34C759) : D2D1::ColorF(0x0A84FF));
-            if (barW > 4) FillRounded({30, 519, 30 + barW, 529}, 5, barCol);
-            DrawTextBlock(m_statusLine, {30, 533, W - 30, 557}, 11.8f,
-                          m_failed ? D2D1::ColorF(0xFF9A9A) : D2D1::ColorF(0xE4ECF8));
-        } else {
-            DrawTextBlock(t.notePreserve, {28, 514, W - 28, 558}, 11.2f, D2D1::ColorF(0x98AAC6));
-        }
-
-        // 7. Bottom Actions
+    void OnCancelRequest() {
         if (m_busy) {
-            drawPill(24, t.btnCancel, W - 140, 572, W - 16, 608, false, false, true);
-        } else if (m_installed) {
-            drawPill(22, t.btnUninstall, 16, 572, 194, 608, false, false, true);
-            drawPill(21, t.btnReinstallSelected, W - 374, 572, W - 196, 608, false, false, true);
-            drawPill(20, t.btnSyncUpdate, W - 186, 572, W - 16, 608, false, true, true);
-        } else {
-            drawPill(23, t.btnClose, 16, 572, 118, 608, false, false, true);
-            drawPill(21, t.btnInstallSelected, W - 238, 572, W - 16, 608, false, true, true);
+            m_cancel = true;
+            EnableWindow(m_btnCancel, FALSE);
+            return;
         }
-
-        if (m_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-            m_rt->Release();
-            m_rt = nullptr;
+        if (m_page == 5) {
+            DestroyWindow(m_hwnd);
+            return;
+        }
+        if (MessageBoxW(m_hwnd, Text().confirmCancelMsg, Text().confirmCancelTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+            DestroyWindow(m_hwnd);
         }
     }
 
-    int HitTest(float x, float y) const {
-        for (auto const& h : m_hits) {
-            if (h.enabled && x >= h.rect.left && x <= h.rect.right && y >= h.rect.top && y <= h.rect.bottom)
-                return h.id;
-        }
-        return 0;
-    }
-
-    void OnClick(int id) {
+    void OnCommand(WORD id, WORD code) {
         switch (id) {
-        case 1:
-            m_lang = Lang::Zh;
-            SetWindowTextW(m_hwnd, Text().windowTitle);
-            ApplyLanguageAndPreset(m_lang, false, m_optPowerToys, m_optInject);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+        case ID_BTN_NEXT:
+        case IDOK:
+            OnNext();
             break;
-        case 2:
-            m_lang = Lang::En;
-            SetWindowTextW(m_hwnd, Text().windowTitle);
-            ApplyLanguageAndPreset(m_lang, false, m_optPowerToys, m_optInject);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+        case ID_BTN_BACK:
+            OnBack();
             break;
-        case 3:
-            PickPackageDialog();
+        case ID_BTN_CANCEL:
+        case IDCANCEL:
+            OnCancelRequest();
             break;
-        case 30:
-            PickDownloadFolderDialog();
+        case ID_W_LANG_COMBO:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(m_wLangCombo, CB_GETCURSEL, 0, 0));
+                m_lang = (sel == 1) ? Lang::En : Lang::Zh;
+                RecreateFonts();
+                ApplyFontsToAll();
+                RefreshLocalizedText();
+            }
             break;
-        case 31: {
-            // Open Windows Security → Virus & threat protection settings (where Exclusions live)
+        case ID_W_RADIO_UPDATE:
+            m_mode = ActionMode::SyncUpdate;
+            break;
+        case ID_W_RADIO_INSTALL:
+            m_mode = ActionMode::InstallOrModify;
+            break;
+        case ID_W_RADIO_UNINSTALL:
+            m_mode = ActionMode::Uninstall;
+            break;
+        case ID_C_CHK_PT:
+            m_optPowerToys = (SendMessageW(m_cChkPt, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            UpdateComponentSizeLabel();
+            break;
+        case ID_C_CHK_INJ:
+            m_optInject = (SendMessageW(m_cChkInj, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            UpdateComponentSizeLabel();
+            break;
+        case ID_D_BTN_BROWSE:
+            PickDownloadFolder();
+            break;
+        case ID_D_BTN_ZIP:
+            PickLocalZip();
+            break;
+        case ID_D_BTN_DEFENDER: {
             auto r = reinterpret_cast<INT_PTR>(ShellExecuteW(m_hwnd, L"open", L"windowsdefender://threatsettings", nullptr, nullptr, SW_SHOWNORMAL));
             if (r <= 32) ShellExecuteW(m_hwnd, L"open", L"ms-settings:windowsdefender", nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
-        case 32: {
+        case ID_D_BTN_COPY_DL:
             CopyTextToClipboard(m_hwnd, m_downloadDir);
-            m_copiedMsg = Text().copiedDownloadToast;
-            m_copiedUntil = GetTickCount64() + 3500;
-            SetTimer(m_hwnd, 9, 3600, nullptr);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            m_toastMsg = Text().copiedDlToast;
+            m_toastUntil = GetTickCount64() + 3500;
+            SetTimer(m_hwnd, kToastTimerId, 3600, nullptr);
+            UpdateDownloadStatusLabel();
             break;
-        }
-        case 33: {
+        case ID_D_BTN_COPY_INST:
             CopyTextToClipboard(m_hwnd, InstallDir());
-            m_copiedMsg = Text().copiedInstallToast;
-            m_copiedUntil = GetTickCount64() + 3500;
-            SetTimer(m_hwnd, 9, 3600, nullptr);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            m_toastMsg = Text().copiedInstToast;
+            m_toastUntil = GetTickCount64() + 3500;
+            SetTimer(m_hwnd, kToastTimerId, 3600, nullptr);
+            UpdateDownloadStatusLabel();
             break;
-        }
-        case 101:
-            m_optPowerToys = !m_optPowerToys;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+        case ID_R_CHK_CURATED:
+            m_optCurated = (SendMessageW(m_rChkCurated, BM_GETCHECK, 0, 0) == BST_CHECKED);
             break;
-        case 102:
-            m_optInject = !m_optInject;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+        case ID_R_CHK_AUTOSTART:
+            m_optAutostart = (SendMessageW(m_rChkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
             break;
-        case 10:
-            m_optCurated = !m_optCurated;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            break;
-        case 11:
-            m_optAutostart = !m_optAutostart;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            break;
-        case 12:
-            m_optShortcuts = !m_optShortcuts;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            break;
-        case 20: // Sync Update In-Place
-            StartWorker(false, true);
-            break;
-        case 21: // Install / Repair Selected Components
-            StartWorker(false, false);
-            break;
-        case 22: // Uninstall
-            StartWorker(true, false);
-            break;
-        case 23:
-            PostQuitMessage(0);
-            break;
-        case 24:
-            m_cancel = true;
+        case ID_R_CHK_SHORTCUTS:
+            m_optShortcuts = (SendMessageW(m_rChkShortcuts, BM_GETCHECK, 0, 0) == BST_CHECKED);
             break;
         }
     }
 
     static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-        auto* self = reinterpret_cast<SetupWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        auto* self = reinterpret_cast<NativeWizard*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_NCCREATE) {
-            self = static_cast<SetupWindow*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            self = static_cast<NativeWizard*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         return self ? self->Proc(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
@@ -1728,45 +2242,69 @@ private:
         switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(hwnd, &ps);
-            Render();
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintWizardChrome(hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_TIMER:
-            if (wp == 9) { KillTimer(hwnd, 9); InvalidateRect(hwnd, nullptr, FALSE); }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            int id = GetDlgCtrlID(ctrl);
+            bool whiteSurface = ((m_page == 0 || m_page == 5) &&
+                                id != ID_BTN_BACK && id != ID_BTN_NEXT && id != ID_BTN_CANCEL) ||
+                                id == ID_D_DEF_GRP || id == ID_D_DEF_TEXT ||
+                                id == ID_D_BTN_DEFENDER || id == ID_D_BTN_COPY_DL || id == ID_D_BTN_COPY_INST;
+            if (id == ID_C_DESC_CORE || id == ID_C_DESC_PT || id == ID_C_DESC_INJ || id == ID_W_HINT || id == ID_D_DEF_TEXT) {
+                SetTextColor(hdc, RGB(90, 90, 90));
+            } else if (id == ID_C_PT_WARN) {
+                SetTextColor(hdc, RGB(154, 85, 0));
+            } else if (id == ID_D_STATUS && GetTickCount64() < m_toastUntil) {
+                SetTextColor(hdc, RGB(16, 124, 16));
+            } else {
+                SetTextColor(hdc, RGB(24, 24, 24));
+            }
+            if (whiteSurface) {
+                SetBkColor(hdc, RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(m_brushWhite);
+            }
+            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            return reinterpret_cast<LRESULT>(m_brushFace);
+        }
+        case WM_COMMAND:
+            OnCommand(LOWORD(wp), HIWORD(wp));
             return 0;
-        case WM_MOUSEMOVE: {
-            float x = GET_X_LPARAM(lp) / m_scale;
-            float y = GET_Y_LPARAM(lp) / m_scale;
-            int hit = HitTest(x, y);
-            if (hit != m_hoverId) {
-                m_hoverId = hit;
-                InvalidateRect(hwnd, nullptr, FALSE);
+        case WM_TIMER:
+            if (wp == kToastTimerId) {
+                KillTimer(hwnd, kToastTimerId);
+                UpdateDownloadStatusLabel();
             }
             return 0;
-        }
-        case WM_LBUTTONUP: {
-            float x = GET_X_LPARAM(lp) / m_scale;
-            float y = GET_Y_LPARAM(lp) / m_scale;
-            int hit = HitTest(x, y);
-            if (hit) OnClick(hit);
+        case WM_SETUP_PROGRESS: {
+            int pm = 0;
+            std::wstring st, lg;
+            {
+                std::lock_guard lock(m_uiMutex);
+                pm = m_progressPermille;
+                st = m_liveStatus;
+                lg = m_liveLog;
+            }
+            SendMessageW(m_progBar, PBM_SETPOS, pm, 0);
+            SetWindowTextW(m_progStatus, st.c_str());
+            SetWindowTextW(m_progLog, lg.c_str());
+            int len = GetWindowTextLengthW(m_progLog);
+            SendMessageW(m_progLog, EM_SETSEL, len, len);
+            SendMessageW(m_progLog, EM_SCROLLCARET, 0, 0);
             return 0;
         }
-        case WM_SETUP_PROGRESS:
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
         case WM_SETUP_DONE:
             m_busy = false;
-            m_finished = (wp != 0);
-            if (!m_finished) m_failed = true;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            m_workSucceeded = (wp != 0);
+            ShowPage(5);
             return 0;
         case WM_CLOSE:
-            if (m_busy) { m_cancel = true; return 0; }
-            DestroyWindow(hwnd);
+            OnCancelRequest();
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -1790,16 +2328,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (_wcsicmp(argv[i], L"--update") == 0) opts.updateMode = true;
         else if (_wcsicmp(argv[i], L"--uninstall") == 0) opts.uninstallMode = true;
         else if (_wcsicmp(argv[i], L"--silent") == 0) opts.silent = true;
-        else if (_wcsicmp(argv[i], L"--dry-run") == 0) {
-            opts.dryRun = true;
-            if (i + 1 < argc && argv[i + 1][0] != L'-') opts.dryRunFile = argv[++i];
-        }
         else if (_wcsicmp(argv[i], L"--no-powertoys") == 0) opts.optPowerToys = false;
         else if (_wcsicmp(argv[i], L"--no-inject") == 0) opts.optInject = false;
         else if (_wcsicmp(argv[i], L"--no-curated") == 0) opts.optCurated = false;
         else if (_wcsicmp(argv[i], L"--no-autostart") == 0) opts.optAutostart = false;
         else if (_wcsicmp(argv[i], L"--no-shortcuts") == 0) opts.optShortcuts = false;
-        else if (_wcsicmp(argv[i], L"--lang") == 0 && i + 1 < argc) {
+        else if (_wcsicmp(argv[i], L"--dry-run") == 0) {
+            opts.dryRun = true;
+            if (i + 1 < argc && argv[i + 1][0] != L'-') opts.dryRunFile = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--preview-page") == 0 && i + 1 < argc) {
+            opts.previewPage = _wtoi(argv[++i]);
+        } else if (_wcsicmp(argv[i], L"--lang") == 0 && i + 1 < argc) {
             ++i;
             opts.initialLang = (_wcsnicmp(argv[i], L"zh", 2) == 0) ? Lang::Zh : Lang::En;
             opts.langExplicit = true;
@@ -1815,8 +2354,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     LocalFree(argv);
 
-    SetupWindow app(instance, std::move(opts));
-    int code = app.Run();
+    NativeWizard wizard(instance, std::move(opts));
+    int code = wizard.Run();
     CoUninitialize();
     return code;
 }
