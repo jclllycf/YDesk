@@ -1,288 +1,252 @@
-// YDesk mod: Explorer folder sizes. The Size column of a Details view stays empty for folders; with this mod it shows
-// the total size of each folder's contents. Written from the described behaviour.
-//  - hooks CFSFolder::_GetSize in windows.storage.dll (address from inject\symbols.ini, resolved by ydesk-inject
-//    from Microsoft's symbols; refuses to hook when the DLL's identity or the function's first bytes differ);
-//  - a folder's size is computed on two background threads (never on Explorer's UI thread); until it is known the cell
-//    stays empty, then Explorer is told the item changed (SHChangeNotify) and the next query returns the number;
-//  - results are cached for two minutes; reparse-point folders (junctions, symlinks) are not entered; network
-//    locations are skipped; a folder that takes more than two minutes stays empty;
-//  - sizes are shown in the fitting unit (bytes, KB, MB, GB, TB) instead of always KB: the Size property's own
-//    FormatForDisplay (IPropertyDescription vtable, from propsys) is hooked for System.Size only;
-//  - crash guard: three starts in a row that did not stay alive for 30 s switch the mod off until YDesk re-enables it.
+// The Explorer adapter only reads size results and submits requests. Directory scanning and
+// cache serialization belong to ydesk-filesizes-worker.exe, outside the shell process.
 #include "../mod_runtime.h"
+#include "../filesizes_ipc.h"
+
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <propsys.h>
-#include <cstring>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <unordered_map>
-#include <vector>
+#include <wchar.h>
 
 namespace {
-struct Entry { int state = 0; unsigned long long size = 0; ULONGLONG at = 0; };  // 0 queued, 1 known, 2 unavailable
-std::mutex g_mutex; std::condition_variable g_wake;
-std::unordered_map<std::wstring, Entry> g_cache; std::deque<std::wstring> g_queue;
-std::atomic<bool> g_stop{false}; std::thread g_workers[4];
-constexpr ULONGLONG kFresh = 120000, kBudget = 120000;
-constexpr size_t kQueueLimit = 512;
+using namespace ydesk::filesizes;
+using GetSize = HRESULT(WINAPI*)(void*, ITEMID_CHILD const*, void const*, PROPVARIANT*);
 
-std::wstring DataDir() {
-    PWSTR local = nullptr; std::wstring p;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) p = std::wstring(local) + L"\\YDesk\\inject";
-    CoTaskMemFree(local); return p;
-}
-std::wstring Lower(std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; }
-std::wstring ReadIni(std::wstring const& file, wchar_t const* section, wchar_t const* key) { wchar_t buf[256]{}; GetPrivateProfileStringW(section, key, L"", buf, 256, file.c_str()); return buf; }
+GetSize g_original = nullptr;
+Shared* g_shared = nullptr;
+HANDLE g_pending = nullptr, g_cancel = nullptr, g_worker = nullptr;
+volatile LONG g_stopping = 1, g_calls = 0;
+SRWLOCK g_workerLock = SRWLOCK_INIT;
+wchar_t g_cacheFile[kPathSize]{};
 
-bool IsNetwork(std::wstring const& p) {
-    if (p.rfind(L"\\\\", 0) == 0) return true;
-    if (p.size() >= 2 && p[1] == L':') { wchar_t root[4] = {p[0], L':', L'\\', 0}; return GetDriveTypeW(root) == DRIVE_REMOTE; }
-    return false;
-}
+struct Callback {
+    Callback() noexcept { InterlockedIncrement(&g_calls); }
+    ~Callback() { InterlockedDecrement(&g_calls); }
+};
 
-// Total bytes of everything under 'path' (an absolute path), or false when it should not be shown. On the way, the totals of
-// the folders up to three levels below it are noted too (`inner`), so opening one of them shows its sizes at once.
-bool Measure(std::wstring const& path, unsigned long long& total, std::vector<std::pair<std::wstring, unsigned long long>>& inner) {
-    if (IsNetwork(path)) return false;
-    ULONGLONG start = GetTickCount64();
-    struct Node { int parent; int depth; unsigned long long bytes; std::wstring name; };
-    std::vector<Node> nodes;  // Deeper descendants contribute directly to their depth-three ancestor.
-    std::vector<std::pair<std::wstring, int>> pending;  // (directory, node index)
-    nodes.push_back({-1, 0, 0, {}}); pending.push_back({path, 0});
-    while (!pending.empty()) {
-        if (g_stop || GetTickCount64() - start > kBudget) return false;
-        auto [dir, index] = std::move(pending.back()); pending.pop_back();
-        std::wstring pattern = (dir.rfind(L"\\\\?\\", 0) == 0 ? L"" : L"\\\\?\\") + dir + L"\\*";
-        WIN32_FIND_DATAW data;
-        HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (find == INVALID_HANDLE_VALUE) { if (index == 0) return false; continue; }  // an unreadable subfolder counts as empty
-        int depth = nodes[index].depth;
-        do {
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // never follow junctions or symbolic links
-                std::wstring child = dir + L"\\" + data.cFileName;
-                int at = index;
-                if (depth < 3) {
-                    at = static_cast<int>(nodes.size());
-                    nodes.push_back({index, depth + 1, 0, child});
-                }
-                pending.push_back({std::move(child), at});
-            } else nodes[index].bytes += (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-            if (g_stop) { FindClose(find); return false; }
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
-    }
-    for (size_t i = nodes.size(); i-- > 1;) nodes[nodes[i].parent].bytes += nodes[i].bytes;  // children always come after their parent
-    total = nodes[0].bytes;
-    for (size_t i = 1; i < nodes.size(); ++i) inner.emplace_back(std::move(nodes[i].name), nodes[i].bytes);
-    return true;
-}
-
-// Sizes survive Explorer restarts: known totals are kept in inject\filesizes-cache.txt ("bytes<TAB>path" lines) and shown
-// at once next time (then measured again in the background).
-std::atomic<bool> g_dirty{false}; std::thread g_saver, g_guardTimer;
-std::condition_variable g_shutdown;
-bool StoppedWithin(std::chrono::seconds interval) {
-    std::unique_lock lock(g_mutex);
-    return g_shutdown.wait_for(lock, interval, [] { return g_stop.load(); });
-}
-std::wstring CacheFile() { return DataDir() + L"\\filesizes-cache.txt"; }
-void LoadCache() {
-    HANDLE file = CreateFileW(CacheFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER size{}; GetFileSizeEx(file, &size);
-    if (size.QuadPart <= 0 || size.QuadPart > 64ll * 1024 * 1024) { CloseHandle(file); return; }
-    std::wstring text(static_cast<size_t>(size.QuadPart) / sizeof(wchar_t), L'\0'); DWORD got = 0;
-    ReadFile(file, text.data(), static_cast<DWORD>(size.QuadPart), &got, nullptr); CloseHandle(file);
-    std::lock_guard lock(g_mutex);
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t end = text.find(L'\n', pos); if (end == std::wstring::npos) end = text.size();
-        size_t tab = text.find(L'\t', pos);
-        if (tab != std::wstring::npos && tab < end) g_cache[text.substr(tab + 1, end - tab - 1)] = Entry{1, wcstoull(text.c_str() + pos, nullptr, 10), 0};  // at 0: stale, re-measured when asked
-        pos = end + 1;
-    }
-}
-void SaveCache() {
-    std::wstring text;
-    {
-        std::lock_guard lock(g_mutex);
-        size_t n = 0;
-        for (auto const& [key, e] : g_cache) if (e.state == 1 && n++ < 50000) text += std::to_wstring(e.size) + L"\t" + key + L"\n";
-    }
-    std::wstring tmp = CacheFile() + L".tmp";
-    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD put = 0; WriteFile(file, text.data(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &put, nullptr); CloseHandle(file);
-    MoveFileExW(tmp.c_str(), CacheFile().c_str(), MOVEFILE_REPLACE_EXISTING);
-}
-
-void Worker() {
-    for (;;) {
-        std::wstring path;
-        {
-            std::unique_lock lock(g_mutex);
-            g_wake.wait(lock, [] { return g_stop.load() || !g_queue.empty(); });
-            if (g_stop) return;
-            path = std::move(g_queue.front()); g_queue.pop_front();
-        }
-        unsigned long long size = 0; bool ok = false;
-        std::vector<std::pair<std::wstring, unsigned long long>> inner;
-        DWORD attrs = GetFileAttributesW(path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ok = Measure(path, size, inner);
-        bool changed;
-        {
-            std::lock_guard lock(g_mutex);
-            ULONGLONG now = GetTickCount64();
-            auto& e = g_cache[Lower(path)];
-            changed = ok && !(e.state == 1 && e.size == size);
-            e.state = ok ? 1 : 2; e.size = size; e.at = now;
-            for (auto& [p, bytes] : inner) g_cache[Lower(p)] = Entry{1, bytes, now};
-        }
-        if (ok) g_dirty = true;
-        if (changed && !g_stop) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path.c_str(), nullptr);  // Explorer asks again and now finds the number
-    }
-}
-
-using GetSize_t = HRESULT(WINAPI*)(void*, ITEMID_CHILD const*, void const*, PROPVARIANT*);
-GetSize_t g_getSize = nullptr;
-
-bool FolderPath(void* folder, ITEMID_CHILD const* child, std::wstring& out) {
+bool FolderPath(void* folder, ITEMID_CHILD const* child, wchar_t (&path)[kPathSize]) noexcept {
     auto* unknown = static_cast<IUnknown*>(folder);
-    IPersistFolder2* persist = nullptr; IShellFolder* shell = nullptr; bool ok = false;
-    if (SUCCEEDED(unknown->QueryInterface(IID_IPersistFolder2, reinterpret_cast<void**>(&persist))) && persist) {
-        PIDLIST_ABSOLUTE pidl = nullptr;
-        if (SUCCEEDED(persist->GetCurFolder(&pidl)) && pidl) {
-            wchar_t parent[2048]{};
-            if (SHGetPathFromIDListEx(pidl, parent, 2048, GPFIDL_DEFAULT) && parent[0] &&
-                SUCCEEDED(unknown->QueryInterface(IID_IShellFolder, reinterpret_cast<void**>(&shell))) && shell) {
-                STRRET name{};
-                wchar_t leaf[MAX_PATH]{};
-                if (SUCCEEDED(shell->GetDisplayNameOf(child, SHGDN_INFOLDER | SHGDN_FORPARSING, &name)) && SUCCEEDED(StrRetToBufW(&name, child, leaf, MAX_PATH)) && leaf[0]) {
-                    out = parent; if (out.back() != L'\\') out += L'\\'; out += leaf;
-                    if (out.rfind(L"\\\\?\\", 0) == 0) out.erase(0, 4);
-                    ok = true;
-                }
-            }
-            CoTaskMemFree(pidl);
-        }
-    }
-    if (shell) shell->Release();
-    if (persist) persist->Release();
+    IPersistFolder2* persist = nullptr;
+    if (FAILED(unknown->QueryInterface(IID_IPersistFolder2, reinterpret_cast<void**>(&persist))) || !persist) return false;
+    PIDLIST_ABSOLUTE parent = nullptr;
+    auto folderResult = persist->GetCurFolder(&parent);
+    persist->Release();
+    if (FAILED(folderResult) || !parent) { CoTaskMemFree(parent); return false; }
+
+    PIDLIST_ABSOLUTE full = ILCombine(parent, child);
+    CoTaskMemFree(parent);
+    if (!full) return false;
+    bool ok = SHGetPathFromIDListEx(full, path, ARRAYSIZE(path), GPFIDL_DEFAULT) && path[0];
+    ILFree(full);
     return ok;
 }
 
-// System.Size {B725F130-47EF-101A-A5F1-02608C9EEBAC},12
-constexpr PROPERTYKEY kSizeKey{{0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 12};
-using Format_t = HRESULT(STDMETHODCALLTYPE*)(IPropertyDescription*, REFPROPVARIANT, PROPDESC_FORMAT_FLAGS, LPWSTR*);
-Format_t g_format = nullptr;
-HRESULT STDMETHODCALLTYPE HookFormat(IPropertyDescription* self, REFPROPVARIANT value, PROPDESC_FORMAT_FLAGS flags, LPWSTR* out) {
-    if (!g_stop && out && (value.vt == VT_UI8 || value.vt == VT_UI4)) {
-        PROPERTYKEY key{};
-        if (SUCCEEDED(self->GetPropertyKey(&key)) && !std::memcmp(&key, &kSizeKey, sizeof(key))) {
-            unsigned long long bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
-            wchar_t text[64]{};
-            bool ok = bytes < 1024 ? (wsprintfW(text, L"%d KB", bytes ? 1 : 0), true)  // never bytes: KB is the smallest unit
-                                   : SUCCEEDED(StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, text, 64));
-            if (ok) {
-                size_t n = (wcslen(text) + 1) * sizeof(wchar_t);
-                if (auto* m = static_cast<LPWSTR>(CoTaskMemAlloc(n))) { std::memcpy(m, text, n); *out = m; return S_OK; }
-            }
-        }
-    }
-    return g_format(self, value, flags, out);
-}
-void HookSizeFormat() {
-    using Get_t = HRESULT(WINAPI*)(REFPROPERTYKEY, REFIID, void**);
-    HMODULE ps = GetModuleHandleW(L"propsys.dll"); if (!ps) ps = LoadLibraryW(L"propsys.dll");
-    auto get = ps ? reinterpret_cast<Get_t>(GetProcAddress(ps, "PSGetPropertyDescription")) : nullptr;
-    IPropertyDescription* d = nullptr;
-    if (!get || FAILED(get(kSizeKey, __uuidof(IPropertyDescription), reinterpret_cast<void**>(&d))) || !d) return;
-    void** vtable = *reinterpret_cast<void***>(d);
-    MH_CreateHook(vtable[22], reinterpret_cast<void*>(&HookFormat), reinterpret_cast<void**>(&g_format));  // FormatForDisplay
-    d->Release();
+unsigned PathHash(wchar_t const* path) noexcept {
+    unsigned hash = 2166136261u;
+    for (; *path; ++path) hash = (hash ^ *path) * 16777619u;
+    return hash;
 }
 
-bool ReadOrQueueSize(std::wstring path, ULONGLONG now, PROPVARIANT& value) {
-    auto key = Lower(path);
-    std::lock_guard lock(g_mutex);
-    auto it = g_cache.find(key);
-    if (it != g_cache.end()) {
-        auto const& cached = it->second;
-        if (cached.state == 1) {
-            value.vt = VT_UI8;
-            value.uhVal.QuadPart = cached.size;
+void RequestSize(wchar_t const (&path)[kPathSize], PROPVARIANT& out) noexcept {
+    constexpr unsigned probes = 16;
+    auto start = PathHash(path) % kSlots;
+    auto now = GetTickCount64();
+    Slot* available = nullptr;
+    ULONGLONG oldest = now;
+    for (unsigned i = 0; i < probes; ++i) {
+        auto& slot = g_shared->slots[(start + i) % kSlots];
+        if (!TryLock(slot)) continue;
+        if (slot.state != Empty && !wcscmp(slot.path, path)) {
+            if (slot.known) {
+                out.vt = VT_UI8;
+                out.uhVal.QuadPart = slot.bytes;
+            }
+            slot.touchedAt = now;
+            if (slot.state >= Ready && now - slot.measuredAt >= kFreshMs) {
+                const auto oldState = slot.state;
+                slot.state = Requested;
+                if (!ReleaseSemaphore(g_pending, 1, nullptr)) slot.state = oldState;
+            }
+            Unlock(slot);
+            return;
         }
-        if (cached.state == 0 || now - cached.at <= kFresh) return false;
+        if ((slot.state == Empty || slot.state >= Ready) && slot.touchedAt < oldest) {
+            available = &slot;
+            oldest = slot.touchedAt;
+        }
+        Unlock(slot);
     }
-    // Keep a rejected request eligible to retry when a worker frees a slot.
-    if (g_queue.size() >= kQueueLimit) return false;
-    g_queue.push_back(std::move(path));
-    if (it == g_cache.end()) {
-        try { g_cache.emplace(std::move(key), Entry{0, 0, now}); }
-        catch (...) { g_queue.pop_back(); throw; }
-    } else {
-        auto& cached = it->second;
-        if (cached.state == 2) cached.state = 0;
-        cached.at = now;
+
+    if (!available || !TryLock(*available)) return;
+    if ((available->state == Empty || available->state >= Ready) && available->touchedAt == oldest) {
+        wcscpy_s(available->path, ARRAYSIZE(available->path), path);
+        available->known = FALSE;
+        available->touchedAt = now;
+        available->state = Requested;
+        if (!ReleaseSemaphore(g_pending, 1, nullptr)) available->state = Empty;
     }
-    return true;
+    Unlock(*available);
 }
 
 HRESULT WINAPI HookGetSize(void* folder, ITEMID_CHILD const* child, void const* idFolder, PROPVARIANT* value) {
-    HRESULT hr = g_getSize(folder, child, idFolder, value);
-    if (hr != S_OK || !value || value->vt != VT_EMPTY || g_stop) return hr;  // files (and anything already answered) stay as Windows has them
-    try {
-        std::wstring path;
-        if (FolderPath(folder, child, path) && ReadOrQueueSize(std::move(path), GetTickCount64(), *value)) g_wake.notify_one();
-    } catch (...) {}
+    Callback hold;
+    auto hr = g_original(folder, child, idFolder, value);
+    if (hr == S_OK && folder && child && value && value->vt == VT_EMPTY &&
+        InterlockedCompareExchange(&g_stopping, 0, 0) == 0) {
+        wchar_t path[kPathSize]{};
+        if (FolderPath(folder, child, path) && TryAcquireSRWLockShared(&g_workerLock)) {
+            if (g_shared) RequestSize(path, *value);
+            ReleaseSRWLockShared(&g_workerLock);
+        }
+    }
     return hr;
 }
 
-bool Init() {
-    std::wstring dir = DataDir(), cache = dir + L"\\symbols.ini", guard = dir + L"\\filesizes-guard.ini";
-    int starts = GetPrivateProfileIntW(L"guard", L"starts", 0, guard.c_str());
-    if (starts >= 3) return false;  // it kept dying: stay off until YDesk resets the guard when the mod is switched on again
-    HMODULE module = GetModuleHandleW(L"windows.storage.dll"); if (!module) module = LoadLibraryW(L"windows.storage.dll");
-    if (!module) return false;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(module); auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(module) + dos->e_lfanew);
-    wchar_t stamp[32], size[32]; wsprintfW(stamp, L"%08X", nt->FileHeader.TimeDateStamp); wsprintfW(size, L"%08X", nt->OptionalHeader.SizeOfImage);
-    if (ReadIni(cache, L"windows.storage", L"stamp") != stamp || ReadIni(cache, L"windows.storage", L"size") != size) return false;
-    std::wstring rvaText = ReadIni(cache, L"windows.storage", L"getsize"), bytesText = ReadIni(cache, L"windows.storage", L"bytes");
-    if (rvaText.empty() || bytesText.size() != 24) return false;
-    BYTE* target = reinterpret_cast<BYTE*>(module) + wcstoul(rvaText.c_str(), nullptr, 16);
-    for (int i = 0; i < 12; ++i) { wchar_t pair[3] = {bytesText[i * 2], bytesText[i * 2 + 1], 0}; if (target[i] != static_cast<BYTE>(wcstoul(pair, nullptr, 16))) return false; }
-    wchar_t count[16]; wsprintfW(count, L"%d", starts + 1); WritePrivateProfileStringW(L"guard", L"starts", count, guard.c_str());  // counted only once everything matched and we are about to hook
-    if (MH_CreateHook(target, reinterpret_cast<void*>(&HookGetSize), reinterpret_cast<void**>(&g_getSize)) != MH_OK) return false;
-    HookSizeFormat();
-    LoadCache();
-    g_stop = false;
-    for (auto& t : g_workers) t = std::thread(Worker);
-    g_saver = std::thread([] {
-        while (!StoppedWithin(std::chrono::seconds(20))) if (g_dirty.exchange(false)) SaveCache();
-    });
-    g_guardTimer = std::thread([guard] {
-        if (!StoppedWithin(std::chrono::seconds(30))) WritePrivateProfileStringW(L"guard", L"starts", L"0", guard.c_str());
-    });
-    return true;
+bool OwnWorkerPath(wchar_t (&path)[kPathSize]) noexcept {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&OwnWorkerPath), &self)) return false;
+    auto n = GetModuleFileNameW(self, path, ARRAYSIZE(path));
+    auto* file = n && n < ARRAYSIZE(path) ? wcsrchr(path, L'\\') : nullptr;
+    if (!file) return false;
+    constexpr wchar_t worker[] = L"ydesk-filesizes-worker.exe";
+    return wcscpy_s(file + 1, ARRAYSIZE(path) - (file + 1 - path), worker) == 0;
 }
 
-void Shutdown() {
-    { std::lock_guard lock(g_mutex); g_stop = true; }
-    g_shutdown.notify_all();
-    g_wake.notify_all();
-    if (g_saver.joinable()) g_saver.join();
-    if (g_guardTimer.joinable()) g_guardTimer.join();
-    for (auto& t : g_workers) if (t.joinable()) t.join();
-    if (g_dirty.exchange(false)) SaveCache();
+bool StartWorker(wchar_t const* cache) noexcept {
+    wchar_t path[kPathSize]{};
+    if (!OwnWorkerPath(path)) return false;
+
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(Shared), nullptr);
+    if (!mapping) return false;
+    g_shared = static_cast<Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
+    if (g_shared) {
+        g_shared->protocol = kProtocol;
+        wcscpy_s(g_shared->cachePath, ARRAYSIZE(g_shared->cachePath), cache);
+    }
+    g_pending = CreateSemaphoreW(&inherit, 0, kSlots, nullptr);
+    g_cancel = CreateEventW(&inherit, TRUE, FALSE, nullptr);
+    HANDLE parent = nullptr;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent, SYNCHRONIZE, TRUE, 0);
+    HANDLE send[]{mapping, g_pending, parent, g_cancel};
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    auto attributes = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, size));
+    if (attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
+        startup.lpAttributeList = attributes;
+        if (g_shared && g_pending && g_cancel && parent &&
+            UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, send, sizeof(send), nullptr, nullptr)) {
+            wchar_t command[kPathSize + 100]{};
+            int written = swprintf(command, ARRAYSIZE(command), L"\"%ls\" %llx %llx %llx %llx", path,
+                static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(mapping)),
+                static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(g_pending)),
+                static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(parent)),
+                static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(g_cancel)));
+            PROCESS_INFORMATION pi{};
+            if (written > 0 && CreateProcessW(path, command, nullptr, nullptr, TRUE,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &startup.StartupInfo, &pi)) {
+                CloseHandle(pi.hThread);
+                g_worker = pi.hProcess;
+            }
+        }
+        DeleteProcThreadAttributeList(attributes);
+    }
+    if (attributes) HeapFree(GetProcessHeap(), 0, attributes);
+    if (parent) CloseHandle(parent);
+    CloseHandle(mapping);
+    if (g_pending) SetHandleInformation(g_pending, HANDLE_FLAG_INHERIT, 0);
+    if (g_cancel) SetHandleInformation(g_cancel, HANDLE_FLAG_INHERIT, 0);
+    return g_worker != nullptr;
+}
+
+void StopWorker() noexcept {
+    if (g_cancel) SetEvent(g_cancel);
+    if (g_worker) {
+        if (WaitForSingleObject(g_worker, 1500) == WAIT_TIMEOUT) {
+            TerminateProcess(g_worker, ERROR_TIMEOUT);
+            WaitForSingleObject(g_worker, 500);
+        }
+        CloseHandle(g_worker);
+    }
+    if (g_shared) UnmapViewOfFile(g_shared);
+    if (g_pending) CloseHandle(g_pending);
+    if (g_cancel) CloseHandle(g_cancel);
+    g_shared = nullptr;
+    g_worker = g_pending = g_cancel = nullptr;
+}
+
+bool RuntimePath(wchar_t (&out)[kPathSize], wchar_t const* file) noexcept {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return false;
+    int n = swprintf(out, ARRAYSIZE(out), L"%ls\\YDesk\\inject\\%ls", local, file);
+    CoTaskMemFree(local);
+    return n > 0;
+}
+
+void WaitForUnload(HANDLE unload) noexcept {
+    unsigned restarts = 0;
+    while (g_worker) {
+        HANDLE signals[]{unload, g_worker};
+        auto began = GetTickCount64();
+        if (WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
+        if (GetTickCount64() - began >= 30000) restarts = 0;
+        AcquireSRWLockExclusive(&g_workerLock);
+        StopWorker();
+        ReleaseSRWLockExclusive(&g_workerLock);
+        while (!g_worker && restarts < 3 && WaitForSingleObject(unload, 1000) == WAIT_TIMEOUT) {
+            ++restarts;
+            AcquireSRWLockExclusive(&g_workerLock);
+            if (!StartWorker(g_cacheFile)) StopWorker();
+            ReleaseSRWLockExclusive(&g_workerLock);
+        }
+    }
+    WaitForSingleObject(unload, INFINITE);
+}
+
+void Shutdown() noexcept {
+    InterlockedExchange(&g_stopping, 1);
+    while (InterlockedCompareExchange(&g_calls, 0, 0) != 0) Sleep(5);
+    StopWorker();
+}
+
+void* ResolveTarget() noexcept {
+    wchar_t symbols[kPathSize]{};
+    if (!RuntimePath(symbols, L"symbols.ini")) return nullptr;
+    auto module = GetModuleHandleW(L"windows.storage.dll");
+    if (!module) module = LoadLibraryExW(L"windows.storage.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return nullptr;
+    auto* base = reinterpret_cast<BYTE*>(module);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    constexpr wchar_t section[] = L"windows.storage";
+    wchar_t stamp[16]{}, size[16]{}, rvaText[16]{}, bytes[32]{};
+    GetPrivateProfileStringW(section, L"stamp", L"", stamp, ARRAYSIZE(stamp), symbols);
+    GetPrivateProfileStringW(section, L"size", L"", size, ARRAYSIZE(size), symbols);
+    GetPrivateProfileStringW(section, L"getsize", L"", rvaText, ARRAYSIZE(rvaText), symbols);
+    GetPrivateProfileStringW(section, L"bytes", L"", bytes, ARRAYSIZE(bytes), symbols);
+    auto imageSize = nt->OptionalHeader.SizeOfImage;
+    if (wcstoul(stamp, nullptr, 16) != nt->FileHeader.TimeDateStamp ||
+        wcstoul(size, nullptr, 16) != imageSize || wcslen(bytes) != 24) return nullptr;
+    auto rva = wcstoul(rvaText, nullptr, 16);
+    if (!rva || imageSize < 12 || rva > imageSize - 12) return nullptr;
+    for (int i = 0; i < 12; ++i) {
+        wchar_t pair[]{bytes[i * 2], bytes[i * 2 + 1], L'\0'};
+        if (base[rva + i] != static_cast<BYTE>(wcstoul(pair, nullptr, 16))) return nullptr;
+    }
+    return base + rva;
+}
+
+bool Init() noexcept {
+    auto target = ResolveTarget();
+    if (!target || MH_CreateHook(target, reinterpret_cast<void*>(&HookGetSize), reinterpret_cast<void**>(&g_original)) != MH_OK)
+        return false;
+    if (!RuntimePath(g_cacheFile, L"filesizes-cache.txt") || !StartWorker(g_cacheFile)) { Shutdown(); return false; }
+    InterlockedExchange(&g_stopping, 0);
+    return true;
 }
 }  // namespace
 
-YD_DEFINE_MOD(L"filesizes", Init, Shutdown)
+YD_DEFINE_MOD_WITH_WAIT(L"filesizes", Init, Shutdown, WaitForUnload)

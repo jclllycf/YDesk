@@ -142,7 +142,7 @@ class LiquidGlass {
 public:
     // `behind` (optional) adds the windows under the shelf to the wallpaper.
     LiquidGlass(Gpu const& gpu, WallpaperSource const& wallpaper, BehindWindows const* behind, LiquidStyle const& style, float scale,
-                GlassEngine engine = ConfiguredGlassEngine())
+                GlassEngine engine = ConfiguredGlassEngine(), bool verifyStudioFactory = false)
         : m_gpu(gpu), m_wallpaper(wallpaper), m_behind(behind), m_style(style), m_scale(scale), m_engine(engine) {
         // 磨砂玻璃 (Settings > Material): the panel glass frosted, as the saved Win+N look (blur 3), wherever it is made.
         if (FrostedMaterial() && m_style.role == GlassRole::Readable && m_style.blur < 2.0f) m_style.blur = 3.0f;
@@ -251,7 +251,7 @@ public:
         // Studio's glass: the same two inputs as the field (the scene and a
         // soft copy), its own shader. Without it the glass field draws.
         if (engine == GlassEngine::Studio) {
-            if (RegisterGlassStudio(gpu.D2DFactory()) && SUCCEEDED(dc->CreateEffect(CLSID_YGlassStudio, m_field.put())) &&
+            if (RegisterGlassStudio(gpu.D2DFactory(), verifyStudioFactory) && SUCCEEDED(dc->CreateEffect(CLSID_YGlassStudio, m_field.put())) &&
                 SUCCEEDED(dc->CreateEffect(interop::CLSID_GaussianBlur, m_fieldSoft.put()))) {
                 m_fieldSoft->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
                 m_field->SetInputEffect(1, m_fieldSoft.get());

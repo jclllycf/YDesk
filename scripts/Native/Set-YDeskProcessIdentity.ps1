@@ -1,6 +1,6 @@
 # Adds the shared product identity and the friendly Task Manager description to
 # YDesk-owned executables. Run on a build or release copy before signing.
-param([Parameter(Mandatory)][string[]]$Exe, [version]$Version = '1.0.1.0', [switch]$SkipUnknown)
+param([Parameter(Mandatory)][string[]]$Exe, [version]$Version = '1.0.2.0', [switch]$SkipUnknown)
 $ErrorActionPreference = 'Stop'
 $descriptions = @{
     'ydesk.exe' = 'Ydesk'
@@ -9,6 +9,7 @@ $descriptions = @{
     'ydesk-pt-host.exe' = 'Ydesk PowerToys Host'
     'ydesk-pkg.exe' = 'Ydesk Package Helper'
     'ydesk-inject.exe' = 'Ydesk Shell Integration'
+    'ydesk-filesizes-worker.exe' = 'Ydesk Folder Sizes Worker'
     'pinyin-glass-preview.exe' = 'Ydesk Input Background'
     'hardware-jelly-preview.exe' = 'Ydesk Volume Background'
     'ydesk-pt-attach.exe' = 'Ydesk PowerToys Appearance Helper'

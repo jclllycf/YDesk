@@ -81,7 +81,7 @@ SOFTWARE.
 
 ## 4. Microsoft PowerToys
 
-- **Used in:** Optional Component 2 (`YDesk-PowerToys-v1.0.1.zip` — curated PowerToys modules hosted via `ydesk-pt-host.exe` / `ydesk-pkg.exe`, plus native `awake_module.h` behavior reference)
+- **Used in:** Optional Component 2 (`YDesk-PowerToys-v1.0.2.zip` — curated PowerToys modules hosted via `ydesk-pt-host.exe` / `ydesk-pkg.exe`, plus native `awake_module.h` behavior reference)
 - **Source:** https://github.com/microsoft/PowerToys
 - **License:** MIT License
 

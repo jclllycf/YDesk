@@ -13,6 +13,7 @@ inline constexpr wchar_t kPinyinReceiverClass[] = L"YDeskPinyinGlassPreview";
 inline constexpr wchar_t kHardwareReceiverClass[] = L"YDeskHardwareOsdGlass";
 inline constexpr wchar_t kHardwareMode[] = L"YDesk.HardwareOsdStyle.Mode";
 inline constexpr wchar_t kHardwareReady[] = L"YDesk.HardwareOsdStyle.Seen";
+inline constexpr wchar_t kNativeVolumeReady[] = L"YDesk.HardwareOsdStyle.VolumeHookReady";
 inline constexpr wchar_t kPinyinApplied[] = L"YDesk.PinyinGlass.Applied";
 inline constexpr wchar_t kPinyinCandidateOwner[] = L"YDesk.PinyinGlass.CandidateOwner";
 inline constexpr wchar_t kPinyinExpressiveFrameView[] = L"YDesk.PinyinGlass.ExpressiveFrameView";

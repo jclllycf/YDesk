@@ -43,10 +43,60 @@ public:
     // refuses (no capture support), leaving the glass on its tint alone.
     bool Start() {
         HWND desktop = FindWindowW(L"Progman", nullptr);
-        if (!desktop) return false;
+        DWORD pid = 0;
+        if (!desktop || !GetWindowThreadProcessId(desktop, &pid)) return false;
+        if (m_session && desktop == m_captureWindow && pid == m_capturePid) return true;
+        return StartCapture(desktop, pid, false);
+    }
+
+    // Settings survives an Explorer restart. Keep the current picture while
+    // the shell is down and bind to its replacement once it is available.
+    void SetCaptureSuspended(bool suspended) {
+        m_captureSuspended = suspended;
+        if (!suspended) m_nextCaptureCheck = 0;
+    }
+
+    void RefreshCapture() {
+        ULONGLONG now = GetTickCount64();
+        if (m_captureSuspended || now < m_nextCaptureCheck) return;
+        m_nextCaptureCheck = now + 500;
+        HWND desktop = FindWindowW(L"Progman", nullptr);
+        DWORD pid = 0;
+        if (!desktop || !GetWindowThreadProcessId(desktop, &pid)) return;
+        if (m_session && desktop == m_captureWindow && pid == m_capturePid) return;
+        StartCapture(desktop, pid, true);
+    }
+
+    // The material lab: a fixed picture instead of the captured desktop
+    // (nothing is captured), its top-left at `origin` in "screen" pixels.
+    void UseStill(winrt::com_ptr<ID2D1Bitmap1> const& bitmap, POINT origin) {
+        Stop();
+        m_bitmap = bitmap;
+        m_origin = origin;
+        m_frames++;
+        for (auto const& listener : m_listeners) listener();
+    }
+
+    void Stop() {
+        if (m_pool && m_frameToken.value) m_pool.FrameArrived(m_frameToken);
+        if (m_session) m_session.Close();
+        if (m_pool) m_pool.Close();
+        m_session = nullptr;
+        m_pool = nullptr;
+        m_item = nullptr;
+        m_texture = nullptr;
+        m_pendingBitmap = nullptr;
+        m_frameToken = {};
+        m_captureWindow = nullptr;
+        m_capturePid = 0;
+    }
+
+private:
+    bool StartCapture(HWND desktop, DWORD pid, bool keepFrame) {
+        Stop();
         RECT rect{};
-        GetWindowRect(desktop, &rect);
-        m_origin = {rect.left, rect.top};
+        if (!GetWindowRect(desktop, &rect)) return false;
+        m_captureOrigin = {rect.left, rect.top};
         try {
             auto factory = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>();
             winrt::com_ptr<interop::IGraphicsCaptureItemInterop> itemInterop;
@@ -63,10 +113,18 @@ public:
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            winrt::com_ptr<ID2D1Bitmap1> bitmap;
             if (SUCCEEDED(m_gpu.D3D()->CreateTexture2D(&desc, nullptr, m_texture.put()))) {
                 auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
                                                      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-                if (FAILED(m_gpu.Dc()->CreateBitmapFromDxgiSurface(m_texture.as<IDXGISurface>().get(), &props, m_bitmap.put()))) m_bitmap = nullptr;
+                if (FAILED(m_gpu.Dc()->CreateBitmapFromDxgiSurface(m_texture.as<IDXGISurface>().get(), &props, bitmap.put()))) bitmap = nullptr;
+            }
+            if (keepFrame) {
+                if (!bitmap) { Stop(); return false; }
+                m_pendingBitmap = std::move(bitmap);
+            } else {
+                m_bitmap = std::move(bitmap);
+                m_origin = m_captureOrigin;
             }
             m_pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
                 m_gpu.Device(), winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
@@ -77,50 +135,35 @@ public:
             // (Wallpaper Engine) scene smoothly; a still wallpaper sends no frames.
             // (Windows moving behind the dock are followed at display rate.)
             try { m_session.MinUpdateInterval(std::chrono::milliseconds(33)); } catch (...) {}
+            m_captureWindow = desktop;
+            m_capturePid = pid;
+            m_captureSize = size;
             m_frameToken = m_pool.FrameArrived({this, &WallpaperSource::OnFrame});
             m_session.StartCapture();
             return true;
         } catch (winrt::hresult_error const&) {
+            Stop();
             if (m_useCompositionSurface) m_surface = m_gpu.NewSurface(1, 1);
             return false;
         }
     }
 
-    // The material lab: a fixed picture instead of the captured desktop
-    // (nothing is captured), its top-left at `origin` in "screen" pixels.
-    void UseStill(winrt::com_ptr<ID2D1Bitmap1> const& bitmap, POINT origin) {
-        Stop();
-        m_bitmap = bitmap;
-        m_origin = origin;
-        m_frames++;
-        for (auto const& listener : m_listeners) listener();
-    }
-
-    void Stop() {
-        if (m_pool) {
-            m_pool.FrameArrived(m_frameToken);
-            m_session.Close();
-            m_pool.Close();
-            m_session = nullptr;
-            m_pool = nullptr;
-        }
-    }
-
-private:
     void OnFrame(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool,
                  winrt::Windows::Foundation::IInspectable const&) {
+        if (pool != m_pool) return;
         Busy busy(L"wallpaper: copying a frame");
         PerfScope perf(L"wallpaper frame (+listeners)");
         auto frame = pool.TryGetNextFrame();
-        if (!frame) return;
+        if (!frame || m_captureSuspended) return;
         winrt::com_ptr<interop::IDirect3DDxgiInterfaceAccess> access;
         if (FAILED(winrt::get_unknown(frame.Surface())->QueryInterface(interop::IID_IDirect3DDxgiInterfaceAccess, access.put_void()))) return;
         winrt::com_ptr<ID3D11Texture2D> source;
         if (FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()))) return;
 
         auto size = frame.ContentSize();
+        if (size.Width <= 0 || size.Height <= 0 || size.Width > m_captureSize.Width || size.Height > m_captureSize.Height) return;
         D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.Width), static_cast<UINT>(size.Height), 1};
-        if (m_surface && (!m_surfaceUsers.empty() || m_frames == 0)) {
+        if (m_surface && (!m_surfaceUsers.empty() || m_frames == 0 || m_pendingBitmap)) {
             winrt::com_ptr<interop::ICompositionDrawingSurfaceInterop> surface;
             winrt::check_hresult(winrt::get_unknown(m_surface)->QueryInterface(interop::IID_ICompositionDrawingSurfaceInterop, surface.put_void()));
             winrt::com_ptr<IDXGISurface> target;
@@ -131,6 +174,10 @@ private:
             surface->EndDraw();
         }
         if (m_texture) m_gpu.Context()->CopySubresourceRegion(m_texture.get(), 0, 0, 0, 0, source.get(), 0, &box);
+        if (m_pendingBitmap) {
+            m_bitmap = std::move(m_pendingBitmap);
+            m_origin = m_captureOrigin;
+        }
         m_frames++;
         for (auto const& listener : m_listeners) listener();
     }
@@ -143,10 +190,16 @@ private:
     wuc::CompositionDrawingSurface m_surface{nullptr};
     winrt::com_ptr<ID3D11Texture2D> m_texture;
     winrt::com_ptr<ID2D1Bitmap1> m_bitmap;
+    winrt::com_ptr<ID2D1Bitmap1> m_pendingBitmap;
     std::vector<std::function<void()>> m_listeners;
     mutable std::vector<void const*> m_surfaceUsers;  // a usage hint, so const callers may set it
     winrt::event_token m_frameToken{};
-    POINT m_origin{};
+    HWND m_captureWindow = nullptr;
+    DWORD m_capturePid = 0;
+    POINT m_origin{}, m_captureOrigin{};
+    winrt::Windows::Graphics::SizeInt32 m_captureSize{};
+    ULONGLONG m_nextCaptureCheck = 0;
+    bool m_captureSuspended = false;
     UINT64 m_frames = 0;
 };
 

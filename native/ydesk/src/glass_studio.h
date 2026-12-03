@@ -557,13 +557,20 @@ private:
 
 // Registers the effect with YDesk's Direct2D factory (once). False if the
 // shader or the registration fails: callers draw the glass field instead.
-inline bool RegisterGlassStudio(ID2D1Factory1* factory) {
+inline bool RegisterGlassStudio(ID2D1Factory1* factory, bool verifyFactory = false) {
     static ID2D1Factory1* registered = nullptr;
     static bool ok = false;
     if (!factory) return false;
-    if (registered == factory) return ok;
-    registered = factory;
-    ok = false;
+    if (verifyFactory) {
+        // The volume island can replace its compositor and receive a new
+        // factory at the old address. Query the live factory in that path.
+        winrt::com_ptr<ID2D1Properties> properties;
+        if (SUCCEEDED(factory->GetEffectProperties(CLSID_YGlassStudio, properties.put()))) return true;
+    } else if (registered == factory) return ok;
+    if (!verifyFactory) {
+        registered = factory;
+        ok = false;
+    }
     if (GlassStudioShader().empty()) return false;
     static wchar_t const kXml[] =
         L"<?xml version='1.0'?>"
@@ -581,7 +588,7 @@ inline bool RegisterGlassStudio(ID2D1Factory1* factory) {
         Log(L"Studio glass: effect registration failed %08X", static_cast<unsigned>(hr));
         return false;
     }
-    ok = true;
+    if (!verifyFactory) ok = true;
     return true;
 }
 

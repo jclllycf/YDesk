@@ -1,4 +1,4 @@
-// Your Desk (YDesk) Native Windows Setup Wizard (ydesk-setup.exe / YDesk-Setup-v1.0.1.exe)
+// Your Desk (YDesk) Native Windows Setup Wizard (ydesk-setup.exe / YDesk-Setup-v1.0.2.exe)
 // Classic multi-page Windows Installer wizard using native Win32 ComCtl32 v6 controls:
 //   Page 0: Welcome, language selector & operation mode (Install / Sync Update / Uninstall)
 //   Page 1: Modular 3-component selection (Core, Curated PowerToys, System Injection)
@@ -37,7 +37,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"1.0.1";
+constexpr wchar_t kVersion[] = L"1.0.2";
 constexpr wchar_t kDefaultRepo[] = L"jclllycf/YDesk";
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 101;
 constexpr UINT WM_SETUP_DONE = WM_APP + 102;
@@ -205,8 +205,8 @@ struct Strings {
 };
 
 constexpr Strings kZh{
-    L"Your Desk (YDesk) 安装程序 v1.0.1",
-    L"Your Desk (YDesk) v1.0.1",
+    L"Your Desk (YDesk) 安装程序 v1.0.2",
+    L"Your Desk (YDesk) v1.0.2",
     L"< 上一步(&B)",
     L"下一步(&N) >",
     L"安装(&I)",
@@ -216,7 +216,7 @@ constexpr Strings kZh{
     L"取消",
 
     L"欢迎使用 Your Desk (YDesk) 安装向导",
-    L"本向导将在您的 Windows 11 电脑上安装 Your Desk (YDesk) v1.0.1。\r\n\r\n"
+    L"本向导将在您的 Windows 11 电脑上安装 Your Desk (YDesk) v1.0.2。\r\n\r\n"
     L"Your Desk 仅安装于当前用户空间，无需管理员权限、不替换系统资源管理器，所有改动均支持随时一键还原。",
     L"检测到您的电脑已安装 Your Desk (YDesk)。\r\n\r\n"
     L"您可以直接原地同步更新（100% 保留程序坞固定项、应用收纳与个人设置），也可以增删组件或完整卸载。",
@@ -302,8 +302,8 @@ constexpr Strings kZh{
 };
 
 constexpr Strings kEn{
-    L"Your Desk (YDesk) Setup v1.0.1",
-    L"Your Desk (YDesk) v1.0.1",
+    L"Your Desk (YDesk) Setup v1.0.2",
+    L"Your Desk (YDesk) v1.0.2",
     L"< &Back",
     L"&Next >",
     L"&Install",
@@ -313,7 +313,7 @@ constexpr Strings kEn{
     L"Cancel",
 
     L"Welcome to the Your Desk Setup Wizard",
-    L"This wizard will install Your Desk (YDesk) v1.0.1 on your Windows 11 PC.\r\n\r\n"
+    L"This wizard will install Your Desk (YDesk) v1.0.2 on your Windows 11 PC.\r\n\r\n"
     L"Your Desk installs per-user with no administrator rights required, never replaces Explorer, and is 100% reversible.",
     L"An existing Your Desk (YDesk) installation was detected.\r\n\r\n"
     L"You can update in place (preserving 100% of your Dock pins, Apps layout & settings), modify components, or uninstall.",
@@ -1049,8 +1049,8 @@ public:
         if (m_opts.previewPage >= 0 && m_opts.previewPage <= 5) {
             if (m_opts.previewPage == 4) {
                 SendMessageW(m_progBar, PBM_SETPOS, 540, 0);
-                SetWindowTextW(m_progStatus, (std::wstring(Text().stepDownload) + L"YDesk-PowerToys-v1.0.1.zip (262.4 / 486.9 MB)").c_str());
-                SetWindowTextW(m_progLog, L"[1/4] Querying GitHub Releases v1.0.1...\r\n[2/4] SHA-256 verified: YDesk-Core-v1.0.1.zip\r\n[3/4] Downloading YDesk-PowerToys-v1.0.1.zip (54%)...");
+                SetWindowTextW(m_progStatus, (std::wstring(Text().stepDownload) + L"YDesk-PowerToys-v1.0.2.zip (262.4 / 486.9 MB)").c_str());
+                SetWindowTextW(m_progLog, L"[1/4] Querying GitHub Releases v1.0.2...\r\n[2/4] SHA-256 verified: YDesk-Core-v1.0.2.zip\r\n[3/4] Downloading YDesk-PowerToys-v1.0.2.zip (54%)...");
             } else if (m_opts.previewPage == 5) {
                 m_workSucceeded = true;
             }
@@ -1644,7 +1644,7 @@ private:
             SelectObject(hdc, m_fontBody);
             SetTextColor(hdc, RGB(182, 204, 236));
             RECT vRc{S(12), S(158), S(kSidebarW - 12), S(180)};
-            DrawTextW(hdc, L"YDesk v1.0.1", -1, &vRc, DT_CENTER | DT_SINGLELINE);
+            DrawTextW(hdc, L"YDesk v1.0.2", -1, &vRc, DT_CENTER | DT_SINGLELINE);
             RECT tagRc{S(14), S(kFooterY - 46), S(kSidebarW - 14), S(kFooterY - 14)};
             SetTextColor(hdc, RGB(145, 174, 214));
             DrawTextW(hdc, L"Windows 11\nOptical Glass", -1, &tagRc, DT_CENTER | DT_WORDBREAK);

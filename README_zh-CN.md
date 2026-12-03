@@ -50,8 +50,8 @@ Your Desk 将安装包拆分为 **3 个独立组件**。安装程序 `YDesk-Setu
 
 ### 方式一：使用模块化图形安装器（推荐）
 
-1. 前往 [**GitHub Releases**](https://github.com/jclllycf/YDesk/releases/latest) 下载 **`YDesk-Setup-v1.0.1.exe`**（仅约 1.6 MB）。
-2. 双击运行 `YDesk-Setup-v1.0.1.exe`，在右上角切换 **简体中文** / **English**。
+1. 前往 [**GitHub Releases**](https://github.com/jclllycf/YDesk/releases/latest) 下载 **`YDesk-Setup-v1.0.2.exe`**（仅约 1.6 MB）。
+2. 双击运行 `YDesk-Setup-v1.0.2.exe`，在欢迎页下拉框切换 **简体中文** / **English**。
 3. **勾选所需组件：** 默认三项全选；若本机已安装原版 PowerToys，可取消勾选「精选 PowerToys 效率工具集」。
 4. **选择下载目录并提前添加 Windows Defender 排除项（关键步骤）：**
    - 点击 **「选择目录…」**，在任意盘符选一个用于存放安装包的文件夹（例如 `D:\YDesk-Downloads`）。
@@ -61,7 +61,7 @@ Your Desk 将安装包拆分为 **3 个独立组件**。安装程序 `YDesk-Setu
      2. **② 默认安装目录**：`C:\Users\<你的用户名>\AppData\Local\Programs\YDesk`
 5. 点击 **「开始下载并安装所选组件」**。安装器会自动从 GitHub Releases 拉取你勾选的模块压缩包，逐一校验 `SHA256SUMS.txt` 完整性，完成部署与权限配置并自动启动 YDesk。
 
-> **离线安装：** 也可以提前在 Releases 下载 `YDesk-Core-v1.0.1.zip`（及按需下载 `YDesk-PowerToys-v1.0.1.zip` / `YDesk-Inject-v1.0.1.zip`）放到同一目录中，安装器会自动识别并离线校验部署。
+> **离线安装：** 也可以提前在 Releases 下载 `YDesk-Core-v1.0.2.zip`（及按需下载 `YDesk-PowerToys-v1.0.2.zip` / `YDesk-Inject-v1.0.2.zip`）放到同一目录中，安装器会自动识别并离线校验部署。
 
 > **关于代码签名证书与杀软误报：** 商业代码签名证书可以缓解 SmartScreen「未知发布者」弹窗，但无法彻底消除 Windows Defender 对跨进程注入/钩子行为的启发式误报。所有发布文件均开源可自编译且附带 SHA-256 校验，详见 [SECURITY.md](SECURITY.md)。
 
@@ -130,7 +130,7 @@ Your Desk 将安装包拆分为 **3 个独立组件**。安装程序 `YDesk-Setu
 .\scripts\ControlCenter\Build-ControlCenterStandalone.ps1
 
 # 打包完整模块化 GitHub Release 产物（Setup、Core、PowerToys、Inject、Update 与 SHA256SUMS.txt）
-.\scripts\Native\New-YDeskRelease.ps1 -Version 1.0.1
+.\scripts\Native\New-YDeskRelease.ps1 -Version 1.0.2
 ```
 
 ### 仓库结构

@@ -27,7 +27,7 @@ Because Windows Defender's cloud & behavioral heuristics monitor cross-process D
 
 1. **Verify Checksums:** Every official release includes `SHA256SUMS.txt`. You can verify any downloaded file before running it:
    ```powershell
-   Get-FileHash .\YDesk-Setup-v1.0.1.exe -Algorithm SHA256
+   Get-FileHash .\YDesk-Setup-v1.0.2.exe -Algorithm SHA256
    ```
    Or build directly from the source code in this repository using `scripts/Native/New-YDeskRelease.ps1`.
 2. **Exclude Two Folders in Windows Security Before Downloading Components:**
@@ -71,7 +71,7 @@ If you discover a security vulnerability in Your Desk (YDesk), please open a pri
 
 1. **校验 SHA-256 哈希：** 每个正式 Release 均提供 `SHA256SUMS.txt`，运行前可自行核对，或直接用本仓库源码自行编译：
    ```powershell
-   Get-FileHash .\YDesk-Setup-v1.0.1.exe -Algorithm SHA256
+   Get-FileHash .\YDesk-Setup-v1.0.2.exe -Algorithm SHA256
    ```
 2. **下载组件前先添加双目录排除项：**
    运行 `YDesk-Setup` 后，先在任意盘符选择你的下载目录（如 `D:\YDesk-Downloads`），然后点击界面内的 **「打开安全中心排除项」**（`windowsdefender://threatsettings`）→ 向下滚动至 **排除项 → 添加或删除排除项 → 添加排除项 → 文件夹**，利用 Setup 提供的快捷复制按钮依次添加以下**两个目录**：

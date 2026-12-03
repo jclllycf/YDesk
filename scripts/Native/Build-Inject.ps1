@@ -20,7 +20,10 @@ if ($LASTEXITCODE) { throw 'ydesk-inject.exe' }
 & (Join-Path $PSScriptRoot 'Set-YDeskProcessIdentity.ps1') -Exe (Join-Path $out 'ydesk-inject.exe')
 foreach ($mod in Get-ChildItem (Join-Path $src 'mods') -Filter *.cpp) {
     $id = $mod.BaseName
-    & $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -shared -static -DUNICODE -D_UNICODE $mod.FullName $objs -I $src -o (Join-Path $out "Mods\ydmod-$id.dll") -lole32 -lshell32 -lshlwapi -luuid -loleaut32 -ladvapi32
+    $flags = if ($id -eq 'filesizes') { @('-fno-exceptions', '-fno-rtti', '-nostdlib++') } else { @() }
+    & $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -shared -static -DUNICODE -D_UNICODE @flags $mod.FullName $objs -I $src -o (Join-Path $out "Mods\ydmod-$id.dll") -lole32 -lshell32 -lshlwapi -luuid -loleaut32 -ladvapi32
     if ($LASTEXITCODE) { throw "mod $id" }
 }
+& $cxx --target=x86_64-w64-mingw32 -std=c++20 -O2 -municode -static -mconsole -DUNICODE -D_UNICODE (Join-Path $src 'filesizes_worker.cpp') -o (Join-Path $out 'Mods\ydesk-filesizes-worker.exe') -lshell32 -lole32 -luuid
+if ($LASTEXITCODE) { throw 'ydesk-filesizes-worker.exe' }
 Get-ChildItem $out -Recurse -Include *.exe, *.dll | Select-Object FullName, Length | Format-Table -AutoSize | Out-String

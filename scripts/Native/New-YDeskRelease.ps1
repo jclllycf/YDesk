@@ -6,8 +6,8 @@
 # 5. YDesk-Update-v<Version>.zip     (~13 MB lightweight in-place auto-update payload for Settings)
 # 6. SHA256SUMS.txt & release-manifest.json
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.1',
-    [string]$OutputDirectory = '.local/release-v1.0.1',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.2',
+    [string]$OutputDirectory = '.local/release-v1.0.2',
     [string]$PowerToysHost,
     [string]$ShellBaselineDirectory,
     [string]$AcceptedFullArchive,
@@ -186,6 +186,7 @@ if ($AcceptedFullArchive) {
     New-Item -ItemType Directory -Force -Path (Join-Path $injectStage 'Modules\Inject\Mods'), (Join-Path $injectStage 'DefaultProfile\inject') | Out-Null
     Copy-Item -LiteralPath (Join-Path $injectBuild 'ydesk-inject.exe') -Destination (Join-Path $injectStage 'Modules\Inject\ydesk-inject.exe') -Force
     Copy-Item -Path (Join-Path $injectBuild 'Mods\*.dll') -Destination (Join-Path $injectStage 'Modules\Inject\Mods') -Force
+    Copy-Item -LiteralPath (Join-Path $injectBuild 'Mods\ydesk-filesizes-worker.exe') -Destination (Join-Path $injectStage 'Modules\Inject\Mods') -Force
     if (Test-Path (Join-Path $userDataDir 'inject\symbols')) {
         & robocopy (Join-Path $userDataDir 'inject\symbols') (Join-Path $injectStage 'DefaultProfile\inject\symbols') /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
     }

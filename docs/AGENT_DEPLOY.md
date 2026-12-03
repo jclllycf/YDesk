@@ -45,7 +45,7 @@ This document provides a ready-to-copy instruction block for AI coding/desktop a
 3. 核对关键文件是否完整未被 Defender 误删：
    - 核心：`ydesk.exe`、`ydesk-settings.exe`、`ShellPanels\ydesk-control-center.dll`、`ShellPanels\InputGlass\pinyin-glass-tap.dll`、`ShellPanels\HardwareOsd\ydesk-hardware-osd-glass.dll`
    - 若选了组件 2：`Modules\PowerToys\ydesk-pt-host.exe`、`Modules\ydesk-pkg.exe`
-   - 若选了组件 3：`Modules\Inject\ydesk-inject.exe`、`Modules\Inject\Mods\ydmod-filesizes.dll`
+   - 若选了组件 3：`Modules\Inject\ydesk-inject.exe`、`Modules\Inject\Mods\ydmod-filesizes.dll`、`Modules\Inject\Mods\ydesk-filesizes-worker.exe`
 4. 发现问题时自动修复并向我说明：
    - 若系统面板（Win+A / Win+N / 输入法）无玻璃效果 → 重新执行 `"$env:LOCALAPPDATA\Programs\YDesk\Grant-ShellPanelsAccess.ps1" -InstallDirectory "$env:LOCALAPPDATA\Programs\YDesk"`。
    - 若发现文件被 Defender 隔离缺失 → 提示具体缺失路径，确认排除项后从已校验的本地压缩包重新恢复。
@@ -93,7 +93,7 @@ Please deploy the official release of **Your Desk (YDesk)** (`https://github.com
 3. Verify all expected files exist (none quarantined by Defender):
    - Core: `ydesk.exe`, `ydesk-settings.exe`, `ShellPanels\ydesk-control-center.dll`, `ShellPanels\InputGlass\pinyin-glass-tap.dll`, `ShellPanels\HardwareOsd\ydesk-hardware-osd-glass.dll`
    - If Component 2 selected: `Modules\PowerToys\ydesk-pt-host.exe`, `Modules\ydesk-pkg.exe`
-   - If Component 3 selected: `Modules\Inject\ydesk-inject.exe`, `Modules\Inject\Mods\ydmod-filesizes.dll`
+   - If Component 3 selected: `Modules\Inject\ydesk-inject.exe`, `Modules\Inject\Mods\ydmod-filesizes.dll`, `Modules\Inject\Mods\ydesk-filesizes-worker.exe`
 4. Auto-repair & report any issues:
    - Missing shell glass on Win+A / Win+N / IME → re-run `"$env:LOCALAPPDATA\Programs\YDesk\Grant-ShellPanelsAccess.ps1" -InstallDirectory "$env:LOCALAPPDATA\Programs\YDesk"`.
    - Quarantined files → report exact missing files, reconfirm Defender exclusions, and restore from verified archives in `<DownloadDir>`.
@@ -107,7 +107,7 @@ Please deploy the official release of **Your Desk (YDesk)** (`https://github.com
 
 ## Setup CLI Reference for Agents & Automation
 
-`YDesk-Setup-v1.0.1.exe` supports unattended execution and dry-run inspection:
+`YDesk-Setup-v1.0.2.exe` supports unattended execution and dry-run inspection:
 
 | Flag | Description |
 | :--- | :--- |

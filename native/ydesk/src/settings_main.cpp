@@ -8,9 +8,7 @@
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
-#include <algorithm>
-#include <atomic>
-#include <memory>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -97,42 +95,28 @@ std::vector<std::wstring> OpenFolders() {
     return folders;
 }
 
-// Explorer, starting with the sound muted, shows its volume flyout once. While the material is switched it is made invisible before it
-// is drawn (user, 2026-11-30): only Explorer's own flyout window, and only until YDesk is there.
-struct StartupFlyout {
-    std::atomic_bool done{false};
-    std::vector<HWND> hidden;
-    std::thread worker;
-    void Start() {
-        worker = std::thread([this] {
-            ULONGLONG hiddenAt = 0;
-            while (!done) {
-                for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"XamlExplorerHostIslandWindow", nullptr));) {
-                    if (std::find(hidden.begin(), hidden.end(), w) != hidden.end()) {
-                        if (IsWindowVisible(w) && GetTickCount64() - hiddenAt > 150) { hiddenAt = GetTickCount64(); ShowWindowAsync(w, SW_HIDE); }
-                        continue;
-                    }
-                    RECT r{};
-                    GetWindowRect(w, &r);
-                    if (r.bottom - r.top > 400) continue;  // (the task view and other islands are large)
-                    hidden.push_back(w);
-                    SetWindowLongPtrW(w, GWL_EXSTYLE, GetWindowLongPtrW(w, GWL_EXSTYLE) | WS_EX_LAYERED);
-                    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
-                    if (IsWindowVisible(w)) ShowWindowAsync(w, SW_HIDE);
-                    ydesk::Log(L"Material switch: Explorer's flyout window %p [%ld,%ld %ldx%ld] kept hidden", w, r.left, r.top, r.right - r.left, r.bottom - r.top);
-                }
-                Sleep(16);
-            }
+// Folder recovery is best-effort. A stalled Explorer COM call must not hold up YDesk or the next switch.
+template <typename Work>
+auto RunFolderTask(Work work, wchar_t const* action) -> std::invoke_result_t<Work> {
+    try {
+        std::packaged_task<std::invoke_result_t<Work>()> task([work = std::move(work)] {
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
+            return work();
         });
+        auto result = task.get_future();
+        std::thread worker(std::move(task));
+        if (result.wait_for(std::chrono::seconds(3)) == std::future_status::ready) {
+            worker.join();
+            return result.get();
+        }
+        worker.detach();
+        ydesk::Log(L"Material switch: timed out %ls Explorer folders", action);
+    } catch (...) {
+        ydesk::Log(L"Material switch: error %ls Explorer folders", action);
     }
-    void Finish() {
-        done = true;
-        if (worker.joinable()) worker.join();
-        for (HWND w : hidden) if (IsWindow(w)) SetWindowLongPtrW(w, GWL_EXSTYLE, GetWindowLongPtrW(w, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
-        hidden.clear();
-    }
-    ~StartupFlyout() { Finish(); }
-};
+    return {};
+}
 
 // Explorer is busy with its own start for about 17 seconds: until then Win+N answers late or not at all (measured 2026-11-30). The
 // switch is over after that; nothing is asked of Explorer meanwhile.
@@ -150,21 +134,38 @@ bool ShellComplete() {
     return true;
 }
 
+bool WaitForDock() {
+    auto deadline = GetTickCount64() + 12000;
+    do {
+        if (HWND dock = RunningDock(); dock &&
+            SendMessageTimeoutW(dock, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, nullptr)) return true;
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+
 // A new material everywhere: YDesk closes, Explorer is ended and started, YDesk starts again (as it was done by hand when every
-// surface was checked; user, 2026-11-30). On a thread of its own: the window goes on drawing.
-void SwitchMaterial() {
+// surface was checked; user, 2026-11-30). The helper owns the transition even if Settings closes.
+DWORD SwitchMaterial() {
     std::wstring exe = YDeskPath();
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    auto folders = OpenFolders();
+    auto folders = RunFolderTask(OpenFolders, L"reading");
     if (HWND dock = RunningDock()) {
         DWORD pid = 0; GetWindowThreadProcessId(dock, &pid);
-        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-        PostMessageW(dock, WM_CLOSE, 0, 0);
-        if (process) { WaitForSingleObject(process, 12000); CloseHandle(process); }
+        winrt::handle process{OpenProcess(SYNCHRONIZE, FALSE, pid)};
+        if (process) {
+            if (!PostMessageW(dock, WM_CLOSE, 0, 0)) {
+                DWORD error = GetLastError();
+                if (WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return error;
+            }
+            DWORD result = WaitForSingleObject(process.get(), 12000);
+            if (result != WAIT_OBJECT_0) return result == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+        } else if (RunningDock() == dock) {
+            return ERROR_ACCESS_DENIED;
+        }
     }
     wchar_t sys[MAX_PATH]{}, win[MAX_PATH]{};
     GetSystemDirectoryW(sys, MAX_PATH); GetWindowsDirectoryW(win, MAX_PATH);
-    StartupFlyout flyout;
+    bool shellReady = false;
     for (int round = 0; round < 3; ++round) {
         std::wstring command = L"\"" + std::wstring(sys) + L"\\taskkill.exe\" /f /im explorer.exe";
         STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
@@ -178,25 +179,90 @@ void SwitchMaterial() {
             for (int i = 0; i < 100 && !GetShellWindow(); ++i) Sleep(100);
             if (GetShellWindow()) break;
         }
-        if (!flyout.worker.joinable()) flyout.Start();
         ULONGLONG began = GetTickCount64();
         while (!ShellComplete() && GetTickCount64() - began < 10000) Sleep(100);
-        if (ShellComplete()) { ydesk::Log(L"Material switch: Explorer's taskbar complete after %llu ms (start %d)", GetTickCount64() - began, round + 1); break; }
+        if ((shellReady = ShellComplete())) { ydesk::Log(L"Material switch: Explorer's taskbar complete after %llu ms (start %d)", GetTickCount64() - began, round + 1); break; }
         ydesk::Log(L"Material switch: Explorer's taskbar did not come up, started again");
     }
     // The shell goes on starting for a while after its window exists (its tray, its panels): YDesk taking over before that left
     // Win+N unable to open and the tray without Windows' own icons (4 of 6 switches, 2026-11-30).
     for (int i = 0; i < 100 && !FindWindowW(L"Shell_TrayWnd", nullptr); ++i) Sleep(100);
     Sleep(6000);
-    for (int tries = 0; tries < 2 && !RunningDock(); ++tries) {
-        ydesk::StartToolProcess(exe);
-        for (int i = 0; i < 80 && !RunningDock(); ++i) Sleep(100);
+    if (!shellReady) shellReady = ShellComplete();
+    bool ready = false;
+    DWORD startError = ERROR_TIMEOUT;
+    for (int tries = 0; tries < 2 && !ready; ++tries) {
+        if (!RunningDock() && !ydesk::StartToolProcess(exe)) {
+            startError = GetLastError();
+            ydesk::Log(L"Material switch: YDesk launch attempt %d failed (%lu)", tries + 1, startError);
+            Sleep(250);
+            continue;
+        }
+        ready = WaitForDock();
+        startError = ERROR_TIMEOUT;
+        if (!ready) ydesk::Log(L"Material switch: YDesk Dock did not respond after launch attempt %d", tries + 1);
     }
-    for (auto const& folder : folders) ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNOACTIVATE);
-    Sleep(1500);
+    if (!folders.empty()) RunFolderTask([folders = std::move(folders)] {
+        for (auto const& folder : folders) ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNOACTIVATE);
+        return true;
+    }, L"reopening");
     WaitForShellStart();
-    flyout.Finish();
-    CoUninitialize();
+    if (!ready) return startError;
+    return shellReady ? ERROR_SUCCESS : ERROR_NOT_READY;
+}
+
+void LogLabAction(std::wstring const& lab, std::wstring const& what) {
+    std::wstring line = what + L"\r\n";
+    winrt::file_handle file{CreateFileW((lab + L"\\lab-actions.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr)};
+    if (!file) return;
+    DWORD put = 0;
+    WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &put, nullptr);
+}
+
+DWORD RunMaterialSwitch(std::wstring const& lab) {
+    winrt::handle mutex{CreateMutexW(nullptr, FALSE, lab.empty() ? L"Local\\YDesk.MaterialSwitch" : L"Local\\YDesk.MaterialSwitch.Lab")};
+    if (!mutex) return GetLastError();
+    DWORD wait = WaitForSingleObject(mutex.get(), 180000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+    struct MutexOwner { HANDLE mutex; ~MutexOwner() { ReleaseMutex(mutex); } } owner{mutex.get()};
+    if (!lab.empty()) {
+        auto material = ydesk::SettingsModel(ydesk::SettingsPath()).Value(L"glass.material");
+        LogLabAction(lab, L"switch started " + material);
+        Sleep(2500);
+        LogLabAction(lab, L"switch finished " + material);
+        return ERROR_SUCCESS;
+    }
+
+    ydesk::Log(L"Material switch: helper %lu started", GetCurrentProcessId());
+    DWORD result = ERROR_GEN_FAILURE;
+    try {
+        result = SwitchMaterial();
+    } catch (winrt::hresult_error const& error) {
+        result = static_cast<DWORD>(error.code());
+    } catch (...) {
+        ydesk::Log(L"Material switch: unexpected helper error");
+    }
+    if (result != ERROR_SUCCESS && !RunningDock() && GetShellWindow()) {
+        if (!ydesk::StartToolProcess(YDeskPath())) ydesk::Log(L"Material switch: recovery launch failed (%lu)", GetLastError());
+        else ydesk::Log(L"Material switch: recovery launch requested");
+    }
+    ydesk::Log(L"Material switch: helper %lu finished with result %08lX", GetCurrentProcessId(), result);
+    return result;
+}
+
+winrt::handle StartMaterialSwitch(std::wstring const& lab) {
+    auto exe = ydesk::SettingsAppPath();
+    std::wstring command = L"\"" + exe + L"\" --switch-material";
+    if (!lab.empty()) command += L" --lab \"" + lab + L"\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &process)) {
+        ydesk::Log(L"Material switch: could not start helper (%lu)", GetLastError());
+        return {};
+    }
+    CloseHandle(process.hThread);
+    return winrt::handle{process.hProcess};
 }
 
 }  // namespace
@@ -204,31 +270,38 @@ void SwitchMaterial() {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return GetLastError();
     std::wstring page, lab;
+    bool switchMaterial = false;
     for (int i = 1; i < argc; ++i) {
-        if (!wcscmp(argv[i], L"--lab") && i + 1 < argc) lab = argv[++i];
+        if (!wcscmp(argv[i], L"--lab")) {
+            if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == L'-') { LocalFree(argv); return ERROR_INVALID_PARAMETER; }
+            lab = argv[++i];
+        }
+        else if (!wcscmp(argv[i], L"--switch-material")) switchMaterial = true;
         else if (argv[i][0] != L'-' && page.empty()) page = argv[i];
     }
     LocalFree(argv);
     if (!lab.empty()) {  // a test instance: its own settings file and log, and nothing reaches the running YDesk
         wchar_t full[MAX_PATH]{};  // (the profile API reads a relative path from the Windows folder)
-        if (GetFullPathNameW(lab.c_str(), MAX_PATH, full, nullptr)) lab = full;
-        CreateDirectoryW(lab.c_str(), nullptr);
+        DWORD length = GetFullPathNameW(lab.c_str(), ARRAYSIZE(full), full, nullptr);
+        if (!length || length >= ARRAYSIZE(full)) return ERROR_BAD_PATHNAME;
+        lab = full;
+        if (!CreateDirectoryW(lab.c_str(), nullptr)) {
+            DWORD error = GetLastError();
+            DWORD attributes = GetFileAttributesW(lab.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return error;
+        }
         ydesk::LabSettingsPath() = lab + L"\\settings.ini";
         ydesk::LabLogPath() = lab + L"\\lab.log";
         ydesk::SettingsLab() = true;
     }
-    auto labLog = [lab](std::wstring const& what) {
-        std::wstring line = what + L"\r\n";
-        HANDLE f = CreateFileW((lab + L"\\lab-actions.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return;
-        DWORD put = 0; WriteFile(f, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &put, nullptr); CloseHandle(f);
-    };
+    if (switchMaterial) return static_cast<int>(RunMaterialSwitch(lab));
+    auto labLog = [lab](std::wstring const& what) { LogLabAction(lab, what); };
 
     winrt::handle single{CreateMutexW(nullptr, TRUE, lab.empty() ? L"Local\\YDesk.Settings" : L"Local\\YDesk.Settings.Lab")};
     if (!single) return GetLastError();
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!lab.empty()) return 0;
         // The first launch can own the mutex before it has created its HWND.
         auto deadline = GetTickCount64() + 2000;
         for (;;) {
@@ -254,27 +327,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         auto startWallpaper = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
         {
             ydesk::SettingsPanel panel(gpu, wallpaper, instance);
+            panel.onSwitch = [lab] { return StartMaterialSwitch(lab); };
             if (lab.empty()) {
                 panel.onChanged = [](std::wstring const& key) {
                     if (key == L"ui.language") std::thread([] { ydesk::SyncModuleLanguages(true); }).detach();
-                    TellYDesk(key);
+                    if (key != L"glass.material" && key != L"text.color") TellYDesk(key);
                 };
                 panel.onRestart = [] { RestartYDesk(); };
-                panel.onSwitch = [](std::function<void()> done) { std::thread([done = std::move(done)] { SwitchMaterial(); done(); }).detach(); };
                 panel.onRestartAll = [] { RestartYDeskAndExplorer(); };
                 panel.onEditApps = [] { if (HWND dock = RunningDock()) PostMessageW(dock, ydesk::kDockEditAppsMessage, 0, 0); };
                 panel.onArrangeTray = [] { if (HWND dock = RunningDock()) PostMessageW(dock, ydesk::kDockArrangeTrayMessage, 0, 0); };
             } else {
                 panel.onChanged = [labLog](std::wstring const& key) { labLog(L"changed " + key); };
                 panel.onRestart = [labLog] { labLog(L"restart ydesk"); };
-                panel.onSwitch = [labLog](std::function<void()> done) { labLog(L"switch"); done(); };
                 panel.onRestartAll = [labLog] { labLog(L"restart ydesk+explorer"); };
                 panel.onEditApps = [labLog] { labLog(L"edit apps"); };
                 panel.onArrangeTray = [labLog] { labLog(L"arrange tray"); };
             }
             panel.onHidden = [] { PostQuitMessage(0); };  // closing the window ends the app
             panel.Show(page);
-            startWallpaper.TryEnqueue([&wallpaper] { wallpaper.Start(); });
+            startWallpaper.TryEnqueue([&wallpaper] { wallpaper.RefreshCapture(); });
             MSG msg;
             while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
                 TranslateMessage(&msg);

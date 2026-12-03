@@ -11,8 +11,9 @@
 namespace yd {
 using InitFn = bool (*)();
 using ShutdownFn = void (*)();
+using WaitFn = void (*)(HANDLE);
 
-struct ModInfo { wchar_t const* id; InitFn init; ShutdownFn shutdown; };
+struct ModInfo { wchar_t const* id; InitFn init; ShutdownFn shutdown; WaitFn wait; };
 
 inline DWORD WINAPI ModThread(LPVOID param) {
     auto* info = reinterpret_cast<ModInfo const*>(reinterpret_cast<void**>(param)[0]);
@@ -24,7 +25,8 @@ inline DWORD WINAPI ModThread(LPVOID param) {
     if (MH_Initialize() == MH_OK) {
         if (info->init && info->init()) {
             MH_EnableHook(MH_ALL_HOOKS);
-            WaitForSingleObject(unload, INFINITE);
+            if (info->wait) info->wait(unload);
+            else WaitForSingleObject(unload, INFINITE);
             MH_DisableHook(MH_ALL_HOOKS);
             Sleep(300);  // let calls already inside a hook finish
             if (info->shutdown) info->shutdown();
@@ -46,9 +48,11 @@ inline void Start(ModInfo const& info, HMODULE module) {
 }
 }  // namespace yd
 
-#define YD_DEFINE_MOD(ID, INIT, SHUTDOWN)                                                            \
-    static yd::ModInfo g_modInfo{ID, INIT, SHUTDOWN};                                                \
+#define YD_DEFINE_MOD_WITH_WAIT(ID, INIT, SHUTDOWN, WAIT)                                             \
+    static yd::ModInfo g_modInfo{ID, INIT, SHUTDOWN, WAIT};                                          \
     BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {                                    \
         if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(module); yd::Start(g_modInfo, module); } \
         return TRUE;                                                                                 \
     }
+
+#define YD_DEFINE_MOD(ID, INIT, SHUTDOWN) YD_DEFINE_MOD_WITH_WAIT(ID, INIT, SHUTDOWN, nullptr)

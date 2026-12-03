@@ -202,7 +202,7 @@ public:
     // only composition pixels, so its size does not influence XAML layout.
     // Returns true when this frame has a readable plate, including before capture.
     bool Draw(controls::Grid const& parent, RECT outer, RECT inner, float scale, HWND frame, RECT const* companion = nullptr,
-              bool candidate = false, bool expressive = false) {
+              bool candidate = false, bool expressive = false, bool volume = false) {
         if (!std::isfinite(scale) || scale <= 0 || IsRectEmpty(&outer)) return false;
         float radiusDips = PanelRadius((outer.right - outer.left) / scale, (outer.bottom - outer.top) / scale);
         if (m_requestsPicture) {
@@ -234,7 +234,7 @@ public:
 
         // Let the lightweight composition plate present before initializing the lens on the UI thread.
         if (!m_glass && (now - m_fillAt < 24 || !FieldShaderReady())) return true;
-        if (!m_glass || changedRadius) Remake(scale, radiusDips);
+        if (!m_glass || changedRadius) Remake(scale, radiusDips, volume);
         if (!m_glass) return true;
 
         // The live picture, when a new one is there: the glass refracts it.
@@ -285,7 +285,8 @@ public:
             }
             // Input panels can keep refracting through the classic renderer
             // if a graphics device cannot create or draw the field effect.
-            glassReady = m_glass->HasDrawnFrame() && (!m_hardware || m_glass->Engine() == GlassEngine::Field);
+            glassReady = m_glass->HasDrawnFrame() &&
+                         (!m_hardware || m_glass->Engine() == GlassEngine::Field || m_glass->Engine() == GlassEngine::Studio);
         }
         if (!glassReady) {
             m_fill.IsVisible(!m_hardware);
@@ -366,14 +367,15 @@ private:
         return style;
     }
 
-    void Remake(float scale, float radiusDips) {
+    void Remake(float scale, float radiusDips, bool volume) {
         if (!m_root) return;
         if (!m_gpu) {
             m_gpu = std::make_unique<Gpu>(m_root.Compositor());
             m_wallpaper = std::make_unique<WallpaperSource>(*m_gpu);
         }
         if (m_glass) m_root.Children().Remove(m_glass->Visual());
-        m_glass = std::make_unique<LiquidGlass>(*m_gpu, *m_wallpaper, nullptr, Style(radiusDips), scale, GlassEngine::Field);
+        m_glass = std::make_unique<LiquidGlass>(*m_gpu, *m_wallpaper, nullptr, Style(radiusDips), scale,
+                                              m_hardware && volume ? ConfiguredGlassEngine() : GlassEngine::Field, volume);
         m_glass->SetAdaptive(0.02f, 1.0f, 1.0f);
         m_glass->SetDepth(m_depth);
         m_root.Children().InsertAtTop(m_glass->Visual());

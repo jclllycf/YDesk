@@ -76,9 +76,8 @@ public:
     SettingsPanel(SettingsPanel const&) = delete;
     SettingsPanel& operator=(SettingsPanel const&) = delete;
     std::function<void(std::wstring const&)> onChanged;
-    // The material (or the text colour) changed: YDesk and Explorer start again, on a thread of the host's; `done` is called there
-    // once they are up.
-    std::function<void(std::function<void()>)> onSwitch;
+    // Launches the independent material switch and returns its process handle.
+    std::function<winrt::handle()> onSwitch;
     std::function<void()> onRestart, onRestartAll, onEditApps, onArrangeTray, onHidden;
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
@@ -154,7 +153,7 @@ public:
         SuspendBackdrop();
         ShowWindow(m_hwnd, SW_HIDE);
         Cloak(false);
-        if (onHidden) onHidden();
+        if (onHidden && !m_switching) onHidden();
     }
 
 private:
@@ -209,8 +208,8 @@ private:
     enum class Control { None, Switch, Segmented, Menu, Slider, Shortcut, Stepper, Button };
     struct Range { int min = 0, max = 0, step = 5; };
 
-    static constexpr UINT kRedraw = WM_APP + 61, kRefreshBackdrop = WM_APP + 62, kReleaseBackdrop = WM_APP + 63, kSwitchDone = WM_APP + 65;
-    static constexpr UINT_PTR kLiveTimer = 8, kScrollbarTimer = 9, kCommitTimer = 10;
+    static constexpr UINT kRedraw = WM_APP + 61, kRefreshBackdrop = WM_APP + 62, kReleaseBackdrop = WM_APP + 63, kShowSettings = WM_APP + 65;
+    static constexpr UINT_PTR kLiveTimer = 8, kScrollbarTimer = 9, kCommitTimer = 10, kSwitchTimer = 12;
     // No margin around the glass: the window is exactly what is seen, so nothing invisible sits over the Dock or the
     // desktop beside it (a transparent margin still took the pointer, as Windows passes it on only within one thread).
     static constexpr float kPad = 0;
@@ -301,7 +300,8 @@ private:
     std::vector<Visit> m_back, m_forward;  // the panes visited and how far each was scrolled, for Back and Forward
     float m_goScroll = 0;         // where the pane being opened is scrolled to
     float m_toolsScroll = 0;      // where Tools was left (Back from a tool opened directly)
-    bool m_switching = false, m_switchAgain = false;  // YDesk and Explorer are starting again (another change came meanwhile)
+    winrt::handle m_switchProcess;
+    bool m_switching = false, m_switchAgain = false, m_switchFailed = false;
     bool m_commitDue = false;  // a keyboard-stepped slider value waits to be saved (kCommitTimer)
 
     float Px(float n) const { return n * m_scale; }
@@ -444,18 +444,33 @@ private:
     void Switch() {
         if (!onSwitch) { if (onRestart) onRestart(); return; }
         if (m_switching) { m_switchAgain = true; return; }
+        m_switchFailed = false;
+        m_wallpaper.SetCaptureSuspended(true);
+        if (!SetTimer(m_hwnd, kSwitchTimer, 100, nullptr) || !(m_switchProcess = onSwitch())) {
+            SwitchDone(false);
+            return;
+        }
         m_switching = true;
         SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // (in front while Explorer comes back)
-        Render();
-        onSwitch([hwnd = m_hwnd] { PostMessageW(hwnd, kSwitchDone, 0, 0); });
+        if (m_shown) Render();
     }
-    void SwitchDone() {
+    void CheckSwitch() {
+        DWORD wait = WaitForSingleObject(m_switchProcess.get(), 0);
+        if (wait == WAIT_TIMEOUT) return;
+        DWORD result = ERROR_GEN_FAILURE;
+        SwitchDone(wait == WAIT_OBJECT_0 && GetExitCodeProcess(m_switchProcess.get(), &result) && result == ERROR_SUCCESS);
+    }
+    void SwitchDone(bool succeeded) {
+        KillTimer(m_hwnd, kSwitchTimer);
+        m_switchProcess = {};
         m_switching = false;
         if (m_switchAgain) { m_switchAgain = false; Switch(); return; }
+        m_switchFailed = !succeeded;
+        m_wallpaper.SetCaptureSuspended(false);
         SetWindowPos(m_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!m_shown) { if (onHidden) onHidden(); return; }
+        m_wallpaper.RefreshCapture();
         Render();
-        BringWindowToTop(m_hwnd);
-        SetForegroundWindow(m_hwnd);
         RedrawGlass();
         PostMessageW(m_hwnd, kRefreshBackdrop, 0, 0);
     }
@@ -657,6 +672,7 @@ private:
         PostMessageW(m_hwnd, kReleaseBackdrop, 0, 0);
     }
     void RefreshBackdrop() {
+        if (onSwitch) m_wallpaper.RefreshCapture();
         m_behind->SetSuspended(false);
         RECT r = PanelScreen();
         m_behind->Update(m_hwnd, {r.left - 8, r.top - 8, r.right + 8, r.bottom + 8}, 2, true);
@@ -2207,12 +2223,17 @@ private:
         bool running = m_ydeskRunning;
         float ly = sy + sh - 50;
         Plate(cv.back, sx + 16, ly - 6, sw - 32, 1, 0.5f, 0x1CFFFFFF);
-        Plate(cv.front, sx + 18, ly + 17, 8, 8, 4, m_switching ? 0xFFFFB84D : running ? 0xFF3DD68C : 0x70FFFFFF);
-        std::wstring button = ToolText(L"Start", L"启动");
-        float bw = running || m_switching ? 0.0f : ChipWidth(button, false) - 18;
-        Text(cv.front, m_switching ? ToolText(L"Switching material…", L"正在切换材质…") : running ? ToolText(L"YDesk is running", L"YDesk 正在运行") : ToolText(L"YDesk is not running", L"YDesk 未运行"),
+        Plate(cv.front, sx + 18, ly + 17, 8, 8, 4, m_switching ? 0xFFFFB84D : m_switchFailed ? 0xFFE5484D : running ? 0xFF3DD68C : 0x70FFFFFF);
+        std::wstring button = m_switchFailed ? ToolText(L"Retry", L"重试") : ToolText(L"Start", L"启动");
+        bool showButton = !m_switching && (m_switchFailed || !running);
+        float bw = showButton ? ChipWidth(button, false) - 18 : 0.0f;
+        Text(cv.front, m_switching ? ToolText(L"Switching material…", L"正在切换材质…") :
+             m_switchFailed ? ToolText(L"Switch failed", L"材质切换失败") :
+             running ? ToolText(L"YDesk is running", L"YDesk 正在运行") : ToolText(L"YDesk is not running", L"YDesk 未运行"),
              sx + 32, ly + 11, sw - 48 - bw, 20, 12, 0.8f, false, true);
-        if (!running && !m_switching) Chip(cv, button, sx + sw - 14 - bw, ly + 6, bw, [this](int) { WhenSettled([this] { if (onRestart) onRestart(); }); }, nullptr, false, 28);
+        if (showButton) Chip(cv, button, sx + sw - 14 - bw, ly + 6, bw, [this](int) {
+            WhenSettled([this] { if (m_switchFailed) Switch(); else if (onRestart) onRestart(); });
+        }, nullptr, false, 28);
     }
     void Outline(wuc::ContainerVisual const& root, float x, float y, float w, float h, float r, unsigned color, float thickness) {
         auto const& c = m_gpu.Compositor();
@@ -3312,9 +3333,20 @@ private:
         case WM_ERASEBKGND: return 1;
         case WM_COPYDATA: {
             auto const* data = reinterpret_cast<COPYDATASTRUCT const*>(lp);
-            if (data && data->dwData == 0x59504147 /* 'YPAG' */ && data->lpData && m_shown) ShowPage(static_cast<wchar_t const*>(data->lpData));
+            if (data && data->dwData == kSettingsPageCopyData && data->lpData) {
+                auto page = static_cast<wchar_t const*>(data->lpData);
+                if (!m_shown) Show(page);
+                else if (*page) ShowPage(page);
+            }
             return TRUE;
         }
+        case WM_SHOWWINDOW:
+            // Older Dock builds restore the HWND directly when opening Settings without a page.
+            if (wp && !m_shown && m_switching) PostMessageW(hwnd, kShowSettings, 0, 0);
+            break;
+        case kShowSettings:
+            if (!m_shown) Show();
+            return 0;
         // An app window with its frame hidden: the whole window is the glass's (and Windows still animates it).
         case WM_NCCALCSIZE: if (wp) return 0; break;
         case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, wp, -1);  // (no frame to repaint)
@@ -3400,6 +3432,7 @@ private:
             if (wp == kLiveTimer) { LiveTick(); return 0; }
             if (wp == kScrollbarTimer) { KillTimer(hwnd, kScrollbarTimer); if (m_thumb) Animate(m_thumb, L"Opacity", 0.0f, 260); return 0; }
             if (wp == kCommitTimer) { FlushCommit(); return 0; }
+            if (wp == kSwitchTimer) { if (m_switching) CheckSwitch(); return 0; }
             if (wp == kUpdateCloseTimer) { KillTimer(hwnd, kUpdateCloseTimer); FlushCommit(); if (Pending()) Apply(); Hide(); return 0; }  // (Setup takes it from here)
             break;
         case WM_EXITSIZEMOVE:
@@ -3529,7 +3562,6 @@ private:
             if (reply) UpdateArrived(*reply);
             return 0;
         }
-        case kSwitchDone: SwitchDone(); return 0;
         case kRedraw:
             m_queued = false;
             if (m_shown && !m_minimized && !m_windowMotion && !m_resumeBackdropUntil && m_glass) RedrawGlass();

@@ -53,15 +53,14 @@ inline std::wstring SettingsAppPath() {
 
 // Brings the running Settings app forward (to `page`, when given); false when it is not running.
 inline bool FocusSettingsApp(std::wstring const& page) {
-    HWND window = FindWindowW(kSettingsWindowClass, nullptr);
+    HWND window = FindWindowW(SettingsWindowClass(), nullptr);
     if (!window) return false;
-    if (!page.empty()) {
+    DWORD pid = 0; GetWindowThreadProcessId(window, &pid); AllowSetForegroundWindow(pid);
+    if (!page.empty() || !IsWindowVisible(window)) {
         COPYDATASTRUCT data{kSettingsPageCopyData, static_cast<DWORD>((page.size() + 1) * sizeof(wchar_t)), const_cast<wchar_t*>(page.c_str())};
         SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 2000, nullptr);
     }
     if (IsIconic(window)) return RestoreSettingsWindow(window);
-    DWORD pid = 0; GetWindowThreadProcessId(window, &pid); AllowSetForegroundWindow(pid);
-    if (!IsWindowVisible(window)) ShowWindowAsync(window, SW_SHOW);
     SetForegroundWindow(window);
     return true;
 }

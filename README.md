@@ -50,8 +50,8 @@ Your Desk is split into **3 independent downloadable components**. All three are
 
 ### Option A: Modular GUI Installer (Recommended)
 
-1. Download **`YDesk-Setup-v1.0.1.exe`** (~1.6 MB) from [**GitHub Releases**](https://github.com/jclllycf/YDesk/releases/latest).
-2. Run `YDesk-Setup-v1.0.1.exe` and choose your interface language (**English** / **简体中文**).
+1. Download **`YDesk-Setup-v1.0.2.exe`** (~1.6 MB) from [**GitHub Releases**](https://github.com/jclllycf/YDesk/releases/latest).
+2. Run `YDesk-Setup-v1.0.2.exe` and choose your interface language (**English** / **简体中文**).
 3. **Select Components:** Review the 3 components (all 3 checked by default; uncheck **Curated PowerToys Suite** if you already have Microsoft PowerToys).
 4. **Pick Download Folder & Add Windows Defender Exclusions (Important):**
    - Click **Browse…** to select any folder on any drive (for example `D:\YDesk-Downloads`) where Setup will download and verify the component archives.
@@ -61,7 +61,7 @@ Your Desk is split into **3 independent downloadable components**. All three are
      2. The default **Install Folder**: `C:\Users\<YourUsername>\AppData\Local\Programs\YDesk`
 5. Click **Download & Install Selected**. Setup downloads only your selected archives from GitHub Releases, verifies every **SHA-256** hash against `SHA256SUMS.txt`, installs per-user, configures AppContainer read permissions, and launches Your Desk automatically.
 
-> **Offline Install:** You can also download `YDesk-Core-v1.0.1.zip` (and optionally `YDesk-PowerToys-v1.0.1.zip` / `YDesk-Inject-v1.0.1.zip`) manually into your chosen folder alongside `YDesk-Setup-v1.0.1.exe`; Setup automatically detects and deploys local archives offline.
+> **Offline Install:** You can also download `YDesk-Core-v1.0.2.zip` (and optionally `YDesk-PowerToys-v1.0.2.zip` / `YDesk-Inject-v1.0.2.zip`) manually into your chosen folder alongside `YDesk-Setup-v1.0.2.exe`; Setup automatically detects and deploys local archives offline.
 
 > **FAQ — Why can't code signing alone stop Defender alerts?** Even commercially signed software (including EV certificates and Microsoft Trusted Signing) still triggers Windows Defender's **process-injection / behavioral heuristics** on new builds. See [SECURITY.md](SECURITY.md) for the full technical explanation and SHA-256 verification steps.
 
@@ -130,7 +130,7 @@ Please deploy the official release of Your Desk (YDesk) from https://github.com/
 .\scripts\ControlCenter\Build-ControlCenterStandalone.ps1
 
 # Package modular GitHub Release artifacts (Setup, Core, PowerToys, Inject, Update + SHA256SUMS.txt)
-.\scripts\Native\New-YDeskRelease.ps1 -Version 1.0.1
+.\scripts\Native\New-YDeskRelease.ps1 -Version 1.0.2
 ```
 
 ### Repository Structure
