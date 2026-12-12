@@ -68,8 +68,10 @@ public:
     LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live)
         : LiveBackdropFeed(gpu, wallpaper, live, BackdropSnapshot::kLiveMaxW, BackdropSnapshot::kLiveMaxH, &NotificationSource, true, L"notification") {}
 
-    LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live, int maxW, int maxH, Source source, bool skipControlCenter, wchar_t const* label)
-        : m_gpu(gpu), m_wallpaper(wallpaper), m_live(live), m_maxW(maxW), m_maxH(maxH), m_source(std::move(source)), m_label(label) {
+    LiveBackdropFeed(Gpu const& gpu, WallpaperSource& wallpaper, BackdropSnapshot::LiveHead* live, int maxW, int maxH, Source source,
+                     bool skipControlCenter, wchar_t const* label, bool logRoutine = true)
+        : m_gpu(gpu), m_wallpaper(wallpaper), m_live(live), m_maxW(maxW), m_maxH(maxH), m_source(std::move(source)), m_label(label),
+          m_logRoutine(logRoutine || PerfOn()) {
         if (!m_live) return;
         m_behind = std::make_unique<BehindWindows>(gpu, skipControlCenter);
         m_behind->onChange = [this] { m_dirty = true; };
@@ -271,14 +273,17 @@ private:
     }
 
     void Tick() {
+        constexpr ULONGLONG kSlowFirstPictureMs = 250;
         HWND panel = nullptr;
         RECT strip{};
         bool any = m_source && m_source(panel, strip);
         ULONGLONG now = GetTickCount64();
         if (!any) {
             if (m_open) {
-                Log(L"live backdrop (%ls): closed, %u picture(s) in %llu ms (first after %lld ms)", m_label, m_published, now - m_openedAt,
-                    m_firstAt ? static_cast<long long>(m_firstAt - m_openedAt) : -1LL);
+                auto firstDelay = m_firstAt ? m_firstAt - m_openedAt : 0;
+                if (m_logRoutine || !m_published || firstDelay >= kSlowFirstPictureMs)
+                    Log(L"live backdrop (%ls): closed, %u picture(s) in %llu ms (first after %lld ms)", m_label, m_published, now - m_openedAt,
+                        m_firstAt ? static_cast<long long>(firstDelay) : -1LL);
                 m_open = false;
                 m_closedAt = now;
             } else if (m_closedAt && now - m_closedAt >= 5000) {
@@ -377,7 +382,7 @@ private:
         m_live->tick = static_cast<uint32_t>(now);
         m_live->reserved[0] = HandleToULong(panel);
         InterlockedIncrement(&m_live->seq);  // (even: whole)
-        if (m_published == 0) {
+        if (m_published == 0 && (m_logRoutine || now - m_openedAt >= kSlowFirstPictureMs)) {
             auto const* px = to + static_cast<size_t>(h / 2) * m_live->stride + static_cast<size_t>(std::max(0, w - 30)) * 4;
             Log(L"live backdrop (%ls): picture %u seq %ld, %zu/%zu windows, wallpaper %ls, pixel BGR %u,%u,%u", m_label, m_published, m_live->seq, m_behind->Ready(), m_behind->Count(),
                 m_wallpaper.Bitmap() ? L"yes" : L"no", px[0], px[1], px[2]);
@@ -422,6 +427,7 @@ private:
     int m_maxW, m_maxH;
     Source m_source;
     wchar_t const* m_label;
+    bool m_logRoutine;
     RECT m_strip{};
     HWND m_panel = nullptr;
     std::unique_ptr<BehindWindows> m_behind;

@@ -21,6 +21,7 @@
 #include "module_catalog.h"
 #include "module_language_sync.h"
 #include "json_patch.h"
+#include "tool_app_exclusions_dialog.h"
 #include "tool_usage.h"
 #include "package_module.h"
 #include "adaptive_material.h"
@@ -78,6 +79,7 @@ public:
     std::function<void(std::wstring const&)> onChanged;
     // Launches the independent material switch and returns its process handle.
     std::function<winrt::handle()> onSwitch;
+    std::function<winrt::handle(bool)> onClassicMenuRestart;
     std::function<void()> onRestart, onRestartAll, onEditApps, onArrangeTray, onHidden;
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
@@ -153,7 +155,7 @@ public:
         SuspendBackdrop();
         ShowWindow(m_hwnd, SW_HIDE);
         Cloak(false);
-        if (onHidden && !m_switching) onHidden();
+        if (onHidden && !m_switching && !m_classicMenuProcess) onHidden();
     }
 
 private:
@@ -209,7 +211,7 @@ private:
     struct Range { int min = 0, max = 0, step = 5; };
 
     static constexpr UINT kRedraw = WM_APP + 61, kRefreshBackdrop = WM_APP + 62, kReleaseBackdrop = WM_APP + 63, kShowSettings = WM_APP + 65;
-    static constexpr UINT_PTR kLiveTimer = 8, kScrollbarTimer = 9, kCommitTimer = 10, kSwitchTimer = 12;
+    static constexpr UINT_PTR kLiveTimer = 8, kScrollbarTimer = 9, kCommitTimer = 10, kSwitchTimer = 12, kClassicMenuTimer = 13;
     // No margin around the glass: the window is exactly what is seen, so nothing invisible sits over the Dock or the
     // desktop beside it (a transparent margin still took the pointer, as Windows passes it on only within one thread).
     static constexpr float kPad = 0;
@@ -250,6 +252,7 @@ private:
     wuc::ContainerVisual m_viewport{nullptr}, m_pageLayer{nullptr}, m_headerBack{nullptr}, m_headerFront{nullptr}, m_navLens{nullptr};
     std::vector<Hit> m_hits;
     std::vector<Row> m_rows;
+    std::unordered_map<std::wstring, ToolAppExclusionsDialog::Entries> m_labAppExclusions;
     std::optional<std::vector<ProcessMemoryEntry>> m_processSnapshot;
     std::unordered_map<std::wstring, wuc::CompositionDrawingSurface> m_inkCache;
     std::unordered_map<std::wstring, Gpu::TextSurface> m_glyphCache;
@@ -302,6 +305,8 @@ private:
     float m_toolsScroll = 0;      // where Tools was left (Back from a tool opened directly)
     winrt::handle m_switchProcess;
     bool m_switching = false, m_switchAgain = false, m_switchFailed = false;
+    winrt::handle m_classicMenuProcess;
+    std::optional<DWORD> m_classicMenuResult;
     bool m_commitDue = false;  // a keyboard-stepped slider value waits to be saved (kCommitTimer)
 
     float Px(float n) const { return n * m_scale; }
@@ -468,11 +473,36 @@ private:
         m_switchFailed = !succeeded;
         m_wallpaper.SetCaptureSuspended(false);
         SetWindowPos(m_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (!m_shown) { if (onHidden) onHidden(); return; }
+        if (!m_shown) { if (onHidden && !m_classicMenuProcess) onHidden(); return; }
         m_wallpaper.RefreshCapture();
         Render();
         RedrawGlass();
         PostMessageW(m_hwnd, kRefreshBackdrop, 0, 0);
+    }
+    void StartClassicMenuRestart() {
+        if (!onClassicMenuRestart || m_classicMenuProcess) return;
+        m_classicMenuResult.reset();
+        if (!SetTimer(m_hwnd, kClassicMenuTimer, 100, nullptr) ||
+            !(m_classicMenuProcess = onClassicMenuRestart(m_model.Value(L"classicmenu.enabled") == L"1"))) {
+            KillTimer(m_hwnd, kClassicMenuTimer);
+            m_classicMenuResult = ERROR_GEN_FAILURE;
+        }
+        Render();
+    }
+    void CheckClassicMenuRestart() {
+        DWORD wait = WaitForSingleObject(m_classicMenuProcess.get(), 0);
+        if (wait == WAIT_TIMEOUT) return;
+        DWORD result = ERROR_GEN_FAILURE;
+        if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(m_classicMenuProcess.get(), &result)) result = ERROR_GEN_FAILURE;
+        m_classicMenuResult = result;
+        KillTimer(m_hwnd, kClassicMenuTimer);
+        m_classicMenuProcess = {};
+        if (!m_shown) { if (onHidden && !m_switching) onHidden(); return; }
+        if (!m_switching) {
+            m_wallpaper.RefreshCapture();
+            PostMessageW(m_hwnd, kRefreshBackdrop, 0, 0);
+        }
+        Render();
     }
     void Place() {
         if (m_placing) return;
@@ -1265,6 +1295,7 @@ private:
     void ModuleBack() {}  // (the way back is drawn in the header of a tool page)
     void ResetModule(std::wstring const& prefix) {
         Action(ToolText(L"Restore defaults", L"恢复默认设置"), ToolText(L"", L""), [this, prefix] {
+            if (prefix == L"classicmenu." && onClassicMenuRestart) { SetValue(L"classicmenu.enabled", L"0"); return; }
             AskFirst(ToolText(L"Restore defaults?", L"要恢复默认设置吗？"),
                 ToolText(L"This tool's options, its switch and shortcuts included, go back to how they were first, at once.",
                          L"此工具的选项（包括开关和快捷键）会立即恢复为初始设置。"),
@@ -1275,6 +1306,41 @@ private:
         }, 76);
         m_rows.back().id = L"button:" + std::wstring(ToolText(L"Reset", L"重置"));
     }
+    void ExcludedApps(std::wstring tool, std::wstring toolName, bool modifier = false) {
+        bool drag = tool == L"grabandmove";
+        std::wstring label = modifier ? ToolText(L"Exclude modifier handling", L"修饰键排除应用") :
+                             drag ? ToolText(L"Excluded windows", L"排除窗口") :
+                                        ToolText(L"Excluded apps", L"排除应用");
+        auto detail = modifier ? ToolText(L"Let these foreground apps receive the modifier key normally.", L"这些应用在前台时，修饰键照常传给应用。") :
+                      drag ? ToolText(L"Keep Grab And Move from moving or resizing these apps' windows.", L"抓取并移动不会调整这些应用的窗口位置或大小。") :
+                             ToolText(L"Choose where this tool stays inactive.", L"指定此工具不生效的应用。");
+        Action(label, detail,
+            [this, tool = std::move(tool), title = std::move(toolName) + L" · " + label] {
+                ToolAppExclusionsDialog::Entries original;
+                if (SettingsLab()) original = m_labAppExclusions[tool];
+                else if (!app_exclusions::Read(tool, original)) {
+                    MessageBoxW(m_hwnd, ToolText(L"Could not load the excluded apps list.", L"无法读取排除应用列表。"),
+                                L"YDesk", MB_OK | MB_ICONERROR);
+                    return;
+                }
+                ToolAppExclusionsDialog::Show(m_hwnd, m_instance, title, original, [this, &tool, &original](auto const& entries) -> std::wstring {
+                    if (SettingsLab()) { m_labAppExclusions[tool] = entries; return {}; }
+                    ToolAppExclusionsDialog::Entries current;
+                    if (!app_exclusions::Read(tool, current)) {
+                        return ToolText(L"Could not load the excluded apps list. Try again.", L"无法读取排除应用列表，请重试。");
+                    }
+                    if (current != original) {
+                        return ToolText(L"This list changed elsewhere. Reopen it to edit the new list.", L"列表已在别处更改，请重新打开编辑。");
+                    }
+                    if (!app_exclusions::Save(tool, entries, &original)) {
+                        return ToolText(L"Could not save the excluded apps list.", L"无法保存排除应用列表。");
+                    }
+                    return {};
+                });
+            });
+        m_rows.back().id = L"button:" + std::wstring(ToolText(L"Edit", L"编辑"));
+        m_rows.back().keys = L"excluded apps exclusions 排除应用 应用排除";
+    }
     void BuildCatalogPage(CatalogModule const& c) {
         ModuleBack();
         Note(ToolText(c.en, c.zh), ToolText(c.noteEn, c.noteZh), 96);
@@ -1284,6 +1350,10 @@ private:
         }
         if (!wcscmp(c.id, L"fancyzones"))
             Setting(L"fancyzones.restoresize", L"Restore the original size", L"脱离分区时恢复原大小", L"", L"");
+        std::wstring_view id(c.id);
+        if (id == L"quickaccent" || id == L"grabandmove" || id == L"findmymouse" || id == L"fancyzones" || id == L"alwaysontop")
+            ExcludedApps(c.id, ToolText(c.en, c.zh));
+        if (id == L"grabandmove") ExcludedApps(L"grabandmove.modifier", ToolText(c.en, c.zh), true);
         if (*c.openEvent) {
             std::wstring eventName = c.openEvent;
             Action(ToolText(L"Open ", L"打开") + std::wstring(ToolText(c.en, c.zh)), ToolText(L"", L""), [eventName] {
@@ -1334,13 +1404,11 @@ private:
                  ToolText(L"Replaces the older folder tree with the modern picker in supported apps.", L"让仍使用旧版树形文件夹对话框的应用打开现代选择器。"));
             Setting(L"folderpicker.enabled", L"Modern folder picker", L"现代文件夹选择器",
                 L"", L"");
+            ExcludedApps(L"folderpicker", ToolText(L"Modern folder picker", L"现代文件夹选择器"));
             ResetModule(L"folderpicker.");
             Header(ToolText(L"Where it applies", L"适用范围"));
             Note(ToolText(L"Supported apps", L"支持的应用"), ToolText(L"Runs in standard apps for your account. Elevated apps, system processes, games and anti-cheat are excluded.",
                  L"适用于当前账户下运行的普通应用。管理员权限应用、系统进程、游戏及反作弊程序不受影响。"));
-            Note(ToolText(L"App list", L"应用名单"), ToolText(
-                L"Edit the include= and exclude= entries in this file.\n%LOCALAPPDATA%\\YDesk\\inject\\mods.ini",
-                L"在以下文件中使用 include= 和 exclude= 调整名单。\n%LOCALAPPDATA%\\YDesk\\inject\\mods.ini"));
             return;
         }
         if (module >= 410) {
@@ -1363,8 +1431,26 @@ private:
         }
         if (module >= 400) {
             ModuleBack();
-            Note(ToolText(L"Classic context menu", L"经典右键菜单"), ToolText(L"Shows the full classic menu at once, without Show more options.", L"直接显示完整的经典右键菜单。已打开的资源管理器窗口需重新打开。"), 150);
-            Setting(L"classicmenu.enabled", L"Classic context menu", L"经典右键菜单", L"Sets or removes the per-user override.", L"设置或移除当前用户的覆盖项。");
+            Note(ToolText(L"Classic context menu", L"经典右键菜单"),
+                ToolText(L"Shows the full classic menu at once, without Show more options. Changing the setting takes effect after Explorer restarts.",
+                         L"直接显示完整的经典右键菜单。更改此设置后，重启资源管理器即可生效。"), 150);
+            Setting(L"classicmenu.enabled", L"Classic context menu", L"经典右键菜单", L"Use the classic menu for files, folders, and the desktop.", L"对文件、文件夹和桌面使用经典右键菜单。");
+            if (onClassicMenuRestart) {
+                if (m_classicMenuProcess) {
+                    Note(ToolText(L"Applying context menu setting…", L"正在应用右键菜单设置…"),
+                         ToolText(L"Explorer will restart once the setting is applied.", L"设置应用后将重启资源管理器。"));
+                } else {
+                    std::wstring detail;
+                    if (m_classicMenuResult == ERROR_SUCCESS) detail = ToolText(L"Explorer restarted with the saved setting.", L"资源管理器已重启并应用保存的设置。");
+                    else if (m_classicMenuResult == ERROR_RETRY || m_classicMenuResult == ERROR_CANCELLED) detail = ToolText(L"Saved setting could not be confirmed. Explorer restart was skipped.", L"无法确认已应用保存的设置，资源管理器尚未重启。");
+                    else if (m_classicMenuResult) detail = ToolText(L"Setting saved. Explorer could not be restarted successfully.", L"设置已保存，资源管理器未能成功重启。");
+                    Action(ToolText(L"Restart Explorer", L"重启资源管理器"), detail, [this] {
+                        AskFirst(ToolText(L"Restart Explorer now?", L"现在重启资源管理器吗？"), ClassicMenuRestartNotice(),
+                            ToolText(L"Restart Explorer", L"重启资源管理器"), [this] { StartClassicMenuRestart(); });
+                    });
+                    m_rows.back().id = L"button:" + std::wstring(ToolText(L"Restart", L"重启"));
+                }
+            }
             ResetModule(L"classicmenu.");
             return;
         }
@@ -2939,6 +3025,10 @@ private:
 
     // ---- changes take effect at once (as in macOS and PowerToys) ---------------------------------------------------
     // The tools that run inside Explorer or other apps ask once before they are switched on.
+    static std::wstring ClassicMenuRestartNotice() {
+        return ToolText(L"Finish any file operations before restarting Explorer. Open folder locations will be reopened where possible.",
+                        L"请先完成正在进行的文件操作。重启后会尽量重新打开原来的文件夹位置。");
+    }
     // What switching a setting on does beyond YDesk itself (empty: nothing to ask about).
     static std::wstring OnConsequence(std::wstring const& id) {
         if (id == L"filesizes.enabled" || id == L"resredirect.enabled" || id == L"folderpicker.enabled")
@@ -2954,6 +3044,15 @@ private:
         return L"";
     }
     void SetValue(std::wstring const& id, std::wstring value) {
+        if (id == L"classicmenu.enabled" && onClassicMenuRestart) {
+            if (m_classicMenuProcess || value == m_model.Value(id)) { Render(); return; }
+            bool enabled = value == L"1";
+            AskFirst(enabled ? ToolText(L"Use the classic context menu?", L"切换到经典右键菜单吗？") :
+                               ToolText(L"Use the Windows 11 context menu?", L"切换到 Windows 11 右键菜单吗？"),
+                ClassicMenuRestartNotice(), ToolText(L"Switch and restart", L"切换并重启"),
+                [this, id, value] { m_model.Set(id, value); m_error.clear(); Commit(); });
+            return;
+        }
         if (value == L"1" && m_model.Value(id) != L"1") {
             if (auto consequence = OnConsequence(id); !consequence.empty()) {
                 AskFirst(ToolText(L"Turn this on?", L"要开启吗？"), std::move(consequence), ToolText(L"Turn on", L"开启"),
@@ -2994,6 +3093,7 @@ private:
             }
             if (id == L"fancyzones.restoresize" && Outward(L"fancyzones restoresize")) PatchFancyZonesRestore(m_model.Value(id) != L"0");
             if (onChanged) onChanged(id);
+            if (id == L"classicmenu.enabled") StartClassicMenuRestart();
         }
         m_error.clear();
         Render(); return true;
@@ -3433,6 +3533,7 @@ private:
             if (wp == kScrollbarTimer) { KillTimer(hwnd, kScrollbarTimer); if (m_thumb) Animate(m_thumb, L"Opacity", 0.0f, 260); return 0; }
             if (wp == kCommitTimer) { FlushCommit(); return 0; }
             if (wp == kSwitchTimer) { if (m_switching) CheckSwitch(); return 0; }
+            if (wp == kClassicMenuTimer) { if (m_classicMenuProcess) CheckClassicMenuRestart(); return 0; }
             if (wp == kUpdateCloseTimer) { KillTimer(hwnd, kUpdateCloseTimer); FlushCommit(); if (Pending()) Apply(); Hide(); return 0; }  // (Setup takes it from here)
             break;
         case WM_EXITSIZEMOVE:

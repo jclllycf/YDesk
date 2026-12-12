@@ -71,7 +71,7 @@ public:
         m_target.Root(m_root);
         // The Apps folders' glass: the lens, its faint grey-black veil (deeper
         // over light things behind), and the bright top rim.
-        m_behind = std::make_unique<BehindWindows>(gpu);
+        m_behind = std::make_unique<BehindWindows>(gpu, false, true);
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), PanelStyle(kRadius), m_scale);
         if (!m_glass->LiveShape()) {
             // The classic glass opens as it always did: critically damped (300 / 520), no jelly.

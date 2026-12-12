@@ -21,46 +21,18 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "folderpicker_rules.h"
+#include "game_process_policy.h"
 
 namespace {
 constexpr wchar_t const* kKnownMods[] = {L"folderpicker", L"resredirect", L"filesizes"};
 
-std::wstring Lower(std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; }
-
-bool Match(std::wstring const& pattern, std::wstring const& text) {  // * and ? wildcards, case-insensitive
-    std::wstring p = Lower(pattern), t = Lower(text);
-    size_t pi = 0, ti = 0, star = std::wstring::npos, mark = 0;
-    while (ti < t.size()) {
-        if (pi < p.size() && (p[pi] == L'?' || p[pi] == t[ti])) { ++pi; ++ti; }
-        else if (pi < p.size() && p[pi] == L'*') { star = pi++; mark = ti; }
-        else if (star != std::wstring::npos) { pi = star + 1; ti = ++mark; }
-        else return false;
-    }
-    while (pi < p.size() && p[pi] == L'*') ++pi;
-    return pi == p.size();
-}
-
-std::vector<std::wstring> Split(std::wstring const& list) {
-    std::vector<std::wstring> out;
-    for (size_t at = 0; at < list.size();) {
-        size_t end = list.find(L';', at); if (end == std::wstring::npos) end = list.size();
-        std::wstring part = list.substr(at, end - at);
-        while (!part.empty() && part.front() == L' ') part.erase(part.begin());
-        while (!part.empty() && part.back() == L' ') part.pop_back();
-        if (!part.empty()) out.push_back(part);
-        at = end + 1;
-    }
-    return out;
-}
+namespace rules = ydesk::folderpicker_rules;
+namespace game = ydesk::game_policy;
 
 struct ModConfig { std::map<DWORD, int> attempts; bool enabled = false; std::vector<std::wstring> include, exclude; std::wstring dll; HANDLE unload = nullptr; std::set<DWORD> done; };
 
 std::wstring Dir() { wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH); std::wstring p = exe; return p.substr(0, p.find_last_of(L'\\')); }
-std::wstring ConfigPath() {
-    PWSTR local = nullptr; std::wstring p;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) p = std::wstring(local) + L"\\YDesk\\inject\\mods.ini";
-    CoTaskMemFree(local); return p;
-}
 std::wstring Ini(std::wstring const& path, wchar_t const* section, wchar_t const* key, wchar_t const* fallback) {
     wchar_t buf[2048]{}; GetPrivateProfileStringW(section, key, fallback, buf, 2048, path.c_str()); return buf;
 }
@@ -71,12 +43,13 @@ bool NeverTouch(std::wstring const& name, std::wstring const& path) {
         L"svchost.exe", L"sihost.exe", L"ctfmon.exe", L"conhost.exe", L"searchhost.exe", L"startmenuexperiencehost.exe", L"shellexperiencehost.exe", L"lockapp.exe",
         L"textinputhost.exe", L"runtimebroker.exe", L"taskhostw.exe", L"audiodg.exe", L"msedgewebview2.exe", L"windhawk.exe", L"ydesk.exe", L"ydesk-inject.exe",
         L"ydesk-pt-host.exe", L"easyanticheat.exe", L"easyanticheat_eos.exe", L"beservice.exe", L"battleye.exe", L"vgc.exe", L"vgtray.exe", L"faceit.exe", L"eac_launcher.exe", L"xigncode.exe"};
-    std::wstring n = Lower(name);
-    for (auto* x : names) if (n == x) return true;
-    std::wstring p = Lower(path);
-    for (auto* frag : {L"\\steamapps\\common\\", L"\\epic games\\", L"\\riot games\\", L"\\battle.net\\", L"\\ubisoft game launcher\\games\\", L"\\easyanticheat", L"\\battleye"})
-        if (p.find(frag) != std::wstring::npos) return true;
-    return false;
+    for (auto* entry : names) if (!_wcsicmp(name.c_str(), entry)) return true;
+    // Preserve the adapter's existing storefront and anti-cheat exclusions even for utilities installed there.
+    auto normalized = game::NormalizeImagePath(path);
+    for (auto fragment : {L"\\steamapps\\common\\", L"\\epic games\\", L"\\riot games\\", L"\\battle.net\\",
+                          L"\\ubisoft game launcher\\games\\", L"\\easyanticheat", L"\\battleye"})
+        if (normalized.find(fragment) != normalized.npos) return true;
+    return game::HasGameIdentity(path);
 }
 
 bool SameSessionAndMine(HANDLE process) {
@@ -129,8 +102,11 @@ void Loadconfig(std::map<std::wstring, ModConfig>& mods, std::wstring const& ini
         auto& m = mods[id];
         bool wasEnabled = m.enabled;
         m.enabled = Ini(ini, id, L"enabled", L"0") == L"1";
-        m.include = Split(Ini(ini, id, L"include", L"*"));
-        m.exclude = Split(Ini(ini, id, L"exclude", L""));
+        auto include = rules::Read(ini, id, L"include", L"*");
+        auto exclude = rules::Read(ini, id, L"exclude");
+        if (m.include != include || m.exclude != exclude) { m.done.clear(); m.attempts.clear(); }
+        m.include = std::move(include);
+        m.exclude = std::move(exclude);
         m.dll = Dir() + L"\\Mods\\ydmod-" + id + L".dll";
         if (m.enabled && GetFileAttributesW(m.dll.c_str()) == INVALID_FILE_ATTRIBUTES) m.enabled = false;
         if (m.enabled && !m.unload) {
@@ -144,7 +120,7 @@ void Loadconfig(std::map<std::wstring, ModConfig>& mods, std::wstring const& ini
 }
 
 void PrepareFileSizeSymbols() {
-    std::wstring cache = ConfigPath(); cache = cache.substr(0, cache.find_last_of(L'\\'));
+    std::wstring cache = rules::ConfigPath(); cache = cache.substr(0, cache.find_last_of(L'\\'));
     std::wstring dir = cache; cache += L"\\symbols.ini";
     HMODULE module = LoadLibraryW(L"windows.storage.dll"); if (!module) return;
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(module);
@@ -197,7 +173,7 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\YDesk.Inject");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     HANDLE parentProcess = parent ? OpenProcess(SYNCHRONIZE, FALSE, parent) : nullptr;
-    std::wstring ini = ConfigPath();
+    std::wstring ini = rules::ConfigPath();
     std::map<std::wstring, ModConfig> mods;
     FILETIME lastWrite{};
     DWORD self = GetCurrentProcessId();
@@ -217,12 +193,11 @@ int wmain(int argc, wchar_t** argv) {
                     for (auto& [id, m] : mods) {
                         if (!m.enabled || m.done.count(pid)) continue;
                         m.done.insert(pid);  // decide once per process
-                        std::wstring name = entry.szExeFile, path;
-                        if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) { wchar_t buf[MAX_PATH * 2]{}; DWORD n = MAX_PATH * 2; if (QueryFullProcessImageNameW(p, 0, buf, &n)) path = buf; CloseHandle(p); }
-                        if (path.empty() || NeverTouch(name, path)) continue;
-                        bool included = false; for (auto const& pat : m.include) if (Match(pat, name)) { included = true; break; }
-                        for (auto const& pat : m.exclude) if (Match(pat, name)) { included = false; break; }
-                        if (!included) continue;
+                        std::wstring name = entry.szExeFile;
+                        // Existing include rules are by executable name. Only resolve and classify eligible candidates.
+                        if (!rules::Matches(m.include, name, L"")) continue;
+                        auto image = game::ProcessImagePath(pid);
+                        if (image.empty() || rules::Matches(m.exclude, name, game::NormalizeImagePath(image)) || NeverTouch(name, image)) continue;
                         std::wstring dllName = m.dll.substr(m.dll.find_last_of(L'\\') + 1);
                         if (Injected(pid, dllName)) continue;
                         if (!Inject(pid, m.dll) && ++m.attempts[pid] < 6) m.done.erase(pid);  // a process that is still starting up: try again a few times

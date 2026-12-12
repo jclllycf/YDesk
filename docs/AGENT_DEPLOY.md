@@ -107,7 +107,7 @@ Please deploy the official release of **Your Desk (YDesk)** (`https://github.com
 
 ## Setup CLI Reference for Agents & Automation
 
-`YDesk-Setup-v1.0.2.exe` supports unattended execution and dry-run inspection:
+`YDesk-Setup-v1.0.3.exe` supports unattended execution and dry-run inspection:
 
 | Flag | Description |
 | :--- | :--- |

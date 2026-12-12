@@ -93,7 +93,7 @@ public:
         winrt::check_hresult(desktop->CreateDesktopWindowTarget(m_hwnd, TRUE, winrt::put_abi(m_target)));
         m_root = c.CreateContainerVisual();
         m_target.Root(m_root);
-        m_behind = std::make_unique<BehindWindows>(gpu);
+        m_behind = std::make_unique<BehindWindows>(gpu, false, true);
         auto shelf = DockShelfStyle();
         m_wallpaper = &wallpaper;
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), shelf, m_scale, DockGlassEngine());
@@ -386,6 +386,7 @@ private:
     static constexpr UINT kRunningMessage = WM_APP + 1;
     static constexpr UINT kAppActionMessage = WM_APP + 32;
     static constexpr UINT kPlateMenuMessage = WM_APP + 33;
+    static constexpr UINT kActivationCheckMessage = WM_APP + 34;
     HWND m_platePrevious = nullptr;
     AppEntry m_plateApp;
     POINT m_plateAnchor{};
@@ -1427,7 +1428,7 @@ private:
     }
 
     void BeginActivation(AppEntry const& app) {
-        KillTimer(m_hwnd, kActivationTimer);
+        StopActivationTimer();
         if (m_trayWindows.Restore(WindowAppKey(app))) {
             SetTimer(m_hwnd, kSoonRefreshTimer, 250, nullptr);
             return;
@@ -1484,18 +1485,23 @@ private:
                 m_activationUntil = pending->second;
             Refresh();
         }
-        SetTimer(m_hwnd, kActivationTimer, 100, nullptr);
+        m_activationPending = SetTimer(m_hwnd, kActivationTimer, 100, nullptr) != 0;
+    }
+
+    bool ConfirmActivation(HWND front, wchar_t const* confirmation) {
+        if (!m_activationPending || !m_activationTarget ||
+            WindowIdentity::Read(m_activationTarget).pid != m_activationPid ||
+            !IsActivationForeground(m_activationTarget, front)) return false;
+        FinishActivation(confirmation);
+        return true;
     }
 
     void RetryActivation() {
+        if (!m_activationPending) return;
         HWND front = GetForegroundWindow();
+        if (ConfirmActivation(front, L"foreground confirmed after retry")) return;
         LASTINPUTINFO input{sizeof(input)}; GetLastInputInfo(&input);
         auto now = GetTickCount64();
-        if (m_activationTarget && WindowIdentity::Read(m_activationTarget).pid == m_activationPid &&
-            IsActivationForeground(m_activationTarget, front)) {
-            FinishActivation();
-            return;
-        }
         if (now >= m_activationUntil ||
             (input.dwTime != m_activationInput && front != m_activationOrigin && front != m_hwnd && front != m_activationTarget)) {
             StopActivation(now >= m_activationUntil ? L"deadline" : L"new user selection");
@@ -1526,14 +1532,19 @@ private:
         }
     }
 
-    void FinishActivation() {
-        m_placement.FitExisting(m_activationTarget);
-        Log(L"Dock activate: foreground confirmed after retry");
+    void StopActivationTimer() {
+        m_activationPending = false;
         KillTimer(m_hwnd, kActivationTimer);
     }
 
+    void FinishActivation(wchar_t const* confirmation = L"foreground confirmed after retry") {
+        StopActivationTimer();
+        m_placement.FitExisting(m_activationTarget);
+        Log(L"Dock activate: %ls", confirmation);
+    }
+
     void StopActivation(wchar_t const* reason) {
-        KillTimer(m_hwnd, kActivationTimer);
+        StopActivationTimer();
         if (GetForegroundWindow() == m_hwnd && IsWindowVisible(m_activationOrigin) && !IsIconic(m_activationOrigin))
             SetForegroundWindow(m_activationOrigin);
         Log(L"Dock activate: stopped retry (%ls)", reason);
@@ -1599,6 +1610,11 @@ private:
             return;
         }
         if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+        // The foreground may have changed before the fallback timer is due.
+        // Confirm from the message loop without raising any window in response to the event.
+        if ((event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND) &&
+            s_instance->m_activationPending && IsActivationForeground(s_instance->m_activationTarget, hwnd))
+            PostMessageW(s_instance->m_hwnd, kActivationCheckMessage, 0, 0);
         // A destroyed window may already have lost its root. Its removal can expose any corner.
         bool topLevel = event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd;
         if (topLevel && s_instance->onWindowArrangementChanged) s_instance->onWindowArrangementChanged();
@@ -2001,7 +2017,7 @@ private:
             if (outcome == LaunchResult::Pending) { ++it; continue; }
             if (outcome == LaunchResult::Failed) {
                 m_launchPending.erase(key);
-                if (!m_activationTarget && KeyOf(m_activationApp) == key) KillTimer(m_hwnd, kActivationTimer);
+                if (!m_activationTarget && KeyOf(m_activationApp) == key) StopActivationTimer();
             }
             if (ShouldStartDockLaunchBounce(outcome != LaunchResult::Failed, outcome != LaunchResult::FirstWindowRequest,
                                             false, MotionAllowed())) {
@@ -2573,6 +2589,9 @@ private:
             }
             case kAppActionMessage: FinishAppActions(); return 0;
             case kPlateMenuMessage: PlateMenu(m_plateApp, m_plateAnchor, m_platePrevious); return 0;
+            case kActivationCheckMessage:
+                ConfirmActivation(GetForegroundWindow(), L"foreground confirmed on event");
+                return 0;
             case kRunningMessage: {
                 std::unique_ptr<RunningSnapshot> snapshot(reinterpret_cast<RunningSnapshot*>(lp));
                 m_running = std::move(snapshot->apps);
@@ -2672,7 +2691,7 @@ private:
     AppEntry m_activationApp;
     HWND m_activationTarget = nullptr, m_activationOrigin = nullptr;
     DWORD m_activationPid = 0, m_activationInput = 0;
-    bool m_activationTriedHandoff = false;
+    bool m_activationPending = false, m_activationTriedHandoff = false;
     ULONGLONG m_activationUntil = 0, m_activationAlternateAt = 0;
     std::vector<WindowIdentity> m_activationAlternates;
     std::map<std::wstring, ULONGLONG> m_launchPending;

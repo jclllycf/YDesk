@@ -378,7 +378,7 @@ HWND HardwareIsland() {
     return window;
 }
 
-xaml::Controls::Grid HardwareRootInView(xaml::DependencyObject const& start, bool volumeControl = false) {
+xaml::Controls::Grid HardwareRootInView(xaml::DependencyObject const& start, bool nativeControl = false) {
     namespace osd = ydesk::hardware_osd;
     if (!start) return nullptr;
     std::vector<xaml::DependencyObject> pending{start};
@@ -386,7 +386,7 @@ xaml::Controls::Grid HardwareRootInView(xaml::DependencyObject const& start, boo
         auto node = std::move(pending.back());
         pending.pop_back();
         if (auto grid = node.try_as<xaml::Controls::Grid>();
-            osd::HardwareRoot(grid) || (volumeControl && grid && grid.Name() == osd::kRoot)) return grid;
+            osd::HardwareRoot(grid) || (nativeControl && grid && grid.Name() == osd::kRoot)) return grid;
         for (int i = xaml::Media::VisualTreeHelper::GetChildrenCount(node); i > 0; --i)
             pending.push_back(xaml::Media::VisualTreeHelper::GetChild(node, i - 1));
     }
@@ -653,12 +653,25 @@ std::mutex nativePreviewMutex;
 std::shared_ptr<std::atomic_bool> nativePreviewRunning;
 std::atomic<HWND> nativeHardwareViewController = nullptr;
 std::atomic_bool nativeVolumeStarting = false;
+std::atomic_bool nativeHardwareBuildRejected = false;
 
-xaml::Controls::Grid FindNativeHardwareGrid(xaml::FrameworkElement const& control, bool volume) {
+std::shared_ptr<std::atomic_bool> CurrentNativeHardware() {
+    std::lock_guard lock(nativePreviewMutex);
+    return nativePreviewRunning && nativePreviewRunning->load() ? nativePreviewRunning : nullptr;
+}
+
+void WatchPersistentHardware(xaml::Controls::Grid const& grid, std::shared_ptr<std::atomic_bool> const& diagnostic) {
+    // A diagnostic view may attach while the native callback is holding the
+    // same first frame. Share its watcher instead of installing a second one.
+    auto native = CurrentNativeHardware();
+    WatchHardwareJelly(grid, native ? native : diagnostic);
+}
+
+xaml::Controls::Grid FindNativeHardwareGrid(xaml::FrameworkElement const& control) {
     auto grid = control.FindName(ydesk::hardware_osd::kRoot).try_as<xaml::Controls::Grid>();
-    // This control comes directly from the checked native volume callback.
+    // This control comes directly from a checked native hardware callback.
     // Its first template may still lack the ancestors used by tree discovery.
-    return ((volume && grid) || ydesk::hardware_osd::HardwareRoot(grid)) ? grid : HardwareRootInView(control, volume);
+    return grid ? grid : HardwareRootInView(control, true);
 }
 
 void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
@@ -672,15 +685,14 @@ void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
     auto token = std::make_shared<winrt::event_token>();
     auto reveal = HoldHardwareOpacity(control);
     auto weak = winrt::make_weak(control);
-    bool volume = !wcscmp(indicator, L"volume");
-    auto deadline = GetTickCount64() + (volume ? 1200 : 250);
+    auto deadline = GetTickCount64() + 1200;
     try {
-        *token = timer.Tick([weak, running, indicator, deadline, token, reveal, volume](auto const& sender, auto const&) {
+        *token = timer.Tick([weak, running, indicator, deadline, token, reveal](auto const& sender, auto const&) {
             try {
                 auto control = weak.get();
                 if (control && running->load() &&
                     protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) {
-                    if (auto grid = FindNativeHardwareGrid(control, volume); grid && WatchHardwareJelly(grid, running, indicator))
+                    if (auto grid = FindNativeHardwareGrid(control); grid && WatchHardwareJelly(grid, running, indicator))
                         TraceHardware(L"Prepared late template", indicator);
                     else if (GetTickCount64() < deadline) return;
                     else TraceHardware(L"Late template timed out", indicator);
@@ -702,25 +714,21 @@ void HoldUntilHardwareTemplate(xaml::FrameworkElement const& control,
 }
 
 void ShowNativeLevel(NativeLevel original, void* implementation, int level, wchar_t const* indicator) {
-    bool volume = !wcscmp(indicator, L"volume");
     std::shared_ptr<std::atomic_bool> running;
     xaml::FrameworkElement control{nullptr};
     try {
-        {
-            std::lock_guard lock(nativePreviewMutex);
-            running = nativePreviewRunning;
-        }
-        if (running && running->load() && implementation) {
+        running = CurrentNativeHardware();
+        if (running && implementation) {
             TraceHardware(L"Native entry", indicator);
             auto native = reinterpret_cast<::IInspectable*>(static_cast<unsigned char*>(implementation) + 0x18);
             foundation::IInspectable value{nullptr};
             winrt::copy_from_abi(value, native);
             control = value.try_as<xaml::FrameworkElement>();
             if (control && protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) {
-                auto grid = FindNativeHardwareGrid(control, volume);
+                auto grid = FindNativeHardwareGrid(control);
                 if (!grid) {
                     if (auto templated = control.try_as<xaml::Controls::Control>(); templated && templated.ApplyTemplate())
-                        grid = FindNativeHardwareGrid(control, volume);
+                        grid = FindNativeHardwareGrid(control);
                 }
                 if (grid) WatchHardwareJelly(grid, running, indicator);
                 else HoldUntilHardwareTemplate(control, running, indicator);
@@ -730,7 +738,7 @@ void ShowNativeLevel(NativeLevel original, void* implementation, int level, wcha
     original(implementation, level);
     try {
         if (!control || !running || !running->load()) return;
-        auto grid = FindNativeHardwareGrid(control, volume);
+        auto grid = FindNativeHardwareGrid(control);
         if (!grid) { TraceHardware(L"No native background in", indicator); return; }
         if (protocol::Value(HardwareController(), ydesk::hardware_osd::kTrialMode) == 3) WatchHardwareJelly(grid, running, indicator);
         else WatchHardwareOsd(grid, running);
@@ -745,8 +753,9 @@ void STDMETHODCALLTYPE ShowNativeBrightness(void* control, int level) {
     ShowNativeLevel(originalBrightness, control, level, L"brightness");
 }
 
-void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, bool persistent, bool volumeOnly = false) {
+void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, bool persistent, bool fromTray = false) {
     namespace osd = ydesk::hardware_osd;
+    if (nativeHardwareBuildRejected.load()) return;
     HWND controller = nullptr;
     for (unsigned waited = 0; running->load() && waited < 40; ++waited) {
         auto window = FindWindowW(persistent ? protocol::kHardwareReceiverClass : osd::kTrialWindow, nullptr);
@@ -757,7 +766,7 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     DWORD controllerPid = 0;
     GetWindowThreadProcessId(controller, &controllerPid);
     if (!controllerPid) return;
-    if (persistent && !volumeOnly) nativeHardwareViewController.store(controller);
+    if (persistent && !fromTray) nativeHardwareViewController.store(controller);
     {
         std::lock_guard lock(nativePreviewMutex);
         if (nativePreviewRunning) return;
@@ -771,14 +780,12 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     } releaseWorker;
     HMODULE module = nullptr;
     // Explorer loads the indicator only when it first opens, so the first
-    // volume step after a shell start drew the original panel while the hook
+    // adjustment after a shell start drew the original panel while the hook
     // waited for it. The live adapter loads it from System32 itself and keeps
-    // it loaded: the hook then exists before the first indicator, and the
+    // it loaded: both hooks then exist before the first indicator, and the
     // patched code can never be unloaded under it.
-    // (Once a build did not match, e.g. after a Windows update, the retries leave it to Explorer.)
-    static std::atomic_bool unmatchedBuild = false;
     bool preloaded = false;
-    if (persistent && running->load() && !unmatchedBuild.load() &&
+    if (persistent && running->load() &&
         !GetModuleHandleW(L"Windows.Internal.HardwareConfirmator.dll")) {
         module = LoadLibraryExW(L"Windows.Internal.HardwareConfirmator.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         preloaded = module != nullptr;
@@ -805,14 +812,18 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     constexpr unsigned char entry[] = {0x48,0x83,0xec,0x28,0x48,0x8d,0x41,0xe8,0x48,0xf7,0xd9,0x48,
                                        0x1b,0xc9,0x48,0x23,0xc8,0xe8,0x16,0,0,0};
     constexpr unsigned char implementation[] = {0x89,0x54,0x24,0x10,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9};
+    // The two serviced builds share both IConfirmatorHostControl thunks
+    // and implementation entry points. Keep the independent byte checks.
+    auto stamp = nt->FileHeader.TimeDateStamp;
+    bool supported = stamp == 0x78346850 ||  // 10.0.26100.9818
+                     stamp == 0xf88bd980;    // 10.0.26100.10248
     auto volume = base + 0x3270c;
     auto brightness = base + 0x31c8c;
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        nt->FileHeader.TimeDateStamp != 0x78346850 || nt->OptionalHeader.SizeOfImage != 0x9a000 ||
+        !supported || nt->OptionalHeader.SizeOfImage != 0x9a000 ||
         memcmp(base + 0x326e0, entry, sizeof(entry)) || memcmp(base + 0x31c60, entry, sizeof(entry)) ||
         memcmp(volume, implementation, sizeof(implementation)) || memcmp(brightness, implementation, sizeof(implementation))) {
-        Trace(L"hardware confirmator build not matched");
-        unmatchedBuild = true;
+        if (!nativeHardwareBuildRejected.exchange(true)) Trace(L"hardware confirmator build not matched", stamp);
         if (preloaded) FreeLibrary(module);
         return;
     }
@@ -823,39 +834,38 @@ void RunNativeHardwarePreview(std::shared_ptr<std::atomic_bool> const& running, 
     }
 
     auto initialized = MH_Initialize();
-    bool ready = (initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED) &&
+    bool canHook = initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED;
+    bool volumeReady = canHook &&
         (originalVolume || MH_CreateHook(volume, reinterpret_cast<void*>(&ShowNativeVolume),
                                          reinterpret_cast<void**>(&originalVolume)) == MH_OK) &&
         MH_EnableHook(volume) == MH_OK;
-    bool brightnessAttempted = false, brightnessReady = false;
-    Trace(ready ? L"native volume hook ready" : L"native volume hook failed");
-    if (ready) {
+    bool brightnessReady = canHook &&
+        (originalBrightness || MH_CreateHook(brightness, reinterpret_cast<void*>(&ShowNativeBrightness),
+                                             reinterpret_cast<void**>(&originalBrightness)) == MH_OK) &&
+        MH_EnableHook(brightness) == MH_OK;
+    Trace(volumeReady ? L"native volume hook ready" : L"native volume hook failed");
+    Trace(brightnessReady ? L"native brightness hook ready" : L"native brightness hook failed");
+    if (volumeReady || brightnessReady) {
         try { ydesk::pinyin::WarmFieldShader(); }
         catch (...) { Trace(L"hardware shader warmup failed", static_cast<unsigned long>(winrt::to_hresult())); }
-        if (persistent) protocol::Put(controller, protocol::kNativeVolumeReady, GetCurrentProcessId());
+        if (persistent && volumeReady) protocol::Put(controller, protocol::kNativeVolumeReady, GetCurrentProcessId());
     }
     auto deadline = GetTickCount64() + 175000;
-    while (ready && running->load() && (persistent || GetTickCount64() < deadline)) {
+    while ((volumeReady || brightnessReady) && running->load() && (persistent || GetTickCount64() < deadline)) {
         DWORD pid = 0;
         if (!GetWindowThreadProcessId(controller, &pid) || pid != controllerPid ||
             !protocol::Value(controller, osd::kTrialMode)) break;
-        // The tray's early attachment only starts volume. Brightness still
-        // activates when its existing diagnostics view is attached.
-        if (!brightnessAttempted && (!volumeOnly || nativeHardwareViewController.load() == controller)) {
-            brightnessAttempted = true;
-            brightnessReady = (originalBrightness || MH_CreateHook(brightness, reinterpret_cast<void*>(&ShowNativeBrightness),
-                              reinterpret_cast<void**>(&originalBrightness)) == MH_OK) &&
-                              MH_EnableHook(brightness) == MH_OK;
-            Trace(brightnessReady ? L"native brightness hook ready" : L"native brightness hook failed");
-        }
-        if (persistent && brightnessReady && protocol::Value(controller, osd::kTrialSeen) != GetCurrentProcessId())
+        // Startup hook readiness and the diagnostics view are separate.
+        if (persistent && volumeReady && brightnessReady &&
+            (!fromTray || nativeHardwareViewController.load() == controller) &&
+            protocol::Value(controller, osd::kTrialSeen) != GetCurrentProcessId())
             protocol::Put(controller, osd::kTrialSeen, GetCurrentProcessId());
         Sleep(50);
     }
     running->store(false);
-    if (ready) MH_QueueDisableHook(volume);
+    if (volumeReady) MH_QueueDisableHook(volume);
     if (brightnessReady) MH_QueueDisableHook(brightness);
-    if (ready || brightnessReady) Trace(L"native hardware preview detached", MH_ApplyQueued());
+    if (volumeReady || brightnessReady) Trace(L"native hardware preview detached", MH_ApplyQueued());
     DWORD pid = 0;
     if (persistent && GetWindowThreadProcessId(controller, &pid) && pid == controllerPid) {
         RemovePropW(controller, protocol::kNativeVolumeReady);
@@ -929,7 +939,7 @@ void ObserveHardwareIsland(std::shared_ptr<Session> const& session) {
         try {
             if (auto grid = QueryHardwareRoot(*session->diagnostics, window, trace)) {
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
-                if (session->persistentHardware) WatchHardwareJelly(grid, session->running);
+                if (session->persistentHardware) WatchPersistentHardware(grid, session->running);
                 else
 #endif
                     WatchHardwareOsd(grid, session->running);
@@ -1068,7 +1078,7 @@ public:
                     // before it acknowledges or changes any properties.
                     if (auto root = ydesk::hardware_osd::FindNamedRoot(node)) {
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
-                        if (session->persistentHardware) WatchHardwareJelly(root, session->running);
+                        if (session->persistentHardware) WatchPersistentHardware(root, session->running);
                         else
 #endif
                             WatchHardwareOsd(root, session->running);
@@ -1149,6 +1159,7 @@ extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllCanUnloadNow() { retu
 
 #ifdef YDESK_HARDWARE_CONFIRMATOR_PREVIEW
 extern "C" __declspec(dllexport) BOOL WINAPI YDeskStartNativeVolume() noexcept {
+    if (nativeHardwareBuildRejected.load()) return FALSE;
     DWORD shell = 0;
     GetWindowThreadProcessId(GetShellWindow(), &shell);
     auto controller = FindWindowW(protocol::kHardwareReceiverClass, nullptr);

@@ -6,8 +6,8 @@
 # 5. YDesk-Update-v<Version>.zip     (~13 MB lightweight in-place auto-update payload for Settings)
 # 6. SHA256SUMS.txt & release-manifest.json
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.2',
-    [string]$OutputDirectory = '.local/release-v1.0.2',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.3',
+    [string]$OutputDirectory = '.local/release-v1.0.3',
     [string]$PowerToysHost,
     [string]$ShellBaselineDirectory,
     [string]$AcceptedFullArchive,

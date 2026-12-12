@@ -6,4 +6,4 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliar
 set HERE=%~dp0
 set OUT=%HERE%..\..\.local\pt-host
 if not exist "%OUT%" mkdir "%OUT%"
-cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 "%HERE%ydesk_pt_host.cpp" /Fe:"%OUT%\ydesk-pt-host.exe" /Fo:"%OUT%\\" user32.lib ole32.lib /link /MANIFEST:EMBED /MANIFESTINPUT:"%HERE%runner.manifest"
+cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 "%HERE%ydesk_pt_host.cpp" /Fe:"%OUT%\ydesk-pt-host.exe" /Fo:"%OUT%\\" user32.lib ole32.lib shell32.lib /link /MANIFEST:EMBED /MANIFESTINPUT:"%HERE%runner.manifest"

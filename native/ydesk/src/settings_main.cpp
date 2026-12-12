@@ -9,9 +9,11 @@
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <future>
+#include <optional>
 #include <thread>
 #include <vector>
 
+#include "classic_menu_module.h"
 #include "settings_app.h"
 #include "settings_panel.h"
 #include "productivity_tools.h"
@@ -97,7 +99,7 @@ std::vector<std::wstring> OpenFolders() {
 
 // Folder recovery is best-effort. A stalled Explorer COM call must not hold up YDesk or the next switch.
 template <typename Work>
-auto RunFolderTask(Work work, wchar_t const* action) -> std::invoke_result_t<Work> {
+auto RunFolderTask(Work work, wchar_t const* action, wchar_t const* operation = L"Material switch") -> std::invoke_result_t<Work> {
     try {
         std::packaged_task<std::invoke_result_t<Work>()> task([work = std::move(work)] {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -111,9 +113,9 @@ auto RunFolderTask(Work work, wchar_t const* action) -> std::invoke_result_t<Wor
             return result.get();
         }
         worker.detach();
-        ydesk::Log(L"Material switch: timed out %ls Explorer folders", action);
+        ydesk::Log(L"%ls: timed out %ls Explorer folders", operation, action);
     } catch (...) {
-        ydesk::Log(L"Material switch: error %ls Explorer folders", action);
+        ydesk::Log(L"%ls: error %ls Explorer folders", operation, action);
     }
     return {};
 }
@@ -250,15 +252,122 @@ DWORD RunMaterialSwitch(std::wstring const& lab) {
     return result;
 }
 
-winrt::handle StartMaterialSwitch(std::wstring const& lab) {
+DWORD ShellProcessId() {
+    DWORD pid = 0;
+    if (HWND shell = GetShellWindow()) GetWindowThreadProcessId(shell, &pid);
+    return pid;
+}
+
+DWORD RestartExplorerForClassicMenu(DWORD oldShell) {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return GetLastError();
+    wchar_t sys[MAX_PATH]{}, win[MAX_PATH]{};
+    if (!GetSystemDirectoryW(sys, MAX_PATH) || !GetWindowsDirectoryW(win, MAX_PATH)) return GetLastError();
+    std::wstring command = L"\"" + std::wstring(sys) + L"\\taskkill.exe\" /f /im explorer.exe /fi \"SESSION eq " + std::to_wstring(session) + L"\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) return GetLastError();
+    CloseHandle(process.hThread);
+    winrt::handle killer{process.hProcess};
+    WaitForSingleObject(killer.get(), 10000);
+
+    auto deadline = GetTickCount64() + 2000;
+    while (!ShellProcessId() && GetTickCount64() < deadline) Sleep(100);
+    if (!ShellProcessId()) ydesk::StartToolProcess(std::wstring(win) + L"\\explorer.exe");
+    deadline = GetTickCount64() + 15000;
+    do {
+        DWORD shell = ShellProcessId();
+        if (shell && shell != oldShell && ShellComplete()) {
+            DWORD exit = ERROR_GEN_FAILURE;
+            if (!GetExitCodeProcess(killer.get(), &exit) || (exit && oldShell)) return ERROR_NOT_READY;
+            return ERROR_SUCCESS;
+        }
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+    return ERROR_NOT_READY;
+}
+
+bool ClassicMenuPreferenceIs(bool enabled) {
+    return (GetPrivateProfileIntW(L"classicmenu", L"enabled", 0, ydesk::SettingsPath().c_str()) != 0) == enabled;
+}
+
+DWORD WaitForClassicMenuOverride(bool enabled) {
+    if (!ClassicMenuPreferenceIs(enabled)) return ERROR_CANCELLED;
+    TellYDesk(L"classicmenu.enabled");
+    auto deadline = GetTickCount64() + 12000;
+    do {
+        if (!ClassicMenuPreferenceIs(enabled)) return ERROR_CANCELLED;
+        bool matches = false;
+        if (ydesk::ClassicMenuModule::OverridesMatch(enabled, matches) != ERROR_SUCCESS) return ERROR_RETRY;
+        if (matches) return ERROR_SUCCESS;
+        if (!RunningDock()) break;
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+
+    if (!ClassicMenuPreferenceIs(enabled)) return ERROR_CANCELLED;
+    if (enabled) {
+        if (RunningDock()) return ERROR_RETRY;
+        ydesk::ClassicMenuModule classicMenu;
+        std::wstring error;
+        if (!classicMenu.Enable(error)) {
+            ydesk::Log(L"Classic menu: could not set overrides (%ls)", error.c_str());
+            return ERROR_RETRY;
+        }
+    } else {
+        // A module that started with the switch off may never have owned the saved overrides.
+        LONG error = ydesk::ClassicMenuModule::RemoveOverrides();
+        if (error != ERROR_SUCCESS) {
+            ydesk::Log(L"Classic menu: could not remove overrides (%ld)", error);
+            return ERROR_RETRY;
+        }
+    }
+    bool matches = false;
+    return ydesk::ClassicMenuModule::OverridesMatch(enabled, matches) == ERROR_SUCCESS && matches ? ERROR_SUCCESS : ERROR_RETRY;
+}
+
+DWORD RunClassicMenuRestart(bool enabled, std::wstring const& lab) {
+    // Material changes also restart Explorer. Only one shell transition can own it at a time.
+    winrt::handle mutex{CreateMutexW(nullptr, FALSE, lab.empty() ? L"Local\\YDesk.MaterialSwitch" : L"Local\\YDesk.MaterialSwitch.Lab")};
+    if (!mutex) return GetLastError();
+    DWORD wait = WaitForSingleObject(mutex.get(), 180000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+    struct MutexOwner { HANDLE mutex; ~MutexOwner() { ReleaseMutex(mutex); } } owner{mutex.get()};
+
+    if (!lab.empty()) {
+        if (!ClassicMenuPreferenceIs(enabled)) return ERROR_CANCELLED;
+        LogLabAction(lab, enabled ? L"classic menu restart on" : L"classic menu restart off");
+        return ERROR_SUCCESS;
+    }
+
+    DWORD result = WaitForClassicMenuOverride(enabled);
+    if (result != ERROR_SUCCESS) return result;
+    auto folders = RunFolderTask(OpenFolders, L"reading", L"Classic menu");
+    // The preference may change while Explorer supplies its list of open folders.
+    if (!ClassicMenuPreferenceIs(enabled)) return ERROR_CANCELLED;
+    bool matches = false;
+    if (ydesk::ClassicMenuModule::OverridesMatch(enabled, matches) != ERROR_SUCCESS || !matches) return ERROR_RETRY;
+    DWORD oldShell = ShellProcessId();
+    result = RestartExplorerForClassicMenu(oldShell);
+    DWORD currentShell = ShellProcessId();
+    if (!folders.empty() && currentShell && currentShell != oldShell) {
+        RunFolderTask([folders = std::move(folders)] {
+            for (auto const& folder : folders) ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNOACTIVATE);
+            return true;
+        }, L"reopening", L"Classic menu");
+    }
+    ydesk::Log(L"Classic menu: Explorer restart finished with result %08lX", result);
+    return result;
+}
+
+winrt::handle StartSettingsHelper(wchar_t const* action, std::wstring const& lab) {
     auto exe = ydesk::SettingsAppPath();
-    std::wstring command = L"\"" + exe + L"\" --switch-material";
+    std::wstring command = L"\"" + exe + L"\" " + action;
     if (!lab.empty()) command += L" --lab \"" + lab + L"\"";
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                         nullptr, nullptr, &startup, &process)) {
-        ydesk::Log(L"Material switch: could not start helper (%lu)", GetLastError());
+        ydesk::Log(L"Settings could not start helper %ls (%lu)", action, GetLastError());
         return {};
     }
     CloseHandle(process.hThread);
@@ -273,12 +382,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!argv) return GetLastError();
     std::wstring page, lab;
     bool switchMaterial = false;
+    std::optional<bool> restartClassicMenu;
     for (int i = 1; i < argc; ++i) {
         if (!wcscmp(argv[i], L"--lab")) {
             if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == L'-') { LocalFree(argv); return ERROR_INVALID_PARAMETER; }
             lab = argv[++i];
         }
         else if (!wcscmp(argv[i], L"--switch-material")) switchMaterial = true;
+        else if (!wcscmp(argv[i], L"--restart-classic-menu-on")) restartClassicMenu = true;
+        else if (!wcscmp(argv[i], L"--restart-classic-menu-off")) restartClassicMenu = false;
         else if (argv[i][0] != L'-' && page.empty()) page = argv[i];
     }
     LocalFree(argv);
@@ -297,6 +409,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         ydesk::SettingsLab() = true;
     }
     if (switchMaterial) return static_cast<int>(RunMaterialSwitch(lab));
+    if (restartClassicMenu) return static_cast<int>(RunClassicMenuRestart(*restartClassicMenu, lab));
     auto labLog = [lab](std::wstring const& what) { LogLabAction(lab, what); };
 
     winrt::handle single{CreateMutexW(nullptr, TRUE, lab.empty() ? L"Local\\YDesk.Settings" : L"Local\\YDesk.Settings.Lab")};
@@ -327,7 +440,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         auto startWallpaper = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
         {
             ydesk::SettingsPanel panel(gpu, wallpaper, instance);
-            panel.onSwitch = [lab] { return StartMaterialSwitch(lab); };
+            panel.onSwitch = [lab] { return StartSettingsHelper(L"--switch-material", lab); };
+            panel.onClassicMenuRestart = [lab](bool enabled) {
+                return StartSettingsHelper(enabled ? L"--restart-classic-menu-on" : L"--restart-classic-menu-off", lab);
+            };
             if (lab.empty()) {
                 panel.onChanged = [](std::wstring const& key) {
                     if (key == L"ui.language") std::thread([] { ydesk::SyncModuleLanguages(true); }).detach();

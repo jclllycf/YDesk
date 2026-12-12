@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include "tool_exclusions_monitor.h"
 
 class Iface {
 public:
@@ -41,7 +42,10 @@ public:
     virtual int gpo_policy_enabled_configuration() { return 0; }
 };
 
-static constexpr UINT kCommand = WM_APP + 1;
+static constexpr UINT kCommand = WM_APP + 1, kExclusionFocus = WM_APP + 2;
+static void CALLBACK OnExclusionFocus(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    PostThreadMessageW(GetCurrentThreadId(), kExclusionFocus, 0, 0);
+}
 static void Out(char const* fmt, ...);
 static void Out(char const* fmt, ...) {
     static SRWLOCK output = SRWLOCK_INIT;
@@ -104,10 +108,20 @@ int wmain(int argc, wchar_t** argv) {
     if (!create) { Out("error no powertoy_create"); return 4; }
     Iface* toy = create();
     if (!toy) { Out("error powertoy_create returned null"); return 5; }
+    ydesk::ToolExclusionsMonitor exclusions(argv[2]);
+    UINT_PTR exclusionsTimer = 0;
+    HWINEVENTHOOK exclusionsFocus = nullptr;
+    auto refreshExclusions = [&](bool initial) {
+        exclusions.Refresh(GetForegroundWindow(), initial);
+        exclusions.ApplyFindMyMouse([&](wchar_t const* json) { toy->set_config(json); });
+    };
     const bool shortcutGuide = !_wcsicmp(argv[2], L"WinUI3Apps\\PowerToys.ShortcutGuideModuleInterface.dll");
     auto disable = [&] {
+        if (exclusionsTimer) { KillTimer(nullptr, exclusionsTimer); exclusionsTimer = 0; }
+        if (exclusionsFocus) { UnhookWinEvent(exclusionsFocus); exclusionsFocus = nullptr; }
         if (shortcutGuide) StopOwnedShortcutGuide(dir);
         toy->disable();
+        exclusions.Stop();
     };
     // The parent can send enable as soon as it reads ready. Create the receiving queue first.
     MSG msg{};
@@ -141,12 +155,29 @@ int wmain(int argc, wchar_t** argv) {
     while (running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == kCommand) {
             std::unique_ptr<std::string> cmd(reinterpret_cast<std::string*>(msg.lParam));
-            if (*cmd == "enable") { toy->enable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
+            if (*cmd == "enable") {
+                if (exclusions.NeedsMonitoring()) refreshExclusions(true);
+                toy->enable();
+                if (toy->is_enabled() && exclusions.NeedsMonitoring() && !exclusionsTimer) {
+                    exclusionsFocus = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                        OnExclusionFocus, 0, 0, WINEVENT_OUTOFCONTEXT);
+                    exclusionsTimer = SetTimer(nullptr, 0, exclusionsFocus ? 500 : 200, nullptr);
+                }
+                Out("enabled %d", toy->is_enabled() ? 1 : 0);
+            }
             else if (*cmd == "disable") { disable(); Out("enabled %d", toy->is_enabled() ? 1 : 0); }
-            else if (cmd->rfind("hotkey ", 0) == 0) { bool swallow = toy->on_hotkey(static_cast<size_t>(atoi(cmd->c_str() + 7))); Out("hotkey-done %d", swallow ? 1 : 0); }
+            else if (cmd->rfind("hotkey ", 0) == 0) {
+                bool swallow = !exclusions.SkipAlwaysOnTop(GetForegroundWindow()) && toy->on_hotkey(static_cast<size_t>(atoi(cmd->c_str() + 7)));
+                Out("hotkey-done %d", swallow ? 1 : 0);
+            }
             else if (cmd->rfind("config ", 0) == 0) { int n = MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, nullptr, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, cmd->c_str() + 7, -1, w.data(), n); toy->set_config(w.c_str()); Out("config-done"); }
             else if (*cmd == "hotkeyex") { toy->OnHotkeyEx(); Out("hotkey-done 0"); }
             else if (*cmd == "quit") running = false;
+            continue;
+        }
+        if ((msg.message == kExclusionFocus && exclusionsFocus) ||
+            (msg.message == WM_TIMER && !msg.hwnd && exclusionsTimer && msg.wParam == exclusionsTimer)) {
+            refreshExclusions(false);
             continue;
         }
         TranslateMessage(&msg); DispatchMessageW(&msg);

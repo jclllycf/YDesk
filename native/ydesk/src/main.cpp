@@ -442,7 +442,8 @@ int RunShell(HINSTANCE instance) {
                 InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight);
             if (candidateLiveFile->Head())
                 candidateBackdrop = std::make_unique<InputBackdrop>(gpu, wallpaper, candidateLiveFile->Head(),
-                    InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight, &InputBackdrop::CandidatePanelSource, false, L"candidate");
+                    InputBackdrop::kInputMaxWidth, InputBackdrop::kInputMaxHeight, &InputBackdrop::CandidatePanelSource, false, L"candidate",
+                    false);  // Candidate lists can open and close on every phrase.
         }
         std::optional<ydesk::HardwareOsdGlass> hardwareOsd;
         std::unique_ptr<ydesk::GlassOsd> dockVolumeOsd;

@@ -6,8 +6,10 @@
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -51,7 +53,7 @@ private:
 
     struct Hit {
         HWND window = nullptr;
-        RECT windowBounds{}, tabBounds{};
+        RECT windowBounds{}, tabBounds{}, wheelBounds{};
         ULONGLONG checkedAt = 0;
         bool tabItem = false;
     };
@@ -60,10 +62,8 @@ private:
         m_wheelEnabled = BrowserWheelState() != 0;
         m_blockMiddle = GetPrivateProfileIntW(L"browser", L"tabmiddleclose", 1, SettingsPath().c_str()) == 0;
         if (!m_wheelEnabled && !m_blockMiddle && !m_middleDown) { Stop(); return; }
-        if (m_hook || s_active) return;
-        m_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, m_instance, 0);
-        if (!m_hook) return;
-        s_active = this;
+        if (m_input.joinable() && !m_inputExited) return;
+        Stop();
         try {
             m_probe = std::jthread([this](std::stop_token stop) {
                 try {
@@ -73,21 +73,49 @@ private:
                     m_hit = {};
                 }
             });
+            m_inputExited = false;
+            m_input = std::jthread([this](std::stop_token stop) {
+                InputLoop(stop);
+                m_inputExited = true;
+            });
         } catch (...) {
             Stop();
         }
     }
 
     void Stop() {
-        if (!m_hook) return;
-        UnhookWindowsHookEx(m_hook);
-        m_hook = nullptr;
-        s_active = nullptr;
+        if (!m_input.joinable() && !m_probe.joinable()) return;
+        m_input.request_stop();
         m_probe.request_stop();
+        if (m_input.joinable()) m_input.join();
         if (m_probe.joinable()) m_probe.join();
         m_hit = {};
         m_delta = 0;
         m_wheelWindow = nullptr;
+        m_middleDown = false;
+    }
+
+    // WH_MOUSE_LL callbacks run on the installing thread. Give them a
+    // message pump that is independent of YDesk's drawing and shell work.
+    void InputLoop(std::stop_token stop) {
+        winrt::handle wake(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!wake) return;
+        HANDLE event = wake.get();
+        std::stop_callback cancel(stop, [event] { SetEvent(event); });
+        MSG msg{};
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+        s_active = this;
+        HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, m_instance, 0);
+        if (hook) {
+            while (MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    DispatchMessageW(&msg);
+                    if (stop.stop_requested()) break;
+                }
+            }
+            UnhookWindowsHookEx(hook);
+        }
+        s_active = nullptr;
     }
 
     static bool Supported(HWND window, DWORD pid) {
@@ -163,12 +191,16 @@ private:
         for (int depth = 0; element && depth < 20; ++depth) {
             CONTROLTYPEID type{};
             int owner = 0;
+            // Some Chromium providers report a zero PID. The ancestor chain
+            // still has to reach the exact browser HWND before a hit is valid.
             if (FAILED(element->get_CurrentControlType(&type)) || FAILED(element->get_CurrentProcessId(&owner)) ||
-                static_cast<DWORD>(owner) != pid || type == UIA_DocumentControlTypeId) return {};
+                (owner && static_cast<DWORD>(owner) != pid) || type == UIA_DocumentControlTypeId) return {};
             if (type == UIA_TabItemControlTypeId || type == UIA_TabControlTypeId) {
                 RECT bounds{};
-                if (!tab && (FAILED(element->get_CurrentBoundingRectangle(&bounds)) || !PtInRect(&bounds, pt))) return {};
-                if (!tab) hit.tabBounds = bounds;
+                const bool inside = SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds)) && PtInRect(&bounds, pt);
+                if (!tab && !inside) return {};
+                if (!tab) hit.tabBounds = hit.wheelBounds = bounds;
+                if (inside && type == UIA_TabControlTypeId) hit.wheelBounds = bounds;
                 if (type == UIA_TabItemControlTypeId) hit.tabItem = true;
                 tab = true;
             }
@@ -183,6 +215,7 @@ private:
                     if (FAILED(uia.ElementFromHandle(window, root.put())) || !root ||
                         !FindTabAt(tree, *root, pid, pt, hit.tabBounds, 0, remaining, GetTickCount64() + 100)) return {};
                     hit.tabItem = true;
+                    hit.wheelBounds = hit.tabBounds;
                 }
                 hit.window = window;
                 hit.checkedAt = GetTickCount64();
@@ -259,7 +292,7 @@ private:
         }
         RECT bounds{};
         if (!window || hit.window != window || GetTickCount64() - hit.checkedAt > 280 ||
-            !PtInRect(&hit.tabBounds, mouse.pt) || GetAncestor(WindowFromPoint(mouse.pt), GA_ROOT) != window ||
+            !PtInRect(&hit.wheelBounds, mouse.pt) || GetAncestor(WindowFromPoint(mouse.pt), GA_ROOT) != window ||
             !GetWindowRect(window, &bounds) || !EqualRect(&bounds, &hit.windowBounds)) return forward();
         if (window != m_wheelWindow) { m_wheelWindow = window; m_delta = 0; }
         m_delta += static_cast<SHORT>(HIWORD(mouse.mouseData));
@@ -298,7 +331,7 @@ private:
                     s_active->m_middleDown = true;
                     return 1;
                 }
-                if (message == WM_MBUTTONUP && std::exchange(s_active->m_middleDown, false)) return 1;
+                if (message == WM_MBUTTONUP && s_active->m_middleDown.exchange(false)) return 1;
             }
         }
         return CallNextHookEx(nullptr, code, message, data);
@@ -328,13 +361,12 @@ private:
 
     HINSTANCE m_instance = nullptr;
     HWND m_window = nullptr, m_wheelWindow = nullptr;
-    HHOOK m_hook = nullptr;
     std::mutex m_mutex;
     Hit m_hit;
-    std::jthread m_probe;
+    std::jthread m_probe, m_input;
     int m_delta = 0;
-    bool m_wheelEnabled = false, m_blockMiddle = false, m_middleDown = false;
-    static inline BrowserTabWheel* s_active = nullptr;
+    std::atomic_bool m_wheelEnabled{false}, m_blockMiddle{false}, m_middleDown{false}, m_inputExited{false};
+    static inline thread_local BrowserTabWheel* s_active = nullptr;
 };
 
 }  // namespace ydesk

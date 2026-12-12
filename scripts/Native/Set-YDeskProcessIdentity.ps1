@@ -1,6 +1,6 @@
 # Adds the shared product identity and the friendly Task Manager description to
 # YDesk-owned executables. Run on a build or release copy before signing.
-param([Parameter(Mandatory)][string[]]$Exe, [version]$Version = '1.0.2.0', [switch]$SkipUnknown)
+param([Parameter(Mandatory)][string[]]$Exe, [version]$Version = '1.0.3.0', [switch]$SkipUnknown)
 $ErrorActionPreference = 'Stop'
 $descriptions = @{
     'ydesk.exe' = 'Ydesk'

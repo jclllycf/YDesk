@@ -3,15 +3,21 @@
 #include "../mod_runtime.h"
 #include "../filesizes_ipc.h"
 
+#include <propsys.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <string.h>
 #include <wchar.h>
 
 namespace {
 using namespace ydesk::filesizes;
 using GetSize = HRESULT(WINAPI*)(void*, ITEMID_CHILD const*, void const*, PROPVARIANT*);
+using FormatSize = HRESULT(STDMETHODCALLTYPE*)(IPropertyDescription*, REFPROPVARIANT, PROPDESC_FORMAT_FLAGS, LPWSTR*);
 
 GetSize g_original = nullptr;
+FormatSize g_originalFormat = nullptr;
+HMODULE g_propertySystem = nullptr;
+void* g_formatTarget = nullptr;
 Shared* g_shared = nullptr;
 HANDLE g_pending = nullptr, g_cancel = nullptr, g_worker = nullptr;
 volatile LONG g_stopping = 1, g_calls = 0;
@@ -99,6 +105,61 @@ HRESULT WINAPI HookGetSize(void* folder, ITEMID_CHILD const* child, void const* 
         }
     }
     return hr;
+}
+
+// System.Size keeps its byte value for sorting and is scaled only for display.
+constexpr PROPERTYKEY kSizeKey{{0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 12};
+
+HRESULT STDMETHODCALLTYPE HookFormatSize(IPropertyDescription* property, REFPROPVARIANT value,
+                                         PROPDESC_FORMAT_FLAGS flags, LPWSTR* out) noexcept {
+    Callback hold;
+    if (out && (value.vt == VT_UI8 || value.vt == VT_UI4) && InterlockedCompareExchange(&g_stopping, 0, 0) == 0) {
+        PROPERTYKEY key{};
+        if (SUCCEEDED(property->GetPropertyKey(&key)) && IsEqualPropertyKey(key, kSizeKey)) {
+            const ULONGLONG bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
+            wchar_t text[64]{};
+            bool formatted = true;
+            if (bytes < 1024) {
+                wcscpy_s(text, ARRAYSIZE(text), bytes ? L"1 KB" : L"0 KB");
+            } else {
+                formatted = SUCCEEDED(StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT,
+                                                           text, ARRAYSIZE(text)));
+            }
+            if (formatted) {
+                const size_t length = (wcslen(text) + 1) * sizeof(wchar_t);
+                if (auto copy = static_cast<LPWSTR>(CoTaskMemAlloc(length))) {
+                    memcpy(copy, text, length);
+                    *out = copy;
+                    return S_OK;
+                }
+            }
+        }
+    }
+    return g_originalFormat(property, value, flags, out);
+}
+
+void InstallSizeFormatter() noexcept {
+    using GetDescription = decltype(&PSGetPropertyDescription);
+    auto module = LoadLibraryExW(L"propsys.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return;
+    auto get = reinterpret_cast<GetDescription>(GetProcAddress(module, "PSGetPropertyDescription"));
+    auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IPropertyDescription* description = nullptr;
+    if (get && (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE) &&
+        SUCCEEDED(get(kSizeKey, IID_IPropertyDescription, reinterpret_cast<void**>(&description))) && description) {
+        constexpr unsigned formatForDisplaySlot = 22;  // IPropertyDescription::FormatForDisplay
+        auto target = (*reinterpret_cast<void***>(description))[formatForDisplaySlot];
+        HMODULE owner = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(target), &owner) && owner == module &&
+            MH_CreateHook(target, reinterpret_cast<void*>(&HookFormatSize), reinterpret_cast<void**>(&g_originalFormat)) == MH_OK) {
+            g_propertySystem = module;
+            g_formatTarget = target;
+        }
+        description->Release();
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    if (!g_formatTarget) FreeLibrary(module);
 }
 
 bool OwnWorkerPath(wchar_t (&path)[kPathSize]) noexcept {
@@ -209,6 +270,10 @@ void WaitForUnload(HANDLE unload) noexcept {
 void Shutdown() noexcept {
     InterlockedExchange(&g_stopping, 1);
     while (InterlockedCompareExchange(&g_calls, 0, 0) != 0) Sleep(5);
+    if (g_formatTarget) {
+        MH_RemoveHook(g_formatTarget);
+        FreeLibrary(g_propertySystem);
+    }
     StopWorker();
 }
 
@@ -244,6 +309,7 @@ bool Init() noexcept {
     if (!target || MH_CreateHook(target, reinterpret_cast<void*>(&HookGetSize), reinterpret_cast<void**>(&g_original)) != MH_OK)
         return false;
     if (!RuntimePath(g_cacheFile, L"filesizes-cache.txt") || !StartWorker(g_cacheFile)) { Shutdown(); return false; }
+    InstallSizeFormatter();
     InterlockedExchange(&g_stopping, 0);
     return true;
 }

@@ -12,6 +12,11 @@
 #include <dwmapi.h>
 
 #include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.System.h>
+
+#include <atomic>
+#include <deque>
+#include <mutex>
 
 #include <functional>
 #include <memory>
@@ -45,8 +50,15 @@ inline ULONGLONG ShellAgeMs() {
 
 class BehindWindows {
 public:
-    explicit BehindWindows(Gpu const& gpu, bool skipQuickSettings = false) : m_gpu(gpu), m_skipQuickSettings(skipQuickSettings) {}
+    explicit BehindWindows(Gpu const& gpu, bool skipQuickSettings = false, bool startOnWorker = false)
+        : m_gpu(gpu), m_skipQuickSettings(skipQuickSettings) {
+        if (startOnWorker) {
+            auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            m_async = std::make_shared<AsyncOwner>(this, queue);
+        }
+    }
     ~BehindWindows() {
+        if (m_async) m_async->target = nullptr;
         for (auto& c : m_captures) Close(*c);
     }
 
@@ -191,6 +203,10 @@ private:
     friend struct BehindWindowsLifecycleTest;
     static constexpr size_t kMaxWindows = 6;
 
+    using CaptureDevice = winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+
+    struct StartJob;
+
     struct Capture {
         HWND hwnd = nullptr;
         uint64_t id = 0;
@@ -206,6 +222,30 @@ private:
         winrt::Windows::Graphics::SizeInt32 poolSize{};
         bool failed = false;
         bool attempted = false;
+        bool freeThreaded = false;
+        std::shared_ptr<StartJob> job;
+    };
+
+    struct StartJob {
+        StartJob(Capture const& c, CaptureDevice const& captureDevice)
+            : id(c.id), hwnd(c.hwnd), bounds(c.bounds), device(captureDevice) {}
+        uint64_t id;
+        HWND hwnd;
+        RECT bounds;
+        winrt::agile_ref<CaptureDevice> device;
+        std::atomic_bool canceled{false};
+        std::atomic_bool adopted{false};
+        std::atomic_bool frameQueued{false};
+    };
+
+    struct AsyncOwner {
+        AsyncOwner(BehindWindows* target, winrt::Windows::System::DispatcherQueue const& queue)
+            : target(target), queue(queue) {}
+        BehindWindows* target;  // Read and cleared only on the owning dispatcher.
+        winrt::Windows::System::DispatcherQueue queue;
+        std::mutex mutex;
+        std::deque<std::shared_ptr<StartJob>> jobs;
+        bool running = false;   // One startup worker at a time for this surface.
     };
 
     // Ordinary visible windows; not the desktop, the (hidden) taskbar, our own
@@ -232,14 +272,144 @@ private:
         return c;
     }
 
+    bool QueueStart(Capture& capture) {
+        auto job = std::make_shared<StartJob>(capture, m_gpu.Device());
+        auto owner = m_async;
+        std::lock_guard lock(owner->mutex);
+        std::erase_if(owner->jobs, [](auto const& queued) { return queued->canceled.load(); });
+        if (owner->jobs.size() >= 2 * kMaxWindows) return false;
+        owner->jobs.push_back(job);
+        if (!owner->running) {
+            auto work = std::make_unique<std::shared_ptr<AsyncOwner>>(owner);
+            if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void* context) {
+                    std::unique_ptr<std::shared_ptr<AsyncOwner>> worker(static_cast<std::shared_ptr<AsyncOwner>*>(context));
+                    RunStarts(*worker);
+                }, work.get(), nullptr)) {
+                owner->jobs.pop_back();
+                return false;
+            }
+            work.release();
+            owner->running = true;
+        }
+        capture.job = std::move(job);
+        return true;
+    }
+
+    static void RunStarts(std::shared_ptr<AsyncOwner> const& owner) {
+        for (;;) {
+            std::shared_ptr<StartJob> job;
+            {
+                std::lock_guard lock(owner->mutex);
+                if (owner->jobs.empty()) {
+                    owner->running = false;
+                    return;
+                }
+                job = std::move(owner->jobs.front());
+                owner->jobs.pop_front();
+            }
+            if (job->canceled.load()) continue;
+            try {
+                winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
+                RunStart(owner, job);
+            } catch (...) {
+                // A failed interop call is reported on the owning UI; a closed
+                // dispatcher or stale request simply has nothing left to draw.
+                try {
+                    owner->queue.TryEnqueue([weak = std::weak_ptr(owner), job] {
+                        if (auto state = weak.lock(); state && state->target) state->target->FinishStart(job, nullptr);
+                    });
+                } catch (...) {}
+            }
+        }
+    }
+
+    static void RunStart(std::shared_ptr<AsyncOwner> const& owner, std::shared_ptr<StartJob> const& job) {
+        std::shared_ptr<Capture> opened(new Capture, [](Capture* c) {
+            Close(*c);
+            delete c;
+        });
+        opened->hwnd = job->hwnd;
+        opened->bounds = job->bounds;
+        auto weak = std::weak_ptr(owner);
+        Open(*opened, job->device.get(), true, [weak, job](auto const&, auto const&) {
+            if (job->canceled.load() || !job->adopted.load() || job->frameQueued.exchange(true)) return;
+            try {
+                if (auto owner = weak.lock(); owner && owner->queue.TryEnqueue([weak, job] {
+                        job->frameQueued.store(false);
+                        if (auto state = weak.lock(); state && state->target) state->target->DrainFrame(job);
+                    })) return;
+            } catch (...) {}
+            job->frameQueued.store(false);
+        });
+        if (!job->canceled.load()) {
+            owner->queue.TryEnqueue([weak, job, opened] {
+                if (auto state = weak.lock(); state && state->target) state->target->FinishStart(job, opened.get());
+            });
+        }
+    }
+
+    Capture* FindJob(StartJob const& job) const {
+        if (job.canceled.load()) return nullptr;
+        auto it = std::find_if(m_captures.begin(), m_captures.end(), [&](auto const& c) { return c->id == job.id; });
+        return it == m_captures.end() ? nullptr : it->get();
+    }
+
+    void FinishStart(std::shared_ptr<StartJob> const& job, Capture* opened) {
+        auto* capture = FindJob(*job);
+        if (!capture) return;
+        if (!opened || opened->failed) {
+            capture->failed = true;
+            if (onChange) onChange();
+            return;
+        }
+        capture->item = std::move(opened->item);
+        capture->pool = std::move(opened->pool);
+        capture->session = std::move(opened->session);
+        capture->token = opened->token;
+        capture->poolSize = opened->poolSize;
+        capture->freeThreaded = true;
+        job->adopted.store(true);
+        DrainFrame(job);
+    }
+
+    void DrainFrame(std::shared_ptr<StartJob> const& job) {
+        auto* capture = FindJob(*job);
+        if (!capture || !capture->pool) return;
+        try { OnFrame(*capture, capture->pool); }
+        catch (winrt::hresult_error const&) {}
+    }
+
     void Start(Capture& capture) {
+        capture.attempted = true;
+        if (m_async) {
+            if (!m_async->queue) {
+                capture.failed = true;  // Never fall back to a broker call on this UI.
+            } else if (!QueueStart(capture)) {
+                capture.attempted = false;  // Try again if the window remains under the band.
+            }
+            return;
+        }
+        Open(capture, m_gpu.Device(), false, [this, id = capture.id](auto const& pool, auto const&) {
+            auto it = std::find_if(m_captures.begin(), m_captures.end(), [&](auto const& x) { return x->id == id; });
+            if (it != m_captures.end()) OnFrame(**it, pool);
+            else if (auto stale = pool.TryGetNextFrame()) stale.Close();
+        });
+    }
+
+    template <typename Handler>
+    static void Open(Capture& capture, CaptureDevice const& device, bool freeThreaded, Handler const& handler) {
         Busy busy(L"behind windows: starting a window capture");
         struct SlowOpen {
+            bool worker;
             ULONGLONG began = GetTickCount64();
-            ~SlowOpen() { if (ULONGLONG took = GetTickCount64() - began; took >= 200) Log(L"behind: starting a window capture took %llu ms (UI thread)", took); }
-        } slowOpen;
+            ~SlowOpen() {
+                if (ULONGLONG took = GetTickCount64() - began; took >= 200)
+                    Log(L"behind: starting a window capture took %llu ms (%ls)", took, worker ? L"worker" : L"UI thread");
+            }
+        } slowOpen{freeThreaded};
         auto* c = &capture;
-        c->attempted = true;
+        c->freeThreaded = freeThreaded;
         HWND h = c->hwnd;
         RECT r = c->bounds;
         ULONGLONG slowSteps[4]{};  // (diagnostics for a slow start, logged below)
@@ -253,8 +423,10 @@ private:
             ULONGLONG t1 = GetTickCount64();
             c->poolSize = c->item.Size();
             ULONGLONG t2 = GetTickCount64();
-            c->pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
-                m_gpu.Device(), winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, c->poolSize);
+            using FramePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool;
+            constexpr auto format = winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+            c->pool = freeThreaded ? FramePool::CreateFreeThreaded(device, format, 2, c->poolSize)
+                                   : FramePool::Create(device, format, 2, c->poolSize);
             ULONGLONG t3 = GetTickCount64();
             c->session = c->pool.CreateCaptureSession(c->item);
             ULONGLONG t4 = GetTickCount64();
@@ -262,22 +434,15 @@ private:
             try { c->session.IsBorderRequired(false); } catch (...) {}
             try { c->session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { c->session.MinUpdateInterval(std::chrono::milliseconds(16)); } catch (...) {}
-            // By id, not pointer: a frame still on its way when the capture is
-            // closed finds nothing and is dropped.
-            c->token = c->pool.FrameArrived([this, id = c->id](auto const& pool, auto const&) {
-                auto it = std::find_if(m_captures.begin(), m_captures.end(), [&](auto const& x) { return x->id == id; });
-                if (it != m_captures.end()) OnFrame(**it, pool);
-                else if (auto stale = pool.TryGetNextFrame()) stale.Close();
-            });
+            c->token = c->pool.FrameArrived(handler);
             ULONGLONG t5 = GetTickCount64();
             c->session.StartCapture();
             ULONGLONG t6 = GetTickCount64();
             if (t6 - t0 >= 200) {
-                wchar_t cls[64]{}, title[64]{};
+                wchar_t cls[64]{};
                 GetClassNameW(h, cls, 64);
-                GetWindowTextW(h, title, 64);
-                Log(L"behind: capture start steps (ms) item=%llu size=%llu pool=%llu session=%llu settings=%llu start=%llu for %ls '%ls'", slowSteps[0],
-                    slowSteps[1], slowSteps[2], slowSteps[3], t5 - t0 - slowSteps[0] - slowSteps[1] - slowSteps[2] - slowSteps[3], t6 - t5, cls, title);
+                Log(L"behind: capture start steps (ms) item=%llu size=%llu pool=%llu session=%llu settings=%llu start=%llu for %ls", slowSteps[0],
+                    slowSteps[1], slowSteps[2], slowSteps[3], t5 - t0 - slowSteps[0] - slowSteps[1] - slowSteps[2] - slowSteps[3], t6 - t5, cls);
             }
             Trace(L"behind: capturing %ls [%d,%d %dx%d]", h, r);
         } catch (winrt::hresult_error const& e) {
@@ -326,22 +491,26 @@ private:
     // detached here, on the UI thread, so no more frames reach us; the slow
     // Close itself then runs on a short-lived worker.
     static void Close(Capture& c) {
-        try {
-            if (c.pool) c.pool.FrameArrived(c.token);
-        } catch (winrt::hresult_error const&) {
+        if (c.job) {
+            c.job->canceled.store(true);
+            c.job.reset();
         }
+        try {
+            if (c.pool && !c.freeThreaded) c.pool.FrameArrived(c.token);
+        } catch (winrt::hresult_error const&) {}
         if (c.pool || c.session) {
-            std::thread([session = std::move(c.session), pool = std::move(c.pool)] {
+            std::thread([session = std::move(c.session), pool = std::move(c.pool),
+                         freeThreaded = c.freeThreaded, token = c.token] {
                 try {
                     winrt::init_apartment(winrt::apartment_type::multi_threaded);
                     ULONGLONG began = GetTickCount64();
-                    // The window may be gone already; closing then can fail, harmlessly.
-                    if (session) session.Close();
+                    // Asynchronous frame handlers are already canceled before releasing the broker.
+                    try { if (pool && freeThreaded) pool.FrameArrived(token); } catch (winrt::hresult_error const&) {}
+                    try { if (session) session.Close(); } catch (winrt::hresult_error const&) {}
                     if (pool) pool.Close();
                     ULONGLONG took = GetTickCount64() - began;
                     if (took >= 200) Log(L"behind: closing a window capture took %llu ms (off the UI thread)", took);
-                } catch (winrt::hresult_error const&) {
-                }
+                } catch (winrt::hresult_error const&) {}
             }).detach();
         }
         c.session = nullptr;
@@ -396,6 +565,7 @@ private:
 
     Gpu const& m_gpu;
     bool m_skipQuickSettings;
+    std::shared_ptr<AsyncOwner> m_async;
     std::vector<std::unique_ptr<Capture>> m_captures;  // everything being captured
     std::vector<Capture*> m_order;                     // those under the band now, front to back
     uint64_t m_nextId = 0;

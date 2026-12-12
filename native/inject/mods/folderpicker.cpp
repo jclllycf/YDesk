@@ -7,6 +7,8 @@
 //  - anything this dialog cannot represent (computers/printers/files, hosted edit-box options we cannot honour,
 //    any failure) falls through to the original dialog.
 #include "../mod_runtime.h"
+#include "../folderpicker_rules.h"
+#include "../game_process_policy.h"
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <string>
@@ -15,6 +17,7 @@ namespace {
 using SHBrowseForFolderW_t = PIDLIST_ABSOLUTE(WINAPI*)(LPBROWSEINFOW);
 SHBrowseForFolderW_t g_original = nullptr;
 thread_local bool t_inside = false;
+std::wstring g_config, g_image;
 
 struct Fake { std::wstring selection; };
 
@@ -34,6 +37,9 @@ LRESULT CALLBACK FakeProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 
 PIDLIST_ABSOLUTE WINAPI Hook(LPBROWSEINFOW bi) {
     if (!bi || t_inside || !g_original) return g_original ? g_original(bi) : nullptr;
+    // Respect a newly saved exclusion even when this application already has the adapter loaded.
+    if (ydesk::folderpicker_rules::Matches(ydesk::folderpicker_rules::Read(g_config, L"folderpicker", L"exclude"),
+        ydesk::game_policy::ImageName(g_image), g_image)) return g_original(bi);
     // Options the folder picker cannot do: leave them to the classic dialog.
     constexpr UINT unsupported = BIF_BROWSEFORCOMPUTER | BIF_BROWSEFORPRINTER | BIF_BROWSEINCLUDEFILES | BIF_SHAREABLE | BIF_BROWSEINCLUDEURLS;
     if (bi->ulFlags & unsupported) return g_original(bi);
@@ -92,6 +98,8 @@ PIDLIST_ABSOLUTE WINAPI Hook(LPBROWSEINFOW bi) {
 }
 
 bool Init() {
+    g_config = ydesk::folderpicker_rules::ConfigPath();
+    g_image = ydesk::game_policy::NormalizeImagePath(ydesk::game_policy::ProcessImagePath(GetCurrentProcessId()));
     HMODULE shell32 = GetModuleHandleW(L"shell32.dll"); if (!shell32) shell32 = LoadLibraryW(L"shell32.dll");
     auto* target = shell32 ? GetProcAddress(shell32, "SHBrowseForFolderW") : nullptr;
     if (!target) return false;
