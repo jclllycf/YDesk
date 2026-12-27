@@ -169,6 +169,7 @@ public:
         Rebuild();
         for (auto& item : m_entries) item->presence.Snap();
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        m_binProbe.Watch(m_hwnd, kBinChangedMessage);
         Refresh(); // Discover running windows off the UI thread, after the pins are visible.
         SetTimer(m_hwnd, kPollTimer, 33, nullptr);
         SetTimer(m_hwnd, kRefreshTimer, 10000, nullptr);  // safety net; shell events drive refresh
@@ -198,6 +199,7 @@ public:
     }
 
     ~Dock() {
+        m_binProbe.StopWatching();
         m_trayWindows.Stop();
         m_motionRouter.Stop();
         m_placement.Remember(GetForegroundWindow());
@@ -376,7 +378,6 @@ public:
 private:
     struct RunningSnapshot {
         std::vector<AppEntry> apps;
-        bool binKnown = false, binFull = false;
     };
     using Clock = std::chrono::steady_clock;
     static constexpr float kShadowRoom = 44;  // dips below the shelf so its shadow fades out
@@ -387,6 +388,7 @@ private:
     static constexpr UINT kAppActionMessage = WM_APP + 32;
     static constexpr UINT kPlateMenuMessage = WM_APP + 33;
     static constexpr UINT kActivationCheckMessage = WM_APP + 34;
+    static constexpr UINT kBinChangedMessage = WM_APP + 35;
     HWND m_platePrevious = nullptr;
     AppEntry m_plateApp;
     POINT m_plateAnchor{};
@@ -486,12 +488,9 @@ private:
             HWND hwnd = m_hwnd;
             m_worker = std::thread([this, hwnd] {
                 winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                RecycleBinProbe binProbe;
                 while (WaitForSingleObject(m_workerWake, INFINITE) == WAIT_OBJECT_0 && !m_workerStop) {
                     auto snapshot = std::make_unique<RunningSnapshot>();
                     snapshot->apps = ScanRunningApps();
-                    int bin = binProbe.Sample();
-                    snapshot->binKnown = bin >= 0; snapshot->binFull = bin == 1;
                     if (!m_workerStop && PostMessageW(hwnd, kRunningMessage, 0, reinterpret_cast<LPARAM>(snapshot.get()))) snapshot.release();
                 }
                 winrt::uninit_apartment();
@@ -2308,7 +2307,10 @@ private:
             if (cmd == 21) ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
             if (cmd == kFolderOpen) ShellExecuteW(nullptr, L"open", app.launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             if (cmd == kBinOpen) ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
-            if (cmd == kBinEmpty) SHEmptyRecycleBinW(m_hwnd, nullptr, 0);  // (Windows asks first, as always)
+            if (cmd == kBinEmpty) {
+                SHEmptyRecycleBinW(m_hwnd, nullptr, 0);  // Windows asks first, as always.
+                m_binProbe.Invalidate();
+            }
             if (cmd == kWindowRestore && !app.windows.empty()) {
                 BringToFront(app.windows[0]);
             }
@@ -2532,6 +2534,13 @@ private:
                 if (wp == kFullscreenTimer) {
                     PerfScope perf(L"Dock: fullscreen check");
                     CheckFullscreen();
+                    // Only a cached value is read here. Any disk query runs on a pool worker.
+                    int bin = m_binProbe.Sample(GetTickCount64(), !m_hiddenForFullscreen);
+                    if (!m_hiddenForFullscreen && bin >= 0 && m_trashFull != (bin == 1)) {
+                        m_trashFull = bin == 1;
+                        m_binDirty = true;
+                        Rebuild();
+                    }
                     if (!m_hiddenForFullscreen && FollowGlassMode(true)) QueueGlass();
                 }
                 if (wp == kSoonRefreshTimer) { KillTimer(m_hwnd, kSoonRefreshTimer); Refresh(); }
@@ -2593,14 +2602,19 @@ private:
             case kActivationCheckMessage:
                 ConfirmActivation(GetForegroundWindow(), L"foreground confirmed on event");
                 return 0;
+            case kBinChangedMessage: {
+                PIDLIST_ABSOLUTE* items = nullptr;
+                LONG event = 0;
+                if (HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp), static_cast<DWORD>(lp), &items, &event)) {
+                    SHChangeNotification_Unlock(lock);
+                    m_binProbe.Invalidate();
+                }
+                return 0;
+            }
             case kRunningMessage: {
                 std::unique_ptr<RunningSnapshot> snapshot(reinterpret_cast<RunningSnapshot*>(lp));
                 m_running = std::move(snapshot->apps);
                 m_placement.Observe(m_running);
-                if (snapshot->binKnown) {
-                    m_binDirty = m_binDirty || m_trashFull != snapshot->binFull;
-                    m_trashFull = snapshot->binFull;
-                }
                 Rebuild();
                 return 0;
             }
@@ -2729,6 +2743,7 @@ private:
     };
     std::map<HWND, MinimizedFile> m_fileOf;
     bool m_trashFull = false, m_binDirty = false;
+    RecycleBinProbe m_binProbe;
     UINT m_shellHookMessage = 0;
     WindowMotionRouter m_motionRouter;
     TrayWindowManager m_trayWindows;

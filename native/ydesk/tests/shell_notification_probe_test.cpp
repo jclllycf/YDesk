@@ -71,6 +71,7 @@ int wmain() {
     releaseQuery=true; Wait(finished); Sleep(20);
     assert(bin->Sample()==1);
     releaseQuery=false; finished=false;
+    bin->Invalidate();
     bin->Sample(GetTickCount64()+4000);
     deadline=GetTickCount64()+2000;
     while(calls<2 && GetTickCount64()<deadline) Sleep(1);
@@ -84,6 +85,7 @@ int wmain() {
     auto now = GetTickCount64();
     assert(flaky.Sample(now) == -1);
     Wait(finished); Sleep(20); finished = false;
+    flaky.Invalidate();
     assert(flaky.Sample(now + 4000) == 1);
     Wait(finished); Sleep(20); finished = false;
     for (int i = 8; i <= 25; ++i) assert(flaky.Sample(now + i * 1000) == 1);
@@ -92,4 +94,40 @@ int wmain() {
     Wait(finished); Sleep(20);
     assert(flaky.Sample(now + 40001) == 0 && calls == 3);
     puts("PASS disconnected drive backs off, retains last icon and recovers");
+
+    // Only register for notifications. All bin queries use synthetic data.
+    assert(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
+    HWND sink = CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    assert(sink);
+    ydesk::RecycleBinProbe dock(SlowBin);
+    dock.Watch(sink, WM_APP + 35);
+    calls = 0; finished = false;
+    now = GetTickCount64();
+    for (int i = 0; i < 43200; ++i) {
+        dock.Invalidate();
+        assert(dock.Sample(now, false) == -1);
+        now += 1000;
+    }
+    assert(calls == 0);
+    assert(dock.Sample(now) == -1);
+    Wait(finished); Sleep(20); finished = false;
+    for (int i = 1; i < 60; ++i) assert(dock.Sample(now + i * 1000) == 1);
+    assert(calls == 1);
+    assert(dock.Sample(now + 60000) == 1);
+    Wait(finished); Sleep(20); finished = false;
+    assert(calls == 2);
+    for (int i = 0; i < 1000; ++i) {
+        dock.Invalidate();
+        assert(dock.Sample(now + 61000) == 1);
+    }
+    assert(dock.Sample(now + 63000) == 1);
+    Wait(finished); Sleep(20); finished = false;
+    assert(calls == 3);
+    dock.StopWatching();
+    assert(dock.Sample(now + 73000) == 1);
+    Wait(finished); Sleep(20);
+    assert(calls == 4);
+    DestroyWindow(sink);
+    CoUninitialize();
+    puts("PASS no queries in 12 hidden hours, resume, Shell watch, safety poll, event coalescing and fallback");
 }
