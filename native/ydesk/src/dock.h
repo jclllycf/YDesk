@@ -2424,6 +2424,7 @@ private:
     void CheckFullscreen() {
         m_exclusiveFullscreen = m_notificationProbe.Sample();
         UpdateStage();
+        m_behind->ParkIfSuspended();
     }
 
     LRESULT Proc(UINT msg, WPARAM wp, LPARAM lp) {

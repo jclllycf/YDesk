@@ -8,7 +8,7 @@ namespace ydesk {
 // stays hidden, no further Update() is needed to retire its window sessions.
 class HiddenCapture {
 public:
-    static constexpr UINT_PTR kReleaseTimer = 2;
+    static constexpr UINT_PTR kReleaseTimer = 0x5944;  // ShellGlass already uses 1 and 2.
     static constexpr UINT kHoldMs = 1800;
 
     void Hide(HWND hwnd, BehindWindows& behind) {

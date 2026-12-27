@@ -76,8 +76,39 @@ public:
     // that no visible surface can use. All calls and frame callbacks run on
     // the owning UI thread; closing WGC sessions here could block that thread.
     void SetSuspended(bool suspended) {
+        if (suspended != m_suspended && m_async) {
+            m_parkDue = suspended ? GetTickCount64() + 3000 : 0;
+            if (!suspended) {
+                for (auto& c : m_captures) {
+                    if (c->attempted || !c->bitmap) continue;
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(c->hwnd, &pid);
+                    if (!pid || pid != c->pid) {
+                        c->bitmap = nullptr;
+                        c->texture = nullptr;
+                        c->pid = pid;
+                    }
+                }
+            }
+        }
         m_suspended = suspended;
         if (!suspended) m_clearPending = false;
+    }
+
+    // The hidden Dock doesn't call Update. Stop draining full-size frame
+    // pools after a sustained switch, keeping only the last visible pictures
+    // until Update starts new sessions on the worker.
+    void ParkIfSuspended(ULONGLONG now = GetTickCount64()) {
+        if (!m_parkDue || now < m_parkDue || m_updating || !m_suspended) return;
+        m_parkDue = 0;
+        for (auto& c : m_captures) {
+            Close(*c);
+            c->id = ++m_nextId;
+            c->attempted = c->failed = false;
+        }
+        std::erase_if(m_captures, [&](auto const& c) {
+            return std::find(m_order.begin(), m_order.end(), c.get()) == m_order.end();
+        });
     }
 
     // Finds the windows under `band` (screen px) that are below `above` in
@@ -210,6 +241,7 @@ private:
 
     struct Capture {
         HWND hwnd = nullptr;
+        DWORD pid = 0;
         uint64_t id = 0;
         RECT bounds{};
         std::chrono::steady_clock::time_point lastSeen{};
@@ -286,6 +318,7 @@ private:
     std::unique_ptr<Capture> Reserve(HWND h, RECT r) {
         auto c = std::make_unique<Capture>();
         c->hwnd = h;
+        if (m_async) GetWindowThreadProcessId(h, &c->pid);
         c->id = ++m_nextId;
         c->bounds = r;
         return c;
@@ -378,6 +411,8 @@ private:
         auto* capture = FindJob(*job);
         if (!capture) return;
         if (!opened || opened->failed) {
+            capture->bitmap = nullptr;
+            capture->texture = nullptr;
             capture->failed = true;
             if (onChange) onChange();
             return;
@@ -578,7 +613,7 @@ private:
         D3D11_TEXTURE2D_DESC sourceDesc{};
         source->GetDesc(&sourceDesc);
         int w = std::min<int>(size.Width, sourceDesc.Width), h = std::min<int>(size.Height, sourceDesc.Height);
-        if (!c.texture || w != c.width || h != c.height) {
+        if (!c.texture || !c.bitmap || w != c.width || h != c.height) {
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = static_cast<UINT>(w);
             desc.Height = static_cast<UINT>(h);
@@ -607,6 +642,7 @@ private:
     std::vector<std::unique_ptr<Capture>> m_captures;  // everything being captured
     std::vector<Capture*> m_order;                     // those under the band now, front to back
     uint64_t m_nextId = 0;
+    ULONGLONG m_parkDue = 0;
     bool m_updating = false;
     bool m_clearPending = false;
     bool m_suspended = false;

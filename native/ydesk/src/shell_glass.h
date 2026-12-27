@@ -4,6 +4,7 @@
 #include <tlhelp32.h>
 
 #include "adaptive_material.h"
+#include "hidden_capture.h"
 #include "scene_backdrop.h"
 #include "launchpad_material.h"
 #include "pinyin_glass_window.h"
@@ -287,6 +288,7 @@ private:
         ClearReady();
         ShowWindow(m_window, SW_HIDE);
         if (m_pinyinCandidate) m_behind.Clear();
+        else m_hiddenCapture.Hide(m_window, m_behind);
         m_owner = nullptr;
         m_openedAt = m_anchorAt = 0;
     }
@@ -405,6 +407,7 @@ private:
         bool first = panel.owner != m_owner;
         if (first) {
             Hide();
+            if (!m_pinyinCandidate) m_hiddenCapture.Resume(m_window, m_behind);
             m_owner = panel.owner;
             m_openedAt = now;
         }
@@ -499,6 +502,10 @@ private:
             }
             return 0;
         }
+        if (self && message == WM_TIMER && wp == HiddenCapture::kReleaseTimer) {
+            self->m_hiddenCapture.OnTimer(window, self->m_behind);
+            return 0;
+        }
         if (self && message == WM_TIMER && wp == 2) {
             try { self->AttachAdapters(); } catch (...) {}
             return 0;
@@ -524,6 +531,7 @@ private:
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
     BehindWindows m_behind;
+    HiddenCapture m_hiddenCapture;
     HWND m_window = nullptr, m_owner = nullptr, m_observedOwner = nullptr;
     HWND m_pinyinCandidate = nullptr;
     DWORD m_pinyinPid = 0;

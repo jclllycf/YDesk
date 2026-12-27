@@ -146,6 +146,33 @@ struct BehindWindowsLifecycleTest {
 
         if (!startOnWorker) return;
 
+        auto oldJob = capture->job;
+        assert(oldJob && oldJob->adopted);
+        behind.m_captures.push_back(behind.Reserve(fixture, r));
+        behind.SetSuspended(true);
+        auto due = behind.m_parkDue;
+        behind.SetSuspended(true);
+        behind.ParkIfSuspended(due - 1);
+        assert(behind.m_parkDue == due && capture->session && !oldJob->canceled);
+        behind.m_updating = true;
+        behind.ParkIfSuspended(due);
+        behind.m_updating = false;
+        assert(capture->session && !oldJob->canceled);
+        behind.ParkIfSuspended(due);
+        assert(oldJob->canceled && !capture->job && !capture->pool && !capture->session && !capture->item);
+        assert(behind.m_captures.size() == 1 && behind.Ready() == 1 && behind.HasUnstarted());
+        behind.SetSuspended(false);
+        CheckGlassPixels(gpu, behind, r);
+        auto parkedUpdates = updates;
+        behind.Start(*capture);
+        behind.FinishStart(oldJob, nullptr);
+        behind.ParkIfSuspended(due + 1);
+        assert(!capture->failed && capture->job && capture->job != oldJob);
+        Pump(fixture, 900);
+        assert(capture->job->adopted && capture->session && updates > parkedUpdates);
+        CheckGlassPixels(gpu, behind, r);
+        puts("PASS sustained suspension retired sessions, kept last frame, resumed with fresh frames");
+
         int staleFrames = 0;
         std::shared_ptr<BehindWindows::StartJob> canceled;
         {

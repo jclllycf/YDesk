@@ -41,6 +41,7 @@ public:
         OpenLive();  // (before the feed asks for it: LiveBackdropFeed is made right after this)
         MirrorSettings();
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_stop) return;
         m_thread = std::thread([this] { Run(); });
         // Diagnostics only, while %LOCALAPPDATA%\YDesk\panel-frames.on exists: each time Win+A or Win+N appears or disappears, 16
         // frames of the same strip, 50 ms apart, as BMPs in %LOCALAPPDATA%\YDesk\panel-frames (what the retract really looks like).
@@ -68,6 +69,8 @@ public:
     BackdropSnapshot& operator=(BackdropSnapshot const&) = delete;
 
 private:
+    friend struct BackdropSnapshotTest;
+
     static bool OnScreen(HWND h) {
         if (!h || !IsWindowVisible(h)) return false;
         DWORD cloaked = 0;
@@ -99,30 +102,62 @@ private:
         return search.found;
     }
 
-    void Capture() {
+    // Only the snapshot worker owns this surface. Keep one allocation across
+    // successive frames, never a desktop DC or a second copy of the pixels.
+    struct Surface {
+        Surface() = default;
+        Surface(Surface const&) = delete;
+        Surface& operator=(Surface const&) = delete;
+        ~Surface() { Reset(); }
+
+        void Reset() {
+            if (dc) DeleteDC(dc);  // deselect the bitmap before deleting it
+            if (bmp) DeleteObject(bmp);
+            dc = nullptr;
+            bmp = nullptr;
+            bits = nullptr;
+        }
+
+        bool Prepare(HDC screen, HMONITOR target, int w, int h) {
+            if (dc && target == monitor && width == w && height == h) return true;
+            Reset();
+            dc = CreateCompatibleDC(screen);
+            if (!dc) return false;
+            BITMAPINFO bi{};
+            bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+            bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (!bmp || !bits || !SelectObject(dc, bmp)) {
+                Reset();
+                return false;
+            }
+            monitor = target;
+            width = w;
+            height = h;
+            return true;
+        }
+
+        HDC dc = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        HMONITOR monitor = nullptr;
+        int width = 0, height = 0;
+    };
+
+    void Capture(Surface& surface) {
         HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);
         MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(bar ? MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+        auto monitor = bar ? MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (!GetMonitorInfoW(monitor, &mi)) return;
         LONG left = std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880);
         int w = mi.rcMonitor.right - left, h = mi.rcMonitor.bottom - mi.rcMonitor.top;
         if (w < 64 || h < 64) return;
         HDC screen = GetDC(nullptr);
-        HDC dc = CreateCompatibleDC(screen);
-        BITMAPINFO bi{};
-        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
-        void* bits = nullptr;
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        bool ok = false;
-        if (bmp && bits) {
-            HGDIOBJ old = SelectObject(dc, bmp);
-            ok = BitBlt(dc, 0, 0, w, h, screen, left, mi.rcMonitor.top, SRCCOPY | CAPTUREBLT) != FALSE;
-            GdiFlush();
-            SelectObject(dc, old);
-            if (ok && !PanelUp()) Write(bits, left, mi.rcMonitor.top, w, h);  // (a panel that opened meanwhile is in the picture: not kept)
-        }
-        if (bmp) DeleteObject(bmp);
-        DeleteDC(dc);
+        if (!screen) return;
+        bool ok = surface.Prepare(screen, monitor, w, h) &&
+                  BitBlt(surface.dc, 0, 0, w, h, screen, left, mi.rcMonitor.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
         ReleaseDC(nullptr, screen);
+        if (!ok) { surface.Reset(); return; }
+        if (!PanelUp()) Write(surface.bits, left, mi.rcMonitor.top, w, h);  // exclude a panel that opened meanwhile
     }
 
     struct StillHead { uint32_t magic; int32_t x, y, w, h; uint32_t tick, material; };
@@ -162,15 +197,26 @@ private:
         wchar_t material[16]{};
         GetPrivateProfileStringW(L"skin", L"notificationmaterial", L"clear", material, 16, SettingsPath().c_str());
         StillHead head{0x4B424459u, x, y, w, h, static_cast<uint32_t>(GetTickCount64()), _wcsicmp(material, L"frosted") == 0 ? 1u : 0u};
-        auto bytes = static_cast<size_t>(w) * h * 4;
-        if (RefreshIfIdentical(m_path, head, bits, bytes)) return;
-        std::wstring tmp = m_path + L".tmp";
-        FILE* f = _wfopen(tmp.c_str(), L"wb");
-        if (!f) return;
-        bool ok = fwrite(&head, sizeof(head), 1, f) == 1 && fwrite(bits, 1, bytes, f) == bytes;
-        if (fclose(f)) ok = false;
-        if (ok) MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING);
-        else DeleteFileW(tmp.c_str());
+        Publish(m_path, head, bits);
+    }
+
+    static bool Publish(std::wstring const& path, StillHead const& head, void const* bits) {
+        auto bytes = static_cast<size_t>(head.w) * head.h * 4;
+        if (bytes > MAXDWORD) return false;
+        if (RefreshIfIdentical(path, head, bits, bytes)) return true;
+        // The next changed frame replaces the file. Let Windows keep short-lived
+        // data in cache, while preserving the reader's atomic replacement contract.
+        std::wstring tmp = path + L".tmp";
+        HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, &head, sizeof(head), &written, nullptr) && written == sizeof(head) &&
+                  WriteFile(file, bits, static_cast<DWORD>(bytes), &written, nullptr) && written == bytes;
+        if (!CloseHandle(file)) ok = false;
+        if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DeleteFileW(tmp.c_str());
+        return false;
     }
 
 public:
@@ -209,10 +255,11 @@ private:
 
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        Surface surface;
         while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
             MirrorSettings();
             if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
-            try { Capture(); } catch (...) {}
+            try { Capture(surface); } catch (...) {}
         }
     }
 
