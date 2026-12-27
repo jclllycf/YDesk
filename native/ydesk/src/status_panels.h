@@ -14,6 +14,7 @@
 #include "frame_clock.h"
 #include "glass_menu.h"
 #include "glass_opening.h"
+#include "hidden_capture.h"
 #include "liquid_glass.h"
 #include "status_services.h"
 #include "system_controls.h"
@@ -65,6 +66,7 @@ inline void OpenUri(wchar_t const* uri) {
 
 // ---- the shared panel ---------------------------------------------------------------------------
 class StatusPanel {
+    friend struct BehindWindowsLifecycleTest;
 public:
     virtual ~StatusPanel() {
         FrameClock::Stop(this);
@@ -289,6 +291,8 @@ protected:
 
     // ---- showing, paging, motion ----
     void Show(POINT anchor, int page) {
+        KillTimer(m_hwnd, kHideTimer);
+        m_hiddenCapture.Resume(m_hwnd, *m_behind);
         m_anchor = anchor;
         m_pageIndex = page;
         m_previous = GetForegroundWindow();
@@ -319,7 +323,6 @@ protected:
         m_open.Reset(0);
         m_open.Aim(1);
         m_shown = true;
-        KillTimer(m_hwnd, kHideTimer);
         Apply();
         ShowWindow(m_hwnd, TakesFocus() ? SW_SHOW : SW_SHOWNOACTIVATE);
         if (TakesFocus()) TakeFocus();
@@ -400,6 +403,7 @@ protected:
         FrameClock::Stop(this);
         ShowWindow(m_hwnd, SW_HIDE);
         m_open.Reset(0);
+        m_hiddenCapture.Hide(m_hwnd, *m_behind);
     }
 
     void Queue() {
@@ -449,6 +453,7 @@ protected:
                 return 0;
             case WM_TIMER:
                 if (wp == kHideTimer && !m_shown) FinishHiding();
+                if (wp == HiddenCapture::kReleaseTimer) m_hiddenCapture.OnTimer(m_hwnd, *m_behind);
                 return 0;
             case WM_ACTIVATE:
                 if (LOWORD(wp) == WA_INACTIVE && m_shown && m_dragging < 0) Close();
@@ -532,6 +537,7 @@ protected:
     wuc::ContainerVisual m_pages[2]{nullptr, nullptr};
     int m_current = 0, m_pageIndex = 0;
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
     std::unique_ptr<LiquidGlass> m_glass;
     std::unique_ptr<TextFrost> m_frost;  // only for clear panels (MakeClear)
     WallpaperSource& m_wallpaperRef;

@@ -99,6 +99,13 @@ struct TrayIcon {
     }
 };
 
+// An app that exits without NIM_DELETE leaves its copied HICON in the bridge.
+// A hidden or message-only callback window is still a valid owner. Snapshots
+// retain their own shared reference until the open menu or bar is refreshed.
+inline bool PruneDeadTrayOwners(std::vector<TrayIcon>& icons) {
+    return std::erase_if(icons, [](TrayIcon const& icon) { return !IsWindow(icon.hwnd); }) != 0;
+}
+
 // Legacy shell volume/power entries are already represented by the status bar.
 // Match identity, never translated tooltip text or all of explorer.exe: Bluetooth,
 // safely-remove hardware and microphone indicators must remain available.
@@ -375,7 +382,16 @@ private:
                 }
                 return static_cast<LRESULT>(result);
             }
-            case WM_TIMER: self->KeepFirst(); return 0;
+            case WM_TIMER: {
+                self->KeepFirst();
+                bool changed;
+                {
+                    std::lock_guard lock(self->m_mutex);
+                    changed = PruneDeadTrayOwners(self->m_icons);
+                }
+                if (changed) self->Changed();
+                return 0;
+            }
             case kRefreshRegistration:
                 self->RecoverRegistration(wp != 0);
                 return 0;

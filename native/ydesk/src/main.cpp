@@ -14,6 +14,7 @@
 #include "native_desktop.h"
 #include "desktop_icon_view.h"
 #include "recovery.h"
+#include "background_cleanup.h"
 #include "toolkit.h"
 #include "start_panel.h"
 #include "status_bar.h"
@@ -716,6 +717,7 @@ int RunShell(HINSTANCE instance) {
         std::atomic<bool> stopWatchdog{false};
         HANDLE wakeWatchdog = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         std::thread watchdog([&stopWatchdog, wakeWatchdog, hwnd = dock.Hwnd(), restarts = ArgNumber(L"--restarts")] {
+            ydesk::BackgroundMaintenance maintenance;
             int stalled = 0;
             while (!stopWatchdog) {
                 WaitForSingleObject(wakeWatchdog, 1000);  // a second, or until YDesk quits
@@ -724,6 +726,7 @@ int RunShell(HINSTANCE instance) {
                 if (SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_NORMAL, 2000, &result) || stopWatchdog) {
                     if (stalled) ydesk::Log(L"UI thread answering again");
                     stalled = 0;
+                    if (!stopWatchdog) maintenance.Tick();
                     continue;
                 }
                 if (++stalled == 1 || stalled % 20 == 0) ydesk::Log(L"UI thread not answering (%d s) while: %ls", stalled * 3, ydesk::g_busyWith.load());

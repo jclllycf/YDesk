@@ -4,7 +4,7 @@
 #include <objbase.h>
 #include <atomic>
 #include <memory>
-#include <thread>
+#include "shell_probe_worker.h"
 
 namespace ydesk {
 // Enumerating recycle bins can wait on disconnected drives. Keep that wait
@@ -16,22 +16,37 @@ public:
     int Sample(ULONGLONG now = GetTickCount64()) {
         auto state = m_state;
         int cached = state->value.load(); // -1 unknown, 0 empty, 1 full
-        if ((!m_requested || now - m_requested >= 3000) && !state->busy.exchange(true)) {
+        if ((!m_requested || now - m_requested >= 3000) && now >= state->retryAt.load() && !state->busy.exchange(true)) {
             m_requested = now;
-            try {
-                std::thread([state, query = m_query] {
-                    HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    SHQUERYRBINFO bin{sizeof(bin)};
-                    if (SUCCEEDED(query(nullptr, &bin))) state->value = bin.i64NumItems > 0 ? 1 : 0;
-                    if (SUCCEEDED(apartment)) CoUninitialize();
-                    state->busy = false;
-                }).detach();
-            } catch (...) { state->busy = false; }
+            SubmitShellProbe(state, [query = m_query](State& result) {
+                DWORD previous = 0;
+                bool changed = SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &previous);
+                auto began = GetTickCount64();
+                SHQUERYRBINFO bin{sizeof(bin)};
+                HRESULT hr = query(nullptr, &bin);
+                auto end = GetTickCount64();
+                if (changed) SetThreadErrorMode(previous, nullptr);
+                if (SUCCEEDED(hr)) result.value = bin.i64NumItems > 0 ? 1 : 0;
+                // A missing volume can stall the all-drives query. Keep the
+                // last good icon and avoid repeatedly waking the same disk.
+                if (FAILED(hr) || end - began >= 1500) {
+                    result.retryAt = end + result.backoff;
+                    if (result.backoff < 240000) result.backoff *= 2;
+                } else {
+                    result.retryAt = 0;
+                    result.backoff = 30000;
+                }
+            });
         }
         return cached;
     }
 private:
-    struct State { std::atomic<bool> busy{false}; std::atomic<int> value{-1}; };
+    struct State {
+        std::atomic<bool> busy{false};
+        std::atomic<int> value{-1};
+        std::atomic<ULONGLONG> retryAt{0};
+        DWORD backoff = 30000;
+    };
     std::shared_ptr<State> m_state = std::make_shared<State>();
     Query m_query;
     ULONGLONG m_requested = 0;

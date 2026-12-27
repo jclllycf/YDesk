@@ -10,6 +10,7 @@
 #include "log.h"
 
 #include <dwmapi.h>
+#include <roapi.h>
 
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.System.h>
@@ -20,6 +21,7 @@
 
 #include <functional>
 #include <memory>
+#include <new>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -73,7 +75,10 @@ public:
     // Keep sessions warm across a full-screen switch, but stop copying frames
     // that no visible surface can use. All calls and frame callbacks run on
     // the owning UI thread; closing WGC sessions here could block that thread.
-    void SetSuspended(bool suspended) { m_suspended = suspended; }
+    void SetSuspended(bool suspended) {
+        m_suspended = suspended;
+        if (!suspended) m_clearPending = false;
+    }
 
     // Finds the windows under `band` (screen px) that are below `above` in
     // z-order, and keeps exactly those captured. `above` null: from the top
@@ -86,9 +91,12 @@ public:
         if (m_updating || m_suspended) return false;
         m_updating = true;
         struct Done {
-            bool& flag;
-            ~Done() { flag = false; }
-        } done{m_updating};
+            BehindWindows& owner;
+            ~Done() {
+                owner.m_updating = false;
+                if (owner.m_clearPending) owner.Clear();
+            }
+        } done{*this};
         Busy busy(L"behind windows: finding windows");
         // A snapshot of the z-order, front to back: walking it live with
         // GetWindow can go round forever while windows reorder.
@@ -137,6 +145,7 @@ public:
         }
         if (order != m_order) changed = true;
         m_order = std::move(order);
+        RetireUnused(now);
         // While Explorer starts, Windows can keep the first window capture waiting for 8 s, and the Dock with it (2026-11-30): the
         // glass shows the wallpaper until then.
         if (startBudget && ShellAgeMs() < 18000) startBudget = 0;
@@ -145,17 +154,6 @@ public:
             if (capture->attempted) continue;
             Start(*capture);
             --startBudget;
-        }
-        // A window that left the band keeps its capture a little while, so a
-        // window sliding in and out (or animating) does not restart it.
-        for (auto it = m_captures.begin(); it != m_captures.end();) {
-            if (now - (*it)->lastSeen > std::chrono::seconds(3)) {
-                Busy closing(L"behind windows: closing a window capture");
-                Close(**it);
-                it = m_captures.erase(it);
-            } else {
-                ++it;
-            }
         }
         if (changed && onChange) onChange();
         return true;
@@ -174,12 +172,15 @@ public:
     bool HasUnstarted() const {
         return std::any_of(m_order.begin(), m_order.end(), [](auto const* c) { return !c->attempted; });
     }
-
     // Nothing is behind any more (the panel closed): every capture stopped now.
     void Clear() {
-        for (auto& c : m_captures) Close(*c);
-        m_captures.clear();
+        // Starting a synchronous capture can pump WM_TIMER. Do not invalidate
+        // the current capture or order while Update still holds references.
+        if (m_updating) { m_clearPending = true; return; }
+        m_clearPending = false;
+        auto retired = std::move(m_captures);
         m_order.clear();
+        for (auto& c : retired) Close(*c);
     }
 
     // Draws them back to front; `originX/Y` (screen px) lands on the target's (0,0).
@@ -237,6 +238,24 @@ private:
         std::atomic_bool adopted{false};
         std::atomic_bool frameQueued{false};
     };
+
+    // Keep a short warm set for moving windows, but never hold an arbitrary
+    // number of full-size textures when many windows cross the band at once.
+    void RetireUnused(std::chrono::steady_clock::time_point now) {
+        for (;;) {
+            auto oldest = m_captures.end();
+            for (auto it = m_captures.begin(); it != m_captures.end(); ++it) {
+                if (std::find(m_order.begin(), m_order.end(), it->get()) != m_order.end()) continue;
+                if (oldest == m_captures.end() || (*it)->lastSeen < (*oldest)->lastSeen) oldest = it;
+            }
+            if (oldest == m_captures.end() ||
+                (m_captures.size() <= m_order.size() + kMaxWindows && now - (*oldest)->lastSeen <= std::chrono::seconds(3))) break;
+            Busy closing(L"behind windows: closing a window capture");
+            auto retired = std::move(*oldest);
+            m_captures.erase(oldest);
+            Close(*retired);
+        }
+    }
 
     struct AsyncOwner {
         AsyncOwner(BehindWindows* target, winrt::Windows::System::DispatcherQueue const& queue)
@@ -489,7 +508,32 @@ private:
     // log shows 0.6 to 3 s inside one Dock message, the whole UI thread, and
     // with it every hook and animation, stopped meanwhile). The handler is
     // detached here, on the UI thread, so no more frames reach us; the slow
-    // Close itself then runs on a short-lived worker.
+    // Close itself runs on the Windows worker pool. Each task owns only the
+    // retired session, never the capture owner or any UI-thread state.
+    struct RetiredSession {
+        winrt::Windows::Graphics::Capture::GraphicsCaptureSession session;
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool;
+        bool freeThreaded;
+        winrt::event_token token;
+
+        void Finish() noexcept {
+            ULONGLONG began = GetTickCount64();
+            try { if (pool && freeThreaded) pool.FrameArrived(token); } catch (...) {}
+            try { if (session) session.Close(); } catch (...) {}
+            try { if (pool) pool.Close(); } catch (...) {}
+            if (auto took = GetTickCount64() - began; took >= 200)
+                Log(L"behind: closing a window capture took %llu ms", took);
+        }
+
+        static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+            std::unique_ptr<RetiredSession> task(static_cast<RetiredSession*>(context));
+            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+            task->Finish();
+            task.reset();
+            if (SUCCEEDED(hr)) RoUninitialize();
+        }
+    };
+
     static void Close(Capture& c) {
         if (c.job) {
             c.job->canceled.store(true);
@@ -499,19 +543,13 @@ private:
             if (c.pool && !c.freeThreaded) c.pool.FrameArrived(c.token);
         } catch (winrt::hresult_error const&) {}
         if (c.pool || c.session) {
-            std::thread([session = std::move(c.session), pool = std::move(c.pool),
-                         freeThreaded = c.freeThreaded, token = c.token] {
-                try {
-                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                    ULONGLONG began = GetTickCount64();
-                    // Asynchronous frame handlers are already canceled before releasing the broker.
-                    try { if (pool && freeThreaded) pool.FrameArrived(token); } catch (winrt::hresult_error const&) {}
-                    try { if (session) session.Close(); } catch (winrt::hresult_error const&) {}
-                    if (pool) pool.Close();
-                    ULONGLONG took = GetTickCount64() - began;
-                    if (took >= 200) Log(L"behind: closing a window capture took %llu ms (off the UI thread)", took);
-                } catch (winrt::hresult_error const&) {}
-            }).detach();
+            RetiredSession task{std::move(c.session), std::move(c.pool), c.freeThreaded, c.token};
+            auto* queued = new (std::nothrow) RetiredSession(std::move(task));
+            if (!queued) task.Finish();
+            else if (!TrySubmitThreadpoolCallback(&RetiredSession::Run, queued, nullptr)) {
+                queued->Finish();
+                delete queued;
+            }
         }
         c.session = nullptr;
         c.pool = nullptr;
@@ -570,6 +608,7 @@ private:
     std::vector<Capture*> m_order;                     // those under the band now, front to back
     uint64_t m_nextId = 0;
     bool m_updating = false;
+    bool m_clearPending = false;
     bool m_suspended = false;
 };
 

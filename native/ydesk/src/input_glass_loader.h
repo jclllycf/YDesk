@@ -7,12 +7,23 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <string>
 #include <thread>
 
 #include "log.h"
 
 namespace ydesk {
+
+// A helper can exit immediately when a host is going away or a previous
+// helper still has the lease. Back off only for that host, never its successor.
+struct InputGlassRetry {
+    DWORD DelayAfterExit(ULONGLONG runtime) {
+        if (runtime >= 60000) return delay = 5000;
+        return delay = (std::min)(delay * 3, DWORD{300000});
+    }
+    DWORD delay = 5000;
+};
 
 class InputGlassLoader {
 public:
@@ -67,33 +78,43 @@ private:
     }
 
     void Run() {
-        ULONGLONG nextTry = 0;
         while (WaitForSingleObject(m_stop.get(), 0) == WAIT_TIMEOUT) {
-            if (m_child) {
-                // The live helper already tracks its own host. While it is
-                // running, process discovery has no work and can sleep.
-                HANDLE wake[]{m_stop.get(), m_child};
-                if (WaitForMultipleObjects(ARRAYSIZE(wake), wake, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
-                CloseHandle(m_child);
-                m_child = nullptr;
+            DWORD host = HostPid();
+            winrt::handle process{host ? OpenProcess(SYNCHRONIZE, FALSE, host) : nullptr};
+            if (!process || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) {
+                if (WaitForSingleObject(m_stop.get(), 1000) != WAIT_TIMEOUT) return;
+                continue;
             }
-            DWORD host = GetTickCount64() >= nextTry ? HostPid() : 0;
-            if (host && WaitForSingleObject(m_stop.get(), 0) == WAIT_TIMEOUT) {
-                // (a host that has just been started has no input view yet: the program finds those as they are made)
+
+            InputGlassRetry retry;
+            HANDLE hostWake[]{m_stop.get(), process.get()};
+            while (WaitForMultipleObjects(ARRAYSIZE(hostWake), hostWake, FALSE, 0) == WAIT_TIMEOUT) {
                 std::wstring args = L"\"" + m_program + L"\" --live " + std::to_wstring(host);
                 STARTUPINFOW startup{sizeof(startup)};
-                PROCESS_INFORMATION process{};
-                if (CreateProcessW(m_program.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
-                    CloseHandle(process.hThread);
-                    m_child = process.hProcess;
+                PROCESS_INFORMATION child{};
+                ULONGLONG launched = GetTickCount64();
+                DWORD code = 0;
+                if (CreateProcessW(m_program.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) {
+                    CloseHandle(child.hThread);
+                    m_child = child.hProcess;
                     Log(L"Input glass: started for TextInputHost %lu", host);
+                    // The helper already tracks host exit. On shutdown leave
+                    // the live handle for the destructor to request a clean stop.
+                    HANDLE wake[]{m_stop.get(), m_child};
+                    if (WaitForMultipleObjects(ARRAYSIZE(wake), wake, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
+                    GetExitCodeProcess(m_child, &code);
+                    CloseHandle(m_child);
+                    m_child = nullptr;
                 } else {
-                    Log(L"Input glass: could not start (%lu)", GetLastError());
+                    code = GetLastError();
                 }
-                nextTry = GetTickCount64() + 5000;  // (not in a loop if it ends at once)
-                if (m_child) continue;
+                if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) break;
+                DWORD delay = retry.DelayAfterExit(GetTickCount64() - launched);
+                Log(L"Input glass: helper unavailable (pid=%lu code=%lu), retry in %lu s", host, code, delay / 1000);
+                DWORD result = WaitForMultipleObjects(ARRAYSIZE(hostWake), hostWake, FALSE, delay);
+                if (result == WAIT_OBJECT_0 + 1) break;
+                if (result != WAIT_TIMEOUT) return;
             }
-            if (WaitForSingleObject(m_stop.get(), 1000) != WAIT_TIMEOUT) return;
         }
     }
 

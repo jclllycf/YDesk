@@ -25,6 +25,12 @@ static HRESULT WINAPI SlowBin(LPCWSTR, LPSHQUERYRBINFO bin) {
     finished = true;
     return S_OK;
 }
+static HRESULT WINAPI IntermittentBin(LPCWSTR, LPSHQUERYRBINFO bin) {
+    auto n = ++calls;
+    bin->i64NumItems = n == 1 ? 1 : 0;
+    finished = true;
+    return n == 2 ? HRESULT_FROM_WIN32(ERROR_NOT_READY) : S_OK;
+}
 int wmain() {
     {
         ydesk::ShellNotificationProbe probe(SlowQuery);
@@ -73,4 +79,17 @@ int wmain() {
     assert(GetTickCount64()-began<100);
     releaseQuery=true; Wait(finished); Sleep(20);
     puts("PASS recycle-bin query cannot block window discovery or destruction, one request, cached result");
+    calls = 0; finished = false;
+    ydesk::RecycleBinProbe flaky(IntermittentBin);
+    auto now = GetTickCount64();
+    assert(flaky.Sample(now) == -1);
+    Wait(finished); Sleep(20); finished = false;
+    assert(flaky.Sample(now + 4000) == 1);
+    Wait(finished); Sleep(20); finished = false;
+    for (int i = 8; i <= 25; ++i) assert(flaky.Sample(now + i * 1000) == 1);
+    assert(calls == 2);
+    assert(flaky.Sample(now + 40000) == 1);
+    Wait(finished); Sleep(20);
+    assert(flaky.Sample(now + 40001) == 0 && calls == 3);
+    puts("PASS disconnected drive backs off, retains last icon and recovers");
 }

@@ -5,7 +5,7 @@
 #pragma once
 
 #include "adaptive_material.h"
-#include "behind_windows.h"
+#include "hidden_capture.h"
 #include "glass.h"
 #include "launchpad_material.h"
 #include "liquid_glass.h"
@@ -24,6 +24,11 @@ public:
         wc.lpfnWndProc = [](HWND h, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
             if (msg == WM_NCHITTEST) return HTTRANSPARENT;
             if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+            if (msg == WM_TIMER && wp == HiddenCapture::kReleaseTimer) {
+                if (auto* tip = reinterpret_cast<GlassTip*>(GetWindowLongPtrW(h, GWLP_USERDATA)))
+                    tip->m_hiddenCapture.OnTimer(h, *tip->m_behind);
+                return 0;
+            }
             return DefWindowProcW(h, msg, wp, lp);
         };
         wc.hInstance = instance;
@@ -45,6 +50,7 @@ public:
         style.depth = 10;
         style.shadowOpacity = 0;  // (its window ends at the capsule)
         m_behind = std::make_unique<BehindWindows>(gpu);
+        SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         m_glass = std::make_unique<LiquidGlass>(gpu, wallpaper, m_behind.get(), style, m_scale);
         m_root.Children().InsertAtTop(m_glass->Visual());
         m_veil = c.CreateSpriteVisual();
@@ -103,6 +109,7 @@ public:
         int ww = window.right - window.left, wh = window.bottom - window.top;
         SetWindowPos(m_hwnd, HWND_TOPMOST, window.left, window.top, ww, wh, SWP_NOACTIVATE);
         m_root.Size({static_cast<float>(ww), static_cast<float>(wh)});
+        m_hiddenCapture.Resume(m_hwnd, *m_behind);
         m_behind->Update(m_hwnd, box);
         m_glass->Layout(margin, margin, w, h, {window.left, window.top}, static_cast<float>(ww), 1.0f, static_cast<float>(box.left),
                         static_cast<float>(box.top));
@@ -116,10 +123,11 @@ public:
         if (!m_shown) return;
         m_shown = false;
         ShowWindow(m_hwnd, SW_HIDE);
-        m_behind->Update(m_hwnd, RECT{});
+        m_hiddenCapture.Hide(m_hwnd, *m_behind);
     }
 
 private:
+    friend struct BehindWindowsLifecycleTest;
     static constexpr float kMargin = 18;  // (room for the capsule's rim light and shadow)
     float Px(float d) const { return d * m_scale; }
 
@@ -129,6 +137,7 @@ private:
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr}, m_frostLayer{nullptr};
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
     std::unique_ptr<LiquidGlass> m_glass;
     std::unique_ptr<TextFrost> m_frost;
     wuc::SpriteVisual m_veil{nullptr}, m_text{nullptr};

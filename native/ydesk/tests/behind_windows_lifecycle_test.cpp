@@ -5,6 +5,7 @@
 #include "../src/behind_windows.h"
 #include <cassert>
 #include <cstdio>
+#include <psapi.h>
 
 static LRESULT CALLBACK FixtureProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_PAINT) {
@@ -20,6 +21,57 @@ static LRESULT CALLBACK FixtureProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 namespace ydesk {
 struct BehindWindowsLifecycleTest {
+    static void CheckRetention(Gpu const& gpu, HWND fixture) {
+        BehindWindows behind(gpu);
+        auto now = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; ++i) {
+            auto c = behind.Reserve(fixture, RECT{});
+            c->lastSeen = now - std::chrono::milliseconds(100 - i);
+            if (i == 0) behind.m_order.push_back(c.get());
+            behind.m_captures.push_back(std::move(c));
+        }
+        behind.RetireUnused(now);
+        assert(behind.m_captures.size() == 1 + BehindWindows::kMaxWindows);
+        assert(behind.m_captures[1]->id == 95);
+        behind.RetireUnused(now + std::chrono::seconds(4));
+        assert(behind.m_captures.size() == 1 && behind.m_captures[0].get() == behind.m_order[0]);
+        behind.m_updating = true;
+        behind.Clear();
+        assert(behind.m_clearPending && behind.Count() == 1);
+        behind.m_updating = false;
+        behind.SetSuspended(false);
+        assert(!behind.m_clearPending);
+        behind.onChange = [&] { behind.Clear(); };
+        assert(behind.Update(nullptr, RECT{}));
+        assert(!behind.m_clearPending && behind.m_captures.empty());
+        puts("PASS bounded warm captures, visible capture protected, reentrant clear deferred");
+    }
+    static void Churn(Gpu const& gpu, HWND fixture) {
+        RECT r{}; GetWindowRect(fixture, &r);
+        BehindWindows behind(gpu, false, true);
+        DWORD warmHandles = 0;
+        for (int pass = 0; pass < 100; ++pass) {
+            behind.m_captures.push_back(behind.Reserve(fixture, r));
+            auto& c = *behind.m_captures.front();
+            behind.m_order.push_back(&c);
+            behind.Start(c);
+            auto until = GetTickCount64() + 2000;
+            while (!behind.Ready() && GetTickCount64() < until) Pump(fixture, 16);
+            assert(behind.Ready() == 1);
+            behind.Clear();
+            assert(!behind.Count() && behind.m_captures.empty());
+            if ((pass + 1) % 20 == 0) {
+                Pump(fixture, 500);
+                DWORD handles = 0;
+                GetProcessHandleCount(GetCurrentProcess(), &handles);
+                PROCESS_MEMORY_COUNTERS_EX mem{sizeof(mem)};
+                GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
+                printf("WGC open/close cycles=%d handles=%lu privateKiB=%llu\n", pass + 1, handles, mem.PrivateUsage / 1024);
+                if (!warmHandles) warmHandles = handles;
+                assert(handles < warmHandles + 64);
+            }
+        }
+    }
     static void Pump(HWND fixture, DWORD ms) {
         auto until = GetTickCount64() + ms;
         do {
@@ -143,8 +195,10 @@ int wmain() {
     HWND fixture = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
         L"YDesk capture test", WS_POPUP, 20, 80, 96, 64, nullptr, nullptr, wc.hInstance, nullptr);
     assert(fixture);
+    ydesk::BehindWindowsLifecycleTest::CheckRetention(gpu, fixture);
     ShowWindow(fixture, SW_SHOWNOACTIVATE);
     ydesk::BehindWindowsLifecycleTest::Run(gpu, fixture, false);
     ydesk::BehindWindowsLifecycleTest::Run(gpu, fixture, true);
+    ydesk::BehindWindowsLifecycleTest::Churn(gpu, fixture);
     DestroyWindow(fixture);
 }
