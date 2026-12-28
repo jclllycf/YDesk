@@ -4,7 +4,7 @@
 //    RegisterHotKey; Windows-key chords and context-limited chords use one low-level hook on the
 //    router thread. Context-limited chords leave the key stream untouched in other applications.
 //  - Resource accounting for child processes (working set / private bytes / CPU time).
-//  - Nothing here runs on the UI thread; modules are called from the router thread or a pool thread.
+//  - Module work runs on workers. The keyboard router only handles input and chord ownership.
 // Modules never register hotkeys or hooks themselves.
 #pragma once
 #include <windows.h>
@@ -15,11 +15,14 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -110,8 +113,6 @@ public:
     void Resume(std::wstring const& module) { Call(kResume, module, {}); }
     ChordInfo Info(std::wstring const& module) { return Call(kInfo, module, {}); }
     bool HookInstalled() { return Call(kHookQuery, L"", {}).viaHook; }
-    // Runs `work` on the router thread once per interval (idle release, hand-off bookkeeping).
-    void SetTick(std::function<void()> tick) { m_tick = std::move(tick); if (m_window) SetTimer(m_window, kTimer, 5000, nullptr); }
 
 private:
     enum Op { kClaim = 1, kRelease, kSuspend, kResume, kInfo, kHookQuery };
@@ -126,7 +127,6 @@ private:
         Condition condition;
     };
     static constexpr UINT kRequest = WM_APP + 1, kFire = WM_APP + 2;
-    static constexpr UINT_PTR kTimer = 7;
     static inline HotkeyRouter* s_self = nullptr;
 
     ChordInfo Call(Op op, std::wstring const& module, ChordSpec chord, Condition condition = nullptr) {
@@ -223,10 +223,9 @@ private:
             for (auto const& e : self->m_entries)
                 if (e.viaHook && e.id == static_cast<int>(wp) && e.status == ChordStatus::Owned) { self->Fire(e.module); break; }
             return 0;
-        case WM_TIMER: if (self->m_tick) self->m_tick(); return 0;
         case WM_CLOSE:
             for (auto& e : self->m_entries) self->Unregister(e);
-            self->m_entries.clear(); self->m_scopedDown.fill(false); self->SyncHook(); KillTimer(hwnd, kTimer); DestroyWindow(hwnd); return 0;
+            self->m_entries.clear(); self->m_scopedDown.fill(false); self->SyncHook(); DestroyWindow(hwnd); return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
         }
         return DefWindowProcW(hwnd, message, wp, lp);
@@ -234,7 +233,8 @@ private:
     // The trigger never runs on the router thread: a module may take seconds to start a process.
     void Fire(std::wstring const& module) {
         auto* job = new std::pair<Trigger, std::wstring>(m_trigger, module);
-        QueueUserWorkItem([](PVOID p) -> DWORD { std::unique_ptr<std::pair<Trigger, std::wstring>> j(static_cast<std::pair<Trigger, std::wstring>*>(p)); j->first(j->second); return 0; }, job, WT_EXECUTEDEFAULT);
+        if (!QueueUserWorkItem([](PVOID p) -> DWORD { std::unique_ptr<std::pair<Trigger, std::wstring>> j(static_cast<std::pair<Trigger, std::wstring>*>(p)); j->first(j->second); return 0; }, job, WT_EXECUTEDEFAULT))
+            delete job;
     }
     void Run() {
         WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"YDeskHotkeyRouter";
@@ -247,7 +247,6 @@ private:
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
     }
     Trigger m_trigger;
-    std::function<void()> m_tick;
     std::thread m_thread;
     HANDLE m_ready{};
     std::atomic<HWND> m_window{};
@@ -340,7 +339,7 @@ public:
     virtual void Shutdown() { Disable(); }
     virtual void Reconfigure() {}              // settings changed while enabled (router-independent)
     virtual void OnChord() {}                  // pool thread
-    virtual void Tick(ULONGLONG nowMs) {}     // router thread every 5 s while enabled (idle release)
+    virtual void Tick(ULONGLONG nowMs) {}     // maintenance worker every 5 s while enabled (idle release)
     virtual ModuleState State() const = 0;
     virtual ModuleUsage Usage() const { return {}; }
     virtual ModuleUsage ReportUsage(ModuleProcessTree&) const { return Usage(); }
@@ -354,10 +353,33 @@ public:
     struct Policy { int maxFailures = 3; ULONGLONG failureWindowMs = 10 * 60 * 1000; };
     using Reader = std::function<std::wstring(std::wstring const& id, std::wstring const& key, std::wstring const& fallback)>;
     ModuleManager(Reader read, std::function<void(std::wstring const&)> log = {}) : m_read(std::move(read)), m_log(std::move(log)),
-        m_router([this](std::wstring const& id) { Dispatch(id); }) {
-        m_router.SetTick([this] { TickAll(); });
+        m_router([this, gate = m_dispatch](std::wstring const& id) {
+            // Fire queues a copy of this callback. It can start after the manager has exited.
+            std::shared_lock lock(gate->mutex);
+            if (!gate->closed) Dispatch(id);
+        }),
+        m_maintenance([this](std::stop_token stop) {
+            // One interruptible wait per completed pass. Slow process shutdown
+            // cannot block the hook thread or accumulate pending timer jobs.
+            std::mutex mutex;
+            std::condition_variable_any wake;
+            std::unique_lock lock(mutex);
+            while (!stop.stop_requested()) {
+                wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+                if (!stop.stop_requested()) TickAll(stop);
+            }
+        }) {}
+    ~ModuleManager() {
+        // Both Tick and OnSlotChord may call back into the router. Keep it alive
+        // and never hold the module registry lock while joining or draining.
+        m_maintenance.request_stop();
+        m_maintenance.join();
+        {
+            std::unique_lock lock(m_dispatch->mutex);
+            m_dispatch->closed = true;
+        }
+        DisableAll();
     }
-    ~ModuleManager() { DisableAll(); }
     void Add(std::unique_ptr<Module> module) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto* raw = module.get(); auto id = raw->Id();
@@ -482,11 +504,15 @@ private:
         if (module && (id == L"colorpicker" || id == L"peek" || id == L"textextractor" || id == L"advancedpaste" || id == L"shortcutguide" || id == L"measure" || id == L"cropandlock")) RaiseNewPowerToysWindow();
         if (module) { try { module->OnSlotChord(slotName); } catch (...) { std::lock_guard<std::mutex> lock(m_mutex); if (auto* s = Find(id)) Fail(*s, L"exception in chord handler"); } }
     }
-    void TickAll() {
-        // Never wait: Apply() holds the lock while it asks this very thread to claim a chord.
+    void TickAll(std::stop_token stop) {
+        // An activation may be starting the same process that an idle check
+        // would stop. Skip this pass during activation or reconfiguration.
+        std::unique_lock idle(m_dispatch->mutex, std::try_to_lock);
+        if (!idle.owns_lock()) return;
         std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
         if (!lock.owns_lock()) return;
         for (auto& slot : m_modules) if (slot.enabled) {
+            if (stop.stop_requested()) return;
             try { slot.module->Tick(GetTickCount64()); } catch (...) { Fail(slot, L"exception in tick"); continue; }
             // A hosted process that died on its own is a failure, not an idle release: surfaced, never looped.
         }
@@ -497,6 +523,9 @@ private:
     Policy m_policy;
     std::mutex m_mutex;
     std::vector<Slot> m_modules;
+    struct DispatchGate { std::shared_mutex mutex; bool closed{}; };
+    std::shared_ptr<DispatchGate> m_dispatch = std::make_shared<DispatchGate>();
     HotkeyRouter m_router;
+    std::jthread m_maintenance;
 };
 } // namespace ydesk

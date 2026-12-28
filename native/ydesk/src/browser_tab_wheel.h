@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cwctype>
 #include <mutex>
 #include <stop_token>
@@ -89,32 +91,89 @@ private:
         m_probe.request_stop();
         if (m_input.joinable()) m_input.join();
         if (m_probe.joinable()) m_probe.join();
+        m_gate.Request(false);
         m_hit = {};
         m_delta = 0;
         m_wheelWindow = nullptr;
         m_middleDown = false;
     }
 
-    // WH_MOUSE_LL callbacks run on the installing thread. Give them a
-    // message pump that is independent of YDesk's drawing and shell work.
+    // The probe owns the foreground decision. Only the input thread touches
+    // the hook. An auto-reset event retains a change even before the message
+    // queue exists; the request itself always holds the latest decision.
+    struct HookGate {
+        winrt::handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool wanted = false;
+        HHOOK hook = nullptr;
+
+        bool Request(bool enable) {
+            if (!wake) return false;
+            std::unique_lock lock(mutex);
+            if (wanted != enable) {
+                wanted = enable;
+                SetEvent(wake.get());
+            }
+            // Only the background probe waits. Never publish a tab hit until
+            // the input thread confirms that it can act on it.
+            return enable && ready.wait_for(lock, std::chrono::milliseconds(50), [&] { return hook != nullptr; });
+        }
+
+        DWORD Sync(bool held, bool renew, auto install, auto remove) {
+            std::lock_guard lock(mutex);
+            if (!wanted && !held) {
+                if (hook) remove(hook);
+                hook = nullptr;
+                return INFINITE;
+            }
+            if (!hook || (renew && !held)) {
+                if (auto fresh = install()) {
+                    if (hook) remove(hook);
+                    hook = fresh;
+                    ready.notify_one();
+                }
+            }
+            // A failed install retries on a timer, never at mouse-event rate.
+            return hook ? 15000 : 1000;
+        }
+
+        void Close(auto remove) {
+            std::lock_guard lock(mutex);
+            if (hook) remove(hook);
+            hook = nullptr;
+            wanted = false;
+        }
+    };
+
     void InputLoop(std::stop_token stop) {
-        winrt::handle wake(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!wake) return;
-        HANDLE event = wake.get();
+        HANDLE event = m_gate.wake.get();
+        if (!event) return;
         std::stop_callback cancel(stop, [event] { SetEvent(event); });
         MSG msg{};
         PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
         s_active = this;
-        HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, m_instance, 0);
-        if (hook) {
-            while (MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+        auto install = [this] { return SetWindowsHookExW(WH_MOUSE_LL, MouseProc, m_instance, 0); };
+        auto remove = [](HHOOK hook) { UnhookWindowsHookEx(hook); };
+        DWORD wait = WAIT_OBJECT_0, timeout = INFINITE;
+        while (!stop.stop_requested()) {
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT) {
+                timeout = m_gate.Sync(m_middleDown, wait == WAIT_TIMEOUT, install, remove);
+                if (timeout == INFINITE) {
+                    m_delta = 0;
+                    m_wheelWindow = nullptr;
+                }
+            }
+            wait = MsgWaitForMultipleObjectsEx(1, &event, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (wait == WAIT_FAILED) break;
+            if (wait == WAIT_OBJECT_0 + 1) {
                 while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                     DispatchMessageW(&msg);
                     if (stop.stop_requested()) break;
                 }
             }
-            UnhookWindowsHookEx(hook);
         }
+        m_gate.Close(remove);
         s_active = nullptr;
     }
 
@@ -261,7 +320,7 @@ private:
                 inspectAt = now + 1000;
             }
             POINT pt{};
-            if (supported && allowed && GetCursorPos(&pt)) {
+            if (m_gate.Request(supported && allowed) && GetCursorPos(&pt)) {
                 if (now >= nextProbeAt || ((pt.x != lastPoint.x || pt.y != lastPoint.y) && !PtInRect(&hit.tabBounds, pt))) {
                     lastPoint = pt;
                     hit = ReadTab(*uia, *tree, window, pid, pt);
@@ -331,7 +390,11 @@ private:
                     s_active->m_middleDown = true;
                     return 1;
                 }
-                if (message == WM_MBUTTONUP && s_active->m_middleDown.exchange(false)) return 1;
+                if (message == WM_MBUTTONUP && s_active->m_middleDown.exchange(false)) {
+                    // A suppressed press must still consume its release after Alt+Tab.
+                    SetEvent(s_active->m_gate.wake.get());
+                    return 1;
+                }
             }
         }
         return CallNextHookEx(nullptr, code, message, data);
@@ -363,6 +426,7 @@ private:
     HWND m_window = nullptr, m_wheelWindow = nullptr;
     std::mutex m_mutex;
     Hit m_hit;
+    HookGate m_gate;
     std::jthread m_probe, m_input;
     int m_delta = 0;
     std::atomic_bool m_wheelEnabled{false}, m_blockMiddle{false}, m_middleDown{false}, m_inputExited{false};

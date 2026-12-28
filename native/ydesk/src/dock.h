@@ -185,10 +185,23 @@ public:
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 MSG msg{};
                 PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-                m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Dock::MouseHitTest, instance, 0);
+                HHOOK hook = nullptr;
+                auto sync = [&] {
+                    if (m_mouseWanted.load()) {
+                        if (!hook) hook = SetWindowsHookExW(WH_MOUSE_LL, &Dock::MouseHitTest, instance, 0);
+                    } else if (hook && UnhookWindowsHookEx(hook)) {
+                        hook = nullptr;
+                    }
+                    m_mouseHook = hook != nullptr;
+                };
+                sync();
                 ready = true;
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
-                if (m_mouseHook) UnhookWindowsHookEx(m_mouseHook);
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    if (!msg.hwnd && msg.message == kSyncMouseHook) sync();
+                    else DispatchMessageW(&msg);
+                }
+                if (hook) UnhookWindowsHookEx(hook);
+                m_mouseHook = false;
             });
             while (!ready) Sleep(1);
         }
@@ -408,6 +421,7 @@ private:
     int m_glassModeEpoch = -1;
     static constexpr UINT kBehindMessage = WM_APP + 4;
     static constexpr UINT kPointerDownMessage = WM_APP + 31;  // from the mouse-hook thread: a button went down somewhere
+    static constexpr UINT kSyncMouseHook = WM_APP + 36;  // thread message, never sent to a window
     static bool WinKeyOwn(wchar_t const* key) { return GetPrivateProfileIntW(L"winkeys", key, 1, SettingsPath().c_str()) != 0; }
     static constexpr UINT kWinXMessage = WM_APP + 6;  // Win+X, from the keyboard hook
     static constexpr UINT kWinDownMessage = WM_APP + 7;  // a Windows key went down: Start may open
@@ -1293,6 +1307,15 @@ private:
         if (hide != m_hiddenForFullscreen) {
             m_hiddenForFullscreen = hide;
             PublishZone();
+            // A hidden Dock has no hit target. Remove it from the global
+            // mouse chain, coalescing rapid task switches on the hook thread.
+            m_mouseWanted = !hide;
+            if (auto tid = m_mouseThreadId.load()) PostThreadMessageW(tid, kSyncMouseHook, 0, 0);
+            if (hide) KillTimer(m_hwnd, kJumpTimer);
+            else if (!m_drag.pressed) {
+                POINT cursor{};
+                if (GetCursorPos(&cursor)) SetClickThrough(!InInteractiveZone(cursor));
+            }
             m_behind->SetSuspended(hide || m_launcherOpen);
             ShowWindow(m_hwnd, hide ? SW_HIDE : SW_SHOWNOACTIVATE);
             if (!hide) Raise();
@@ -1379,10 +1402,17 @@ private:
         return animations != FALSE;
     }
 
-    void SetClickThrough(bool through) {
+    void SetClickThrough(bool through, bool fromHook = false) {
+        // The UI poll reconciles the actual style. A stream of motion in
+        // the same zone needs no cross-thread window lookup.
+        if (fromHook && m_clickThrough.load() == static_cast<int>(through)) return;
         LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
         LONG_PTR want = through ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
-        if (want != ex) SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, want);
+        if (want != ex) {
+            SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, want);
+            ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+        }
+        m_clickThrough = (ex & WS_EX_TRANSPARENT) != 0;
     }
 
     // The interactive zone in screen pixels, as last laid out (UI thread
@@ -1419,7 +1449,7 @@ private:
                     auto const& mouse = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lp);
                     // Only an actual change of state touches the window (a style
                     // change is sent to the UI thread); plain moves return at once.
-                    self->SetClickThrough(!PtInRect(&z.rect, mouse.pt));
+                    self->SetClickThrough(!PtInRect(&z.rect, mouse.pt), wp == WM_MOUSEMOVE);
                 }
             }
         }
@@ -1659,8 +1689,8 @@ private:
         GetCursorPos(&p);
         bool inside = InInteractiveZone(p);
         // Poll briskly only when the pointer is near the dock.
-        bool close = p.y >= m_windowRect.top + static_cast<LONG>(PillTop() - Px(m_metrics.headroom + 120)) && p.y <= m_windowRect.bottom;
-        UINT interval = close ? 30 : (m_mouseHook ? 250 : 60);
+        bool close = !m_hiddenForFullscreen && p.y >= m_windowRect.top + static_cast<LONG>(PillTop() - Px(m_metrics.headroom + 120)) && p.y <= m_windowRect.bottom;
+        UINT interval = m_hiddenForFullscreen ? 250 : (close ? 30 : (m_mouseHook ? 250 : 60));
         if (interval != m_pollInterval) {
             m_pollInterval = interval;
             SetTimer(m_hwnd, kPollTimer, interval, nullptr);
@@ -2712,7 +2742,8 @@ private:
     std::map<std::wstring, ULONGLONG> m_launchPending;
     enum class LaunchResult { Pending, Failed, Opened, FirstWindowRequest };
     std::map<std::wstring, std::shared_ptr<std::atomic<LaunchResult>>> m_launchRequests;
-    HHOOK m_mouseHook = nullptr;
+    std::atomic_bool m_mouseHook{false}, m_mouseWanted{true};
+    std::atomic<int> m_clickThrough{-1};
     std::thread m_mouseThread;
     std::atomic<DWORD> m_mouseThreadId{0};
     std::mutex m_zoneMutex;
