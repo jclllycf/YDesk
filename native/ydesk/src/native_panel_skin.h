@@ -20,6 +20,7 @@
 #include "frame_clock.h"
 #include "glass_opening.h"
 #include "gpu.h"
+#include "hidden_capture.h"
 #include "launchpad_material.h"
 #include "liquid_glass.h"
 #include "log.h"
@@ -77,8 +78,14 @@ public:
         for (auto hook : m_hooks) UnhookWinEvent(hook);
         if (m_mouse) UnhookWindowsHookEx(m_mouse);
         s_self = nullptr;
-        StopCapture();
+        m_panel = nullptr;
         FrameClock::Stop(this);
+        // Closing WGC can pump messages. Disarm the window and the background
+        // callbacks before releasing the panel's own capture.
+        SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, 0);
+        m_behind->onChange = {};
+        m_behind->Clear();
+        StopCapture();
         DestroyWindow(m_hwnd);
     }
 
@@ -287,6 +294,7 @@ private:
     void Open() {
         bool showing = IsWindowVisible(m_hwnd) != FALSE;  // (back while it was fading out)
         m_opened = true;
+        m_hiddenCapture.Resume(m_hwnd, *m_behind);
         if (!showing) {
             RECT all = Union();
             RECT screen{m_window.left + all.left, m_window.top + all.top, m_window.left + all.right, m_window.top + all.bottom};
@@ -320,6 +328,9 @@ private:
         if (!m_opened && m_open.OpenClamped() < 0.02f) {
             ShowWindow(m_hwnd, SW_HIDE);
             m_cards.clear();
+            // Keep the panel's own card detector warm. Only its background
+            // windows are idle, and only once the last fade frame has gone.
+            m_hiddenCapture.Hide(m_hwnd, *m_behind);
             return false;
         }
         return !m_open.Settled();
@@ -368,6 +379,10 @@ private:
                     self->ClickedOutside();
                     return 0;
                 case WM_TIMER:
+                    if (wp == HiddenCapture::kReleaseTimer) {
+                        self->m_hiddenCapture.OnTimer(hwnd, *self->m_behind);
+                        return 0;
+                    }
                     if (wp == kCheckTimer && self->m_panel && !OnScreen(self->m_panel)) self->Detach();
                     if (wp == kKeyboardCloseTimer || wp == kStuckCloseTimer) {
                         KillTimer(hwnd, wp);
@@ -388,6 +403,7 @@ private:
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr};
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
     std::vector<std::unique_ptr<LiquidGlass>> m_glass;
     std::vector<RECT> m_cards;
     ElasticMotion m_open;

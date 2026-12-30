@@ -73,12 +73,14 @@ public:
     static constexpr wchar_t kClassName[] = L"YDeskStatusBar";
     std::function<void()> onApps;  // the Apps launcher
     std::function<void()> onSettings;
+    std::function<void()> onPreparePanel;
     std::function<void(std::vector<TrayIcon> const&)> onTrayIcons;
     std::function<bool(TrayIcon const&)> onTrayActivate;
     // Snapshots share ownership of the tray pictures while consumers use them.
     std::vector<TrayIcon> TrayIcons() const { return m_trayIcons; }
 
-    StatusBar(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance) : m_gpu(gpu) {
+    StatusBar(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, bool fullscreen = false) : m_gpu(gpu) {
+        m_fullscreen = fullscreen;
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = &StatusBar::StaticProc;
         wc.style = CS_DBLCLKS;  // (tray icons: apps open on a double click)
@@ -339,6 +341,12 @@ private:
         if (kind == Kind::TrayMore) return BarWidget::Tray;
         if (kind == Kind::Date || kind == Kind::Weekday) return BarWidget::Clock;
         return static_cast<BarWidget>(kind);
+    }
+    void PreparePanel(int index) {
+        if (index < 0 || !onPreparePanel) return;
+        auto kind = m_items[index].kind;
+        if (IsQuickSettings(kind) || kind == Kind::Media || kind == Kind::Clock || kind == Kind::Date || kind == Kind::Weekday)
+            onPreparePanel();
     }
     static bool IsQuickSettings(Kind kind) { return kind == Kind::Network || kind == Kind::Volume || kind == Kind::Battery; }
     std::wstring m_loggedGaps;
@@ -1429,6 +1437,7 @@ private:
             case WM_LBUTTONDOWN: {
                 m_activationPressAt = GetTickCount64();
                 int i = ItemAt(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp)));
+                PreparePanel(i);
                 m_layoutPress = !m_layoutLocked && i >= 0 ? Widget(m_items[i].kind) : BarWidget::Count;
                 m_pressed = m_layoutLocked && i >= 0 && m_items[i].kind == Kind::Tray ? i : -1;
                 GetCursorPos(&m_pressAt);
@@ -1479,6 +1488,7 @@ private:
                 }
                 int hot = ItemAt(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp)));
                 if (hot != m_hot) {
+                    PreparePanel(hot);
                     m_hot = hot;
                     UpdateHover();
                 }

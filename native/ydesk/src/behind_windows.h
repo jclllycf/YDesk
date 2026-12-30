@@ -446,8 +446,10 @@ private:
         }
         Open(capture, m_gpu.Device(), false, [this, id = capture.id](auto const& pool, auto const&) {
             auto it = std::find_if(m_captures.begin(), m_captures.end(), [&](auto const& x) { return x->id == id; });
-            if (it != m_captures.end()) OnFrame(**it, pool);
-            else if (auto stale = pool.TryGetNextFrame()) stale.Close();
+            try {
+                if (it != m_captures.end()) OnFrame(**it, pool);
+                else if (auto stale = pool.TryGetNextFrame()) stale.Close();
+            } catch (winrt::hresult_error const&) {}  // resized or closed while delivering the frame
         });
     }
 
@@ -605,11 +607,6 @@ private:
         if (FAILED(winrt::get_unknown(frame.Surface())->QueryInterface(interop::IID_IDirect3DDxgiInterfaceAccess, access.put_void()))) return;
         winrt::com_ptr<ID3D11Texture2D> source;
         if (FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()))) return;
-        if (size.Width != c.poolSize.Width || size.Height != c.poolSize.Height) {
-            // The window was resized: later frames come at its new size.
-            c.poolSize = size;
-            pool.Recreate(m_gpu.Device(), winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
-        }
         D3D11_TEXTURE2D_DESC sourceDesc{};
         source->GetDesc(&sourceDesc);
         int w = std::min<int>(size.Width, sourceDesc.Width), h = std::min<int>(size.Height, sourceDesc.Height);
@@ -633,6 +630,15 @@ private:
         }
         D3D11_BOX box{0, 0, 0, static_cast<UINT>(w), static_cast<UINT>(h), 1};
         m_gpu.Context()->CopySubresourceRegion(c.texture.get(), 0, 0, 0, 0, source.get(), 0, &box);
+        // Return the old buffer before resizing the pool or calling listeners
+        // that can close this capture. A failed resize must be retried.
+        source = nullptr;
+        access = nullptr;
+        frame.Close();
+        if (size.Width != c.poolSize.Width || size.Height != c.poolSize.Height) {
+            pool.Recreate(m_gpu.Device(), winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+            c.poolSize = size;
+        }
         if (onChange && (!relevant || relevant(c.bounds))) onChange();
     }
 

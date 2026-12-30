@@ -30,6 +30,7 @@
 #include "win_keys.h"
 #include "productivity_tools.h"
 #include "window_order.h"
+#include "fullscreen_guard.h"
 #include "window_behavior.h"
 #include "dock_motion.h"
 #include "dock_material.h"
@@ -168,7 +169,8 @@ public:
         LoadPins();
         Rebuild();
         for (auto& item : m_entries) item->presence.Snap();
-        ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        UpdateStage();  // Starting under an existing full-screen window must not flash either bar.
+        if (!m_hiddenForFullscreen) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
         m_binProbe.Watch(m_hwnd, kBinChangedMessage);
         Refresh(); // Discover running windows off the UI thread, after the pins are visible.
         SetTimer(m_hwnd, kPollTimer, 33, nullptr);
@@ -253,6 +255,7 @@ public:
     bool Animating() const { return m_animating; }
     std::function<void()> onApps;
     std::function<void()> onBeforeActivate;
+    std::function<void()> onPreparePanel;
     std::function<void()> onSettings, onEditApps, onArrangeTray, onSyncApps;
     std::function<void(std::wstring const&)> onSettingsChanged;  // a setting the Settings app saved (WM_COPYDATA, text = its key)
     void UpdateTrayIcons(std::vector<TrayIcon> const& icons) {
@@ -1212,38 +1215,23 @@ private:
     // Full size, shrunk to the bottom edge, or away.
     enum class Stage { Normal, Compact, Hidden };
 
-    //  - a full-screen app or video in front (frameless, covers the screen): away,
-    //  - a screenshot/recording layer in front (full screen, always on top),
-    //    or YDesk's own windows: as it is,
-    //  - Windows Start, Search, Alt+Tab, menus and other shell UI: as it is
-    //    (back from away, since they cover the full-screen app),
-    //  - the Apps collection open, or any maximized window on the dock's
-    //    screen, in front or behind others (the user can turn this off): shrunk,
-    //  - otherwise: full size.
-    Stage StageFor(HWND fg, Stage current) const {
-        // An explicit shell surface takes precedence over the asynchronous
-        // notification-state sample (which can still describe the game).
+    Stage StageFor(HWND fg, Stage current) {
+        // Explicit YDesk surfaces take precedence over stale shell samples.
         if (m_startOpen) return m_startStage;
         if (m_launcherOpen) return Stage::Compact;
-        if (m_maximizedCover) return Stage::Hidden;
-        if (m_exclusiveFullscreen) return Stage::Hidden;
         HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY);
+        wchar_t cls[64]{};
+        if (fg) GetClassNameW(fg, cls, 64);
+        bool shell = IsShellSurface(cls);
+        bool desktop = !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW");
+        // Track the window even while Windows reports exclusive mode. Its
+        // asynchronous sample can drop out as soon as an overlay takes focus.
+        if (m_fullscreenGuard.Hidden(fg, monitor, shell, desktop) || m_maximizedCover || m_exclusiveFullscreen)
+            return Stage::Hidden;
         if (fg && IsWindowVisible(fg)) {
             DWORD pid = 0;
             GetWindowThreadProcessId(fg, &pid);
-            if (pid == GetCurrentProcessId()) return current;
-            wchar_t cls[64]{};
-            GetClassNameW(fg, cls, 64);
-            if (IsShellSurface(cls) && current != Stage::Hidden) return current;
-            bool desktop = !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW");
-            MONITORINFO mi{sizeof(mi)};
-            RECT r{};
-            if (!desktop && !IsShellSurface(cls) && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == monitor && GetMonitorInfoW(monitor, &mi) &&
-                GetWindowRect(fg, &r)) {
-                LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE), ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-                bool coversScreen = r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
-                if (coversScreen && (style & WS_CAPTION) != WS_CAPTION) return (ex & WS_EX_TOPMOST) ? current : Stage::Hidden;
-            }
+            if (pid == GetCurrentProcessId() || (shell && current != Stage::Hidden)) return current;
         }
         RECT dock{m_windowRect.left + static_cast<LONG>(m_pill.x), m_windowRect.top + static_cast<LONG>(m_pill.y),
                   m_windowRect.left + static_cast<LONG>(m_pill.x + m_pill.width), m_windowRect.top + static_cast<LONG>(m_pill.y + m_pill.height)};
@@ -1254,7 +1242,7 @@ private:
     // Windows' own passing UI: Start, Search, notifications and Quick
     // Settings, Alt+Tab and Task View, tray overflow, menus, the taskbar.
     static bool IsShellSurface(wchar_t const* cls) {
-        for (auto name : {L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame", L"ForegroundStaging",
+        for (auto name : {L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame", L"ForegroundStaging", L"ControlCenterWindow",
                           L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow", L"TaskListThumbnailWnd", L"#32768",
                           L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
             if (!wcscmp(cls, name)) return true;
@@ -1702,7 +1690,7 @@ private:
         HWND foreground = GetForegroundWindow();
         ULONGLONG now = GetTickCount64();
         bool fallback = now - m_lastBackgroundPoll >= 1000;
-        if (foreground != m_lastForeground || fallback) {
+        if (foreground != m_lastForeground || fallback || m_fullscreenGuard.Pending()) {
             m_lastForeground = foreground;
             UpdateStage();
         }
@@ -2122,6 +2110,7 @@ private:
             return;
         }
         if (e->app.kind == 4 || e->app.kind == 5) {
+            if (onPreparePanel) onPreparePanel();
             SendChord(VK_LWIN, e->app.kind == 4 ? 'A' : 'N');
             return;
         }
@@ -2615,7 +2604,8 @@ private:
                 ReplaceWindowsStart();
                 return 0;
             case kWinDownMessage:
-                return 0;  // (Start has one shade now; nothing to prepare)
+                if (onPreparePanel) onPreparePanel();
+                return 0;
             case kWinXMessage:
                 if (lp == WinKeyHook::kMenuAccess) m_menu->DispatchAccessKey(static_cast<unsigned>(wp));
                 else if (wp == 0 || wp == 'X') ShowWinXMenu();
@@ -2706,6 +2696,7 @@ private:
     Spring m_compact{};
     bool m_launcherOpen = false, m_startOpen = false, m_exclusiveFullscreen = false, m_shrinkWhenMaximized = true;
     ShellNotificationProbe m_notificationProbe;
+    FullscreenGuard m_fullscreenGuard;
     Stage m_stage = Stage::Normal;
     LONG m_publishedDockTop = LONG_MIN, m_publishedStartAnchor = LONG_MIN;
     wuc::SpriteVisual m_startPanes[4]{nullptr, nullptr, nullptr, nullptr};

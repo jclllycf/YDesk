@@ -13,6 +13,7 @@
 #include "scene_backdrop.h"
 #include "glass_opening.h"
 #include "glass_tip.h"
+#include "hidden_capture.h"
 #include "launchpad_material.h"
 #include "liquid_glass.h"
 #include "log.h"
@@ -161,7 +162,7 @@ public:
         if (m_behind) m_behind->onChange = [this] { Queue(); };
     }
 
-    ~GlassMenu() { OutsideClick::Stop(m_hwnd); DestroyWindow(m_hwnd); }
+    ~GlassMenu() { FrameClock::Stop(this); OutsideClick::Stop(m_hwnd); DestroyWindow(m_hwnd); }
 
     HWND Hwnd() const { return m_hwnd; }
     bool Visible() const { return m_shown; }
@@ -208,6 +209,7 @@ public:
     void ShowAbove(std::vector<MenuItem> items, POINT anchor, std::function<void(int)> onCommand, bool selectFirst,
                    bool below = false, bool trayContext = false, bool dockAttached = false) {
         if (GridOpen()) Close();
+        CancelHide();
         m_columns = m_nextColumns;
         m_nextColumns = 0;
         HideTip();
@@ -262,7 +264,6 @@ public:
         int ww = m_window.right - m_window.left, wh = m_window.bottom - m_window.top;
         // What is behind where the menu will be decides its veil and its
         // text shadow (adaptive material, regular glass), read once as it opens.
-        KillTimer(m_hwnd, kHideTimer);
         if (IsWindowVisible(m_hwnd)) ShowWindow(m_hwnd, SW_HIDE);
         RECT screen{left, top, left + static_cast<LONG>(m_w), top + static_cast<LONG>(m_h)};
         m_look = SolveGlass(Glass::Regular, m_behind ? ReadBackdrop(screen) : m_backdropProbe.Read(m_gpu, m_wallpaper, nullptr, screen));
@@ -308,7 +309,6 @@ public:
         TakeFocus();
         OutsideClick::Watch(m_hwnd, kCloseMessage);
         Animate(margin + m_w / 2, below ? m_topMargin : m_topMargin + m_h);
-        KillTimer(m_hwnd, kReleaseTimer);
     }
 
     // Windows' tray overflow, on this glass (user, 2026-11-07: Win+B "要还原成原来的托盘形式，只是样式改成
@@ -344,9 +344,9 @@ public:
         HandBack(m_hwnd, m_previous);
         // Fades and settles back into the point it came from, then hides.
         AnimateOut();
-        SetTimer(m_hwnd, kHideTimer, 170, nullptr);
-        // Let the window captures go once it has been closed a moment.
-        SetTimer(m_hwnd, kReleaseTimer, 3500, nullptr);
+        m_hideDue = GetTickCount64() + kHideMs;
+        if (!SetTimer(m_hwnd, kHideTimer, kHideMs, nullptr))
+            FrameClock::Run(this, [this](float) { return !FinishHide(); });
         m_held = false;
         if (auto onClosed = std::move(m_onClosed)) {
             m_onClosed = nullptr;
@@ -355,10 +355,40 @@ public:
     }
 
 private:
+    friend struct BehindWindowsLifecycleTest;
     static constexpr float kRadius = 30, kMargin = 28, kPadX = 8, kPadY = 10, kRowH = 30, kHeaderH = 26, kSeparatorH = 11, kTextX = 34,
                            kMinW = 210, kMaxW = 400, kText = 13.5f;
     static constexpr UINT kRedrawMessage = WM_APP + 1, kCloseMessage = WM_APP + 2;
-    static constexpr UINT_PTR kReleaseTimer = 1, kHideTimer = 2;
+    static constexpr UINT_PTR kHideTimer = 2;
+    static constexpr UINT kHideMs = 170, kCaptureHoldMs = 3500;
+
+    void CancelHide() {
+        if (m_hideDue) {
+            m_hideDue = 0;
+            KillTimer(m_hwnd, kHideTimer);
+            FrameClock::Stop(this);
+        }
+        if (m_behind) m_hiddenCapture.Resume(m_hwnd, *m_behind);
+    }
+
+    bool FinishHide() {
+        // A queued timer can outlive a rapid close / reopen / close.
+        if (!m_hideDue) return true;
+        if (GetTickCount64() < m_hideDue) return false;
+        m_hideDue = 0;
+        KillTimer(m_hwnd, kHideTimer);
+        if (!m_shown) {
+            m_opening.Stop();
+            ShowWindow(m_hwnd, SW_HIDE);
+            // The live lens needs its frames through the entire exit animation.
+            // Preserve the original reuse interval, measured from Close().
+            if (m_behind && !m_shown) {
+                auto elapsed = GetTickCount64() - m_closedAt;
+                m_hiddenCapture.Hide(m_hwnd, *m_behind, elapsed < kCaptureHoldMs ? kCaptureHoldMs - static_cast<UINT>(elapsed) : 0);
+            }
+        }
+        return true;
+    }
 
     static constexpr float kCell = 40, kIcon = 20;  // the grid's cells and icons (Windows' overflow: about the same)
 
@@ -888,17 +918,8 @@ private:
                 if (LOWORD(wp) == WA_INACTIVE && !m_held && !m_trayContext) Close();
                 return 0;
             case WM_TIMER:
-                if (wp == kHideTimer) {
-                    KillTimer(m_hwnd, kHideTimer);
-                    if (!m_shown) {
-                        m_opening.Stop();
-                        ShowWindow(m_hwnd, SW_HIDE);
-                    }
-                }
-                if (wp == kReleaseTimer) {
-                    KillTimer(m_hwnd, kReleaseTimer);
-                    if (!m_shown && m_behind) m_behind->Update(m_hwnd, RECT{});
-                }
+                if (wp == kHideTimer) FinishHide();
+                if (wp == HiddenCapture::kReleaseTimer && m_behind) m_hiddenCapture.OnTimer(m_hwnd, *m_behind);
                 return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wp, lp);
@@ -931,6 +952,8 @@ private:
     wuc::ImplicitAnimationCollection m_pillMotion{nullptr}, m_pillFade{nullptr};
     bool m_pillShown = false;
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
+    ULONGLONG m_hideDue = 0;
     std::unique_ptr<LiquidGlass> m_glass;
     wuc::ContainerVisual m_body{nullptr};  // everything on the glass (scaled as one while it opens)
     GlassOpening m_opening;

@@ -383,7 +383,7 @@ int RunShell(HINSTANCE instance) {
         ydesk::DesktopIconView desktopIconView(gpu);
         std::unique_ptr<ydesk::StatusBar> statusBar;
         std::unique_ptr<ydesk::MenuBarLeft> menuBar;
-        if (ydesk::StatusBarEnabled()) statusBar = std::make_unique<ydesk::StatusBar>(gpu, wallpaper, instance);
+        if (ydesk::StatusBarEnabled()) statusBar = std::make_unique<ydesk::StatusBar>(gpu, wallpaper, instance, !IsWindowVisible(dock.Hwnd()));
         // With the status bar off, nothing stays at the top (user, 2026-11-19: its little left menu goes with it);
         // Settings is in Apps (the YDesk Settings shortcut).
         (void)wallpaper;
@@ -418,8 +418,12 @@ int RunShell(HINSTANCE instance) {
         // (backdrop_snapshot.h); [skin] notificationinprocess=0 goes back to the glass window below.
         bool notificationInProcess = controlCenter &&
             GetPrivateProfileIntW(L"skin", L"notificationinprocess", 1, ydesk::SettingsPath().c_str()) != 0;
-        std::unique_ptr<ydesk::BackdropSnapshot> backdropSnapshot;
-        if (notificationInProcess) backdropSnapshot = std::make_unique<ydesk::BackdropSnapshot>();
+        auto backdropSnapshot = std::make_shared<ydesk::BackdropSnapshot>(notificationInProcess,
+            [&](HDC dc, RECT strip) { backdropBeacon.Publish(dc, strip); });
+        dock.onPreparePanel = [weak = std::weak_ptr(backdropSnapshot)] {
+            if (auto snapshot = weak.lock()) snapshot->Request();
+        };
+        if (statusBar) statusBar->onPreparePanel = dock.onPreparePanel;
         // ...and, while Win+N is open, a live picture of what is under it ([skin] notificationlive=0: the still alone).
         std::unique_ptr<ydesk::LiveBackdropFeed> liveBackdrop;
         // The input panels' live picture (the candidate bar: its glass is drawn inside TextInputHost, which cannot capture the screen).
@@ -450,7 +454,7 @@ int RunShell(HINSTANCE instance) {
         std::unique_ptr<ydesk::GlassOsd> dockVolumeOsd;
         if (!ydesk::SafeModeActive() && GetPrivateProfileIntW(L"skin", L"hardwareosd", 1, ydesk::SettingsPath().c_str()))
             hardwareOsd.emplace(gpu, wallpaper, instance);
-        if (backdropSnapshot && GetPrivateProfileIntW(L"skin", L"notificationlive", 1, ydesk::SettingsPath().c_str()))
+        if (notificationInProcess && GetPrivateProfileIntW(L"skin", L"notificationlive", 1, ydesk::SettingsPath().c_str()))
             liveBackdrop = std::make_unique<ydesk::LiveBackdropFeed>(gpu, wallpaper, backdropSnapshot->Live());
         // YDesk's glass under Win+N's cards (its sandbox cannot draw glass).
         std::optional<ydesk::NotificationGlass> notificationGlass;
@@ -667,7 +671,7 @@ int RunShell(HINSTANCE instance) {
         };
         dock.onWindowArrangementChanged = [&] { corners.WindowArrangementChanged(); };
         corners.UseWindowEvents(dock.HasWindowEvents());
-        if (statusBar) statusBar->SetFullscreen(!IsWindowVisible(dock.Hwnd()));
+        dock.onHidden(!IsWindowVisible(dock.Hwnd()));
         corners.onShown = [&] { dock.Raise(); };
         if (statusBar) statusBar->onApps = [&] { start.DismissForAppSwitch(); apps.Toggle(statusBar->Hwnd()); };
         std::unique_ptr<ydesk::NativeInputAnchor> inputAnchor;

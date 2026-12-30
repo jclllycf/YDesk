@@ -174,6 +174,11 @@ private:
             surface->EndDraw();
         }
         if (m_texture) m_gpu.Context()->CopySubresourceRegion(m_texture.get(), 0, 0, 0, 0, source.get(), 0, &box);
+        // Listeners only use our own copy. Do not hold a pool buffer through
+        // their drawing work or through a reentrant stop of this session.
+        source = nullptr;
+        access = nullptr;
+        frame.Close();
         if (m_pendingBitmap) {
             m_bitmap = std::move(m_pendingBitmap);
             m_origin = m_captureOrigin;

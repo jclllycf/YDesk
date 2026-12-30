@@ -1,7 +1,7 @@
 #pragma once
 // A picture of what is behind Win+N, for the glass inside Win+N's own panel. Win+N runs in ShellExperienceHost, an
 // AppContainer sandbox that may not capture the screen (backdrop_beacon.h), so the Control Center mod there has nothing to
-// refract. Every 1.5 s, while neither Quick Settings nor the Notification Center is on screen, YDesk copies the right-hand
+// refract. On a panel shortcut or button approach, before either panel is on screen, YDesk copies the right-hand
 // strip of the screen (where Win+N opens: wallpaper, the windows behind, the status bar) into the sandbox's own temp
 // folder; at each opening the mod loads the newest one as the backdrop of the glass it draws inside the panel, so the
 // glass moves, slides and closes with Windows' own panel exactly as Quick Settings' does.
@@ -13,12 +13,12 @@
 #include <shlobj.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,7 +29,8 @@ namespace ydesk {
 
 class BackdropSnapshot {
 public:
-    BackdropSnapshot() {
+    using Report = std::function<void(HDC, RECT)>;
+    BackdropSnapshot(bool publishStill, Report report) : m_publishStill(publishStill), m_report(std::move(report)) {
         wchar_t* base = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) {
             std::filesystem::path dir = std::filesystem::path(base) / L"Packages" / L"Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy" / L"AC" / L"Temp";
@@ -38,11 +39,15 @@ public:
         }
         CoTaskMemFree(base);
         if (m_path.empty()) return;
-        OpenLive();  // (before the feed asks for it: LiveBackdropFeed is made right after this)
-        MirrorSettings();
+        if (m_publishStill) {
+            OpenLive();  // before LiveBackdropFeed asks for the shared mapping
+            MirrorSettings();
+        }
         m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!m_stop) return;
+        m_request = CreateEventW(nullptr, FALSE, TRUE, nullptr);  // one initial sample, coalesce subsequent requests
+        if (!m_stop || !m_request) return;
         m_thread = std::thread([this] { Run(); });
+        if (!m_publishStill) return;
         // Diagnostics only, while %LOCALAPPDATA%\YDesk\panel-frames.on exists: each time Win+A or Win+N appears or disappears, 16
         // frames of the same strip, 50 ms apart, as BMPs in %LOCALAPPDATA%\YDesk\panel-frames (what the retract really looks like).
         std::wstring flag = SettingsPath();
@@ -61,12 +66,18 @@ public:
             m_thread.join();
         }
         if (m_recorder.joinable()) m_recorder.join();
+        if (m_request) CloseHandle(m_request);
         if (m_stop) CloseHandle(m_stop);
         if (m_live) UnmapViewOfFile(m_live);
         if (m_liveMap) CloseHandle(m_liveMap);
     }
     BackdropSnapshot(BackdropSnapshot const&) = delete;
     BackdropSnapshot& operator=(BackdropSnapshot const&) = delete;
+
+    // The UI only signals the worker. Neither input nor the message loop waits for a GPU readback.
+    void Request() {
+        if (m_request) SetEvent(m_request);
+    }
 
 private:
     friend struct BackdropSnapshotTest;
@@ -143,21 +154,28 @@ private:
         int width = 0, height = 0;
     };
 
-    void Capture(Surface& surface) {
+    bool Capture(Surface& surface) {
+        if (!m_publishStill) {
+            m_report(nullptr, {});
+            return true;
+        }
         HWND bar = FindWindowW(L"YDeskStatusBar", nullptr);
         MONITORINFO mi{sizeof(mi)};
         auto monitor = bar ? MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-        if (!GetMonitorInfoW(monitor, &mi)) return;
+        if (!GetMonitorInfoW(monitor, &mi)) return false;
         LONG left = std::max(mi.rcMonitor.left, mi.rcMonitor.right - 880);
         int w = mi.rcMonitor.right - left, h = mi.rcMonitor.bottom - mi.rcMonitor.top;
-        if (w < 64 || h < 64) return;
+        if (w < 64 || h < 64) return false;
         HDC screen = GetDC(nullptr);
-        if (!screen) return;
+        if (!screen) return false;
         bool ok = surface.Prepare(screen, monitor, w, h) &&
                   BitBlt(surface.dc, 0, 0, w, h, screen, left, mi.rcMonitor.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
         ReleaseDC(nullptr, screen);
-        if (!ok) { surface.Reset(); return; }
-        if (!PanelUp()) Write(surface.bits, left, mi.rcMonitor.top, w, h);  // exclude a panel that opened meanwhile
+        if (!ok) { surface.Reset(); return false; }
+        if (PanelUp()) return false;  // exclude a panel that opened meanwhile
+        bool published = Write(surface.bits, left, mi.rcMonitor.top, w, h);
+        m_report(surface.dc, {left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom});
+        return published;
     }
 
     struct StillHead { uint32_t magic; int32_t x, y, w, h; uint32_t tick, material; };
@@ -193,11 +211,11 @@ private:
         return same;
     }
 
-    void Write(void const* bits, LONG x, LONG y, int w, int h) {
+    bool Write(void const* bits, LONG x, LONG y, int w, int h) {
         wchar_t material[16]{};
         GetPrivateProfileStringW(L"skin", L"notificationmaterial", L"clear", material, 16, SettingsPath().c_str());
         StillHead head{0x4B424459u, x, y, w, h, static_cast<uint32_t>(GetTickCount64()), _wcsicmp(material, L"frosted") == 0 ? 1u : 0u};
-        Publish(m_path, head, bits);
+        return Publish(m_path, head, bits);
     }
 
     static bool Publish(std::wstring const& path, StillHead const& head, void const* bits) {
@@ -253,13 +271,32 @@ private:
         if (m_live) { m_live->magic = 0x564C4459u; m_live->stride = kLiveMaxW * 4; }  // 'YDLV'
     }
 
+    // A hover, press, and synthetic chord are usually one gesture. Keep ample
+    // headroom for the reader's 2 s age limit, including a long-held Win key.
+    struct Sampling {
+        ULONGLONG next = 0;
+        bool Due(DWORD wake, ULONGLONG now) const {
+            return wake == WAIT_OBJECT_0 + 1 && now >= next;
+        }
+        void Finished(ULONGLONG now, bool published) {
+            next = now + (published ? 750 : 80);
+        }
+    };
+
     void Run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         Surface surface;
-        while (WaitForSingleObject(m_stop, 1500) == WAIT_TIMEOUT) {
-            MirrorSettings();
-            if (PanelUp()) continue;  // (CaptureOverlayUp is not used: the picture must be current, a recording included)  // (the last picture stands: it is of the screen before the panel)
-            try { Capture(surface); } catch (...) {}
+        Sampling sampling;
+        HANDLE events[]{m_stop, m_request};
+        while (true) {
+            DWORD wake = WaitForMultipleObjects(2, events, FALSE, m_publishStill ? 1500 : INFINITE);
+            if (wake == WAIT_OBJECT_0 || wake == WAIT_FAILED) break;
+            try {
+                if (m_publishStill) MirrorSettings();
+                if (!sampling.Due(wake, GetTickCount64()) || PanelUp()) continue;
+                bool published = Capture(surface);
+                sampling.Finished(GetTickCount64(), published);
+            } catch (...) { sampling.Finished(GetTickCount64(), false); }
         }
     }
 
@@ -335,7 +372,9 @@ private:
     HANDLE m_liveMap = nullptr;
     LiveHead* m_live = nullptr;
     std::wstring m_path, m_frames;
-    HANDLE m_stop = nullptr;
+    bool m_publishStill;
+    Report m_report;
+    HANDLE m_stop = nullptr, m_request = nullptr;
     std::thread m_thread, m_recorder;
 };
 

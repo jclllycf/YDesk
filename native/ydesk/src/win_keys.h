@@ -68,7 +68,10 @@ private:
                 // on: sent from inside the callback, Windows still treated the press as a
                 // lone Win and opened its own Start on every press (log 2026-11-06 06:13-06:18).
                 if (action.mask) PostThreadMessageW(self->m_threadId, kMaskMessage, 0, 0);
-                if (action.winDown && self->m_winDown) PostMessageW(self->m_target, self->m_winDown, 0, 0);
+                // Also wake the worker for accessibility shortcuts and a long
+                // hold before A/N. Do not change routing or wait in the hook.
+                bool panelChord = down && observed && (key.vkCode == 'A' || key.vkCode == 'N');
+                if ((action.winDown || panelChord) && self->m_winDown) PostMessageW(self->m_target, self->m_winDown, 0, 0);
                 if (action.start) PostMessageW(self->m_target, self->m_start, 0, 0);
                 if (action.winX) PostMessageW(self->m_target, self->m_message, action.winKey, Down(VK_SHIFT) ? 1 : 0);
                 if (action.menuKey) PostMessageW(self->m_target, self->m_message, action.menuKey, kMenuAccess);

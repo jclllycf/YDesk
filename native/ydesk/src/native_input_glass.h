@@ -4,6 +4,7 @@
 
 #include "adaptive_material.h"
 #include "behind_windows.h"
+#include "hidden_capture.h"
 #include "launchpad_material.h"
 
 namespace ydesk {
@@ -50,6 +51,7 @@ public:
     ~NativeInputGlass() {
         for (auto hook : m_hooks) UnhookWinEvent(hook);
         if (s_live == this) s_live = nullptr;
+        m_behind.onChange = {};
         if (m_window) DestroyWindow(m_window);
     }
     NativeInputGlass(NativeInputGlass const&) = delete;
@@ -70,9 +72,11 @@ private:
     }
 
     void Hide() {
-        ShowWindow(m_window, SW_HIDE);
-        SetTimer(m_window, 1, 250, nullptr);
+        bool wasVisible = m_visible || IsWindowVisible(m_window);
         m_visible = false;
+        ShowWindow(m_window, SW_HIDE);
+        if (wasVisible) m_hiddenCapture.Hide(m_window, m_behind);
+        SetTimer(m_window, 1, 250, nullptr);
     }
 
     void Follow() {
@@ -114,7 +118,10 @@ private:
             }
             m_bounds = r;
             m_movedAt = now;
-            if (!m_visible) SetTimer(m_window, 1, 33, nullptr);
+            if (!m_visible) {
+                m_hiddenCapture.Resume(m_window, m_behind);
+                SetTimer(m_window, 1, 33, nullptr);
+            }
             m_visible = true;
         } else if (now - m_movedAt >= 180 && now - m_captureAt >= 400) {
             m_captureAt = now;
@@ -130,6 +137,10 @@ private:
         if (msg == WM_NCCREATE)
             SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
         auto* self = reinterpret_cast<NativeInputGlass*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (self && msg == WM_TIMER && wp == HiddenCapture::kReleaseTimer) {
+            self->m_hiddenCapture.OnTimer(window, self->m_behind);
+            return 0;
+        }
         if (self && (msg == WM_TIMER || msg == kFollow)) {
             if (msg == kFollow) self->m_pending = false;
             if (self->m_following) return 0;
@@ -146,6 +157,7 @@ private:
     Gpu const& m_gpu;
     WallpaperSource& m_wallpaper;
     BehindWindows m_behind;
+    HiddenCapture m_hiddenCapture;
     HWND m_window = nullptr, m_switcher = nullptr;
     RECT m_bounds{};
     float m_scale = 1;

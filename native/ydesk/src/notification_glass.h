@@ -21,6 +21,7 @@
 #include "adaptive_material.h"
 #include "behind_windows.h"
 #include "gpu.h"
+#include "hidden_capture.h"
 #include "launchpad_material.h"
 #include "liquid_glass.h"
 #include "log.h"
@@ -74,6 +75,7 @@ public:
         if (m_front) UnhookWinEvent(m_front);
         if (m_uncloak) UnhookWinEvent(m_uncloak);
         s_self = nullptr;
+        m_behind->onChange = {};
         if (m_hwnd) DestroyWindow(m_hwnd);
     }
     NotificationGlass(NotificationGlass const&) = delete;
@@ -123,6 +125,7 @@ private:
         if (!m_shown) return;
         m_shown = false;
         ShowWindow(m_hwnd, SW_HIDE);
+        m_hiddenCapture.Hide(m_hwnd, *m_behind);
         SetTimer(m_hwnd, 1, 250, nullptr);
     }
 
@@ -233,6 +236,7 @@ private:
                 m_pieces.pop_back();
             }
             m_root.Size({static_cast<float>(ww), static_cast<float>(wh)});
+            if (!m_shown) m_hiddenCapture.Resume(m_hwnd, *m_behind);
             m_behind->Update(m_hwnd, all);
             for (size_t i = 0; i < cards.size(); i++) {
                 auto& p = m_pieces[i];
@@ -283,6 +287,10 @@ private:
     static LRESULT CALLBACK StaticProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
         auto* self = reinterpret_cast<NotificationGlass*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && msg == WM_TIMER && wp == HiddenCapture::kReleaseTimer) {
+            self->m_hiddenCapture.OnTimer(hwnd, *self->m_behind);
+            return 0;
+        }
         if (self && (msg == WM_TIMER || msg == WM_APP + 0x63)) {
             try {
                 self->Poll();
@@ -303,6 +311,7 @@ private:
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr};
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
     std::vector<Piece> m_pieces;
     GlassLook m_look;
     bool m_shown = false, m_dirty = false;

@@ -13,6 +13,7 @@
 #include "glass_menu.h"
 #include "adaptive_material.h"
 #include "glass_opening.h"
+#include "hidden_capture.h"
 #include "launchpad_material.h"
 #include "liquid_glass.h"
 #include "log.h"
@@ -170,6 +171,7 @@ public:
         m_windowW = ww;
         SetWindowPos(m_hwnd, HWND_TOPMOST, window.left, window.top, ww, wh, SWP_NOACTIVATE);
         m_root.Size({static_cast<float>(ww), static_cast<float>(wh)});
+        m_hiddenCapture.Resume(m_hwnd, *m_behind);
         m_behind->Update(m_hwnd, {left - 8, top - 8, left + static_cast<LONG>(m_w) + 8, top + static_cast<LONG>(m_h) + 8});
         m_glass->Layout(margin, margin, m_w, m_h, m_window, static_cast<float>(ww), 1.0f, static_cast<float>(left), static_cast<float>(top));
         m_glass->Redraw();
@@ -202,7 +204,6 @@ public:
         TakeFocus();
         OutsideClick::Watch(m_hwnd, kCloseMessage);
         Animate(margin + Px(24), margin);
-        KillTimer(m_hwnd, kReleaseTimer);
     }
 
     void Close() {
@@ -215,14 +216,16 @@ public:
         HandBack(m_hwnd, m_previous);
         m_opening.Stop();
         ShowWindow(m_hwnd, SW_HIDE);
-        SetTimer(m_hwnd, kReleaseTimer, 3500, nullptr);
+        KillTimer(m_hwnd, kRedrawTimer);
+        m_hiddenCapture.Hide(m_hwnd, *m_behind, 3500);
     }
 
 private:
+    friend struct BehindWindowsLifecycleTest;
     static constexpr float kRadius = 34, kMargin = 28, kPad = 16, kTitleH = 30, kCellW = 92, kCellH = 90, kIcon = 46, kLabel = 11.5f;
     static constexpr int kColumns = 6;
     static constexpr UINT kRedrawMessage = WM_APP + 1, kIconMessage = WM_APP + 2, kCloseMessage = WM_APP + 3, kFilesChanged = WM_APP + 4;
-    static constexpr UINT_PTR kReleaseTimer = 1, kRedrawTimer = 2;
+    static constexpr UINT_PTR kRedrawTimer = 2;
 
     struct Cell {
         CatalogItem item;
@@ -502,6 +505,7 @@ private:
         switch (msg) {
             case kRedrawMessage: {
                 m_queued = false;
+                if (!m_shown) return 0;
                 ULONGLONG now = GetTickCount64();
                 if (now - m_drawnAt < 33) {
                     SetTimer(m_hwnd, kRedrawTimer, 33, nullptr);
@@ -561,9 +565,11 @@ private:
                 if (LOWORD(wp) == WA_INACTIVE && !m_inMenu) Close();
                 return 0;
             case WM_TIMER:
-                KillTimer(m_hwnd, wp);
-                if (wp == kReleaseTimer && !m_shown) m_behind->Update(m_hwnd, RECT{});
-                if (wp == kRedrawTimer) Queue();
+                if (wp == HiddenCapture::kReleaseTimer) m_hiddenCapture.OnTimer(m_hwnd, *m_behind);
+                if (wp == kRedrawTimer) {
+                    KillTimer(m_hwnd, kRedrawTimer);
+                    Queue();
+                }
                 return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wp, lp);
@@ -594,6 +600,7 @@ private:
     float m_halo = 0.22f;  // the labels' soft halo, from the backdrop
     wuc::CompositionRoundedRectangleGeometry m_veilShape{nullptr}, m_hoverShape{nullptr};
     std::unique_ptr<BehindWindows> m_behind;
+    HiddenCapture m_hiddenCapture;
     std::unique_ptr<LiquidGlass> m_glass;
     std::vector<Cell> m_cells;
     std::shared_ptr<IconMailbox> m_icons = std::make_shared<IconMailbox>();

@@ -7,6 +7,24 @@ struct BackdropSnapshotTest {
     using Head = BackdropSnapshot::StillHead;
     static_assert(sizeof(Head) == 28);
 
+    static void Requests() {
+        BackdropSnapshot::Sampling sampling;
+        constexpr DWORD request = WAIT_OBJECT_0 + 1;
+        ULONGLONG now = 0xfffffff0ULL;
+        assert(!sampling.Due(WAIT_OBJECT_0, now));
+        assert(sampling.Due(request, now));
+        sampling.Finished(now, true);
+        for (unsigned i = 0; i < 750; ++i) assert(!sampling.Due(request, now + i));
+        assert(sampling.Due(request, now + 750));
+        assert(sampling.Due(request, now + 2001));
+        sampling.Finished(now + 2001, false);
+        assert(!sampling.Due(request, now + 2010));
+        assert(sampling.Due(request, now + 2101));
+        for (unsigned i = 1; i <= 7 * 24 * 60 * 60; ++i)
+            assert(!sampling.Due(WAIT_TIMEOUT, now + 1000ULL * i));
+        puts("PASS idle week, gesture coalescing, long holds, publish failure and 32-bit tick wrap");
+    }
+
     static void Check(HANDLE file, Head const& head, std::vector<uint32_t> const& pixels) {
         assert(file != INVALID_HANDLE_VALUE);
         assert(SetFilePointerEx(file, {}, nullptr, FILE_BEGIN));
@@ -104,6 +122,7 @@ struct BackdropSnapshotTest {
 }
 
 int wmain() {
+    ydesk::BackdropSnapshotTest::Requests();
     ydesk::BackdropSnapshotTest::Surfaces();
     ydesk::BackdropSnapshotTest::Files();
     return 0;

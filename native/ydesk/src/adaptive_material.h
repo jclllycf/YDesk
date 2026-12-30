@@ -73,12 +73,12 @@ inline Backdrop AnalyzeBackdrop(void const* pixels, size_t pitch, int n) {
 // is not on it; only these numbers are kept. "Busy" is fine detail: how much
 // neighbouring samples differ (lines of text, pictures), which is what makes
 // text on glass hard to read.
-inline Backdrop ReadBackdrop(RECT r) {
+inline Backdrop ReadBackdropFromDc(HDC screen, RECT r) {
     constexpr int n = 64;
     Backdrop result;
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return result;
-    HDC screen = GetDC(nullptr);
+    if (!screen) return result;
     HDC dc = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), n, -n, 1, 32, BI_RGB};
@@ -96,7 +96,13 @@ inline Backdrop ReadBackdrop(RECT r) {
         DeleteObject(bmp);
     }
     DeleteDC(dc);
-    ReleaseDC(nullptr, screen);
+    return result;
+}
+
+inline Backdrop ReadBackdrop(RECT r) {
+    HDC screen = GetDC(nullptr);
+    auto result = ReadBackdropFromDc(screen, r);
+    if (screen) ReleaseDC(nullptr, screen);
     return result;
 }
 
