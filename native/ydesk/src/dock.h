@@ -277,6 +277,7 @@ public:
             // (Studio or Field fell back to Classic by themselves if the GPU could not do them.)
             m_root.Children().Remove(m_glass->Visual());
             m_glass = std::move(fresh);
+            m_glass->SetOffscreen(m_hiddenForFullscreen);
             m_root.Children().InsertAtBottom(m_glass->Visual());
             m_glassModeEpoch = -1;
             FollowGlassMode();
@@ -1294,6 +1295,11 @@ private:
         bool hide = stage == Stage::Hidden;
         if (hide != m_hiddenForFullscreen) {
             m_hiddenForFullscreen = hide;
+            m_wallpaper->SetCovered(hide);
+            // Keep app identity and layout current without painting the two
+            // hidden glass surfaces. QueueGlass refreshes them on return.
+            m_glass->SetOffscreen(hide);
+            m_labelGlass->SetOffscreen(hide);
             PublishZone();
             // A hidden Dock has no hit target. Remove it from the global
             // mouse chain, coalescing rapid task switches on the hook thread.
@@ -2446,6 +2452,7 @@ private:
         m_exclusiveFullscreen = m_notificationProbe.Sample();
         UpdateStage();
         m_behind->ParkIfSuspended();
+        m_wallpaper->MaintainCapture();
     }
 
     LRESULT Proc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -2614,7 +2621,10 @@ private:
             case kBehindMessage: {
                 PerfScope perf(L"Dock: find windows behind");
                 m_behindQueued = false;
-                if (!m_hiddenForFullscreen) m_behind->Update(m_hwnd, BehindBand());
+                if (!m_hiddenForFullscreen) {
+                    m_wallpaper->MaintainCapture();  // resume outside the foreground-switch callback
+                    m_behind->Update(m_hwnd, BehindBand());
+                }
                 return 0;
             }
             case kAppActionMessage: FinishAppActions(); return 0;

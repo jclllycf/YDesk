@@ -7,7 +7,10 @@
 
 #include "gpu.h"
 #include "log.h"
+#include "capture_retirement.h"
 
+#include <dwmapi.h>
+#include <dxgi1_3.h>
 #include <winrt/Windows.Graphics.Capture.h>
 
 #include <functional>
@@ -37,6 +40,48 @@ public:
         auto it = std::find(m_surfaceUsers.begin(), m_surfaceUsers.end(), who);
         if (need && it == m_surfaceUsers.end()) m_surfaceUsers.push_back(who);
         if (!need && it != m_surfaceUsers.end()) m_surfaceUsers.erase(it);
+    }
+
+    // Only the main desktop source is tied to Dock visibility. Settings,
+    // previews and fixed pictures have their own lifetime.
+    void SetCovered(bool covered) {
+        if (m_covered == covered) return;
+        m_covered = covered;
+        m_lastUse = GetTickCount64();
+        if (!covered) m_nextCaptureCheck = 0;
+    }
+
+    // External panel hosts have no window on this UI thread. Only a valid
+    // live feed request counts as demand. Reading cached pixels in a hidden
+    // Dock layout must never restart desktop capture.
+    void RequestLive() {
+        if (m_covered) m_lastUse = GetTickCount64();
+    }
+
+    // Called by the existing Dock timer and on the first refresh after a
+    // switch. A panel drawing over a game can still request the live picture.
+    void MaintainCapture() {
+        if (m_captureSuspended || m_maintaining || (!m_covered && !m_parked)) return;
+        m_maintaining = true;
+        struct Guard { bool& flag; ~Guard() { flag = false; } } guard{m_maintaining};
+        if (Idle(GetTickCount64()) && !HasVisiblePopup()) {
+            if (!m_session) return;
+            m_parked = true;
+            RetireCapture(m_session, m_pool, m_frameToken, false);
+            ResetCapture();
+            // Drop unused driver and drawing caches once per transition.
+            // All brushes and the last complete image remain valid.
+            m_gpu.D2DDevice()->ClearResources(0);
+            winrt::com_ptr<IDXGIDevice3> device;
+            if (SUCCEEDED(m_gpu.D3D()->QueryInterface(IID_PPV_ARGS(device.put())))) device->Trim();
+            Log(L"Wallpaper: parked hidden desktop capture after %llu frames", m_frames);
+        } else if (m_parked) {
+            RefreshCapture();
+            if (m_session) {
+                m_parked = false;
+                Log(L"Wallpaper: resumed desktop capture");
+            }
+        }
     }
 
     // Starts capturing the desktop wallpaper window. Returns false if Windows
@@ -78,11 +123,41 @@ public:
     }
 
     void Stop() {
-        if (m_pool && m_frameToken.value) m_pool.FrameArrived(m_frameToken);
-        if (m_session) m_session.Close();
-        if (m_pool) m_pool.Close();
+        m_parked = false;
+        CloseCapture();
+    }
+
+private:
+    friend struct WallpaperLifetimeTest;
+
+    static bool HasVisiblePopup() {
+        // Only check windows on our own UI thread during sustained fullscreen.
+        bool visible = false;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM data) -> BOOL {
+            if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+            RECT r{};
+            if (!GetWindowRect(h, &r) || r.right - r.left < 2 || r.bottom - r.top < 2) return TRUE;
+            DWORD cloak = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak) return TRUE;
+            *reinterpret_cast<bool*>(data) = true;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&visible));
+        return visible;
+    }
+    bool Idle(ULONGLONG now) const {
+        return m_covered && m_surfaceUsers.empty() && now >= m_lastUse && now - m_lastUse >= 3000;
+    }
+
+    void CloseCapture() {
+        try { if (m_pool) m_pool.FrameArrived(m_frameToken); } catch (...) {}
+        try { if (m_session) m_session.Close(); } catch (...) {}
+        try { if (m_pool) m_pool.Close(); } catch (...) {}
         m_session = nullptr;
         m_pool = nullptr;
+        ResetCapture();
+    }
+
+    void ResetCapture() {
         m_item = nullptr;
         m_texture = nullptr;
         m_pendingBitmap = nullptr;
@@ -91,9 +166,8 @@ public:
         m_capturePid = 0;
     }
 
-private:
     bool StartCapture(HWND desktop, DWORD pid, bool keepFrame) {
-        Stop();
+        CloseCapture();
         RECT rect{};
         if (!GetWindowRect(desktop, &rect)) return false;
         m_captureOrigin = {rect.left, rect.top};
@@ -104,7 +178,10 @@ private:
             winrt::check_hresult(itemInterop->CreateForWindow(
                 desktop, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(m_item)));
             auto size = m_item.Size();
-            if (m_useCompositionSurface) m_surface = m_gpu.NewSurface(size.Width, size.Height);
+            if (m_useCompositionSurface && !m_surface) {
+                m_surface = m_gpu.NewSurface(size.Width, size.Height);
+                m_surfaceSize = size;
+            }
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = static_cast<UINT>(size.Width);
             desc.Height = static_cast<UINT>(size.Height);
@@ -120,7 +197,7 @@ private:
                 if (FAILED(m_gpu.Dc()->CreateBitmapFromDxgiSurface(m_texture.as<IDXGISurface>().get(), &props, bitmap.put()))) bitmap = nullptr;
             }
             if (keepFrame) {
-                if (!bitmap) { Stop(); return false; }
+                if (!bitmap) { CloseCapture(); return false; }
                 m_pendingBitmap = std::move(bitmap);
             } else {
                 m_bitmap = std::move(bitmap);
@@ -142,8 +219,8 @@ private:
             m_session.StartCapture();
             return true;
         } catch (winrt::hresult_error const&) {
-            Stop();
-            if (m_useCompositionSurface) m_surface = m_gpu.NewSurface(1, 1);
+            CloseCapture();
+            if (m_useCompositionSurface && !m_surface) m_surface = m_gpu.NewSurface(1, 1);
             return false;
         }
     }
@@ -166,6 +243,12 @@ private:
         if (m_surface && (!m_surfaceUsers.empty() || m_frames == 0 || m_pendingBitmap)) {
             winrt::com_ptr<interop::ICompositionDrawingSurfaceInterop> surface;
             winrt::check_hresult(winrt::get_unknown(m_surface)->QueryInterface(interop::IID_ICompositionDrawingSurfaceInterop, surface.put_void()));
+            // Existing corner brushes point at this exact surface. Resize it
+            // in place if the monitor changed while the game was in front.
+            if (m_surfaceSize.Width != m_captureSize.Width || m_surfaceSize.Height != m_captureSize.Height) {
+                if (FAILED(surface->Resize({m_captureSize.Width, m_captureSize.Height}))) return;
+                m_surfaceSize = m_captureSize;
+            }
             winrt::com_ptr<IDXGISurface> target;
             POINT offset{};
             if (FAILED(surface->BeginDraw(nullptr, __uuidof(IDXGISurface), target.put_void(), &offset))) return;
@@ -203,7 +286,10 @@ private:
     DWORD m_capturePid = 0;
     POINT m_origin{}, m_captureOrigin{};
     winrt::Windows::Graphics::SizeInt32 m_captureSize{};
+    winrt::Windows::Graphics::SizeInt32 m_surfaceSize{};
     ULONGLONG m_nextCaptureCheck = 0;
+    ULONGLONG m_lastUse = 0;
+    bool m_covered = false, m_parked = false, m_maintaining = false;
     bool m_captureSuspended = false;
     UINT64 m_frames = 0;
 };

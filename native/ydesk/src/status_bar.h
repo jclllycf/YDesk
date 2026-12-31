@@ -77,7 +77,7 @@ public:
     std::function<void(std::vector<TrayIcon> const&)> onTrayIcons;
     std::function<bool(TrayIcon const&)> onTrayActivate;
     // Snapshots share ownership of the tray pictures while consumers use them.
-    std::vector<TrayIcon> TrayIcons() const { return m_trayIcons; }
+    std::vector<TrayIcon> TrayIcons() const { return m_visualsDirty ? ReadTrayIcons() : m_trayIcons; }
 
     StatusBar(Gpu const& gpu, WallpaperSource& wallpaper, HINSTANCE instance, bool fullscreen = false) : m_gpu(gpu) {
         m_fullscreen = fullscreen;
@@ -191,7 +191,7 @@ public:
             m_appbar = m_strip->Started();
         }
         FollowGlassMode();
-        Rebuild();
+        Rebuild(Refresh::Force);  // establish popup anchors even when starting under a full-screen app
         m_services->RefreshPerformance(WantedPerformance());
         Place();
         Log(L"Status bar: shown (%ls)", m_appbar ? L"reserving its strip" : L"floating");
@@ -239,6 +239,7 @@ public:
     // Win+B: the tray grid under the ▾; Win+B again closes it (user 11:15). Win+V: the clipboard.
     void OpenTray() {
         if (m_menu->GridOpen()) return m_menu->Close();
+        if (m_visualsDirty || BarHidden() || m_trayRefreshPending) Rebuild(Refresh::Force);
         int at = -1;
         for (size_t i = 0; i < m_items.size(); i++)
             if (m_items[i].kind == Kind::TrayMore) at = static_cast<int>(i);
@@ -288,7 +289,8 @@ public:
         UpdateVisibility();
     }
     void UpdateVisibility() {
-        bool hidden = m_fullscreen || m_launcherOpen;
+        bool hidden = BarHidden();
+        if (!hidden && (m_visualsDirty || m_trayRefreshPending)) Rebuild(Refresh::Force);
         if (hidden && m_menu->GridOpen()) m_menu->Close();
         m_behind->SetSuspended(hidden);
         ShowWindow(m_hwnd, hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
@@ -302,7 +304,7 @@ public:
         m_settleStep = step;
         Place();
         SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        m_behind->Update(m_hwnd, m_window);
+        if (m_barGlass->Visual().IsVisible()) m_behind->Update(m_hwnd, m_window);
         Redraw();
         static constexpr UINT delays[] = {200, 700, 1800};
         if (step < 3) SetTimer(m_hwnd, kSettleTimer, delays[step], nullptr);
@@ -325,7 +327,7 @@ private:
     HWND m_toolsTarget{};
     static constexpr UINT_PTR kSecondTimer = 1, kBatteryTimer = 2, kRedrawTimer = 3, kTrayTimer = 4, kSpaceTimer = 5, kSettleTimer = 6;
     static constexpr UINT_PTR kTrayRestoreTimer = 7, kOpenTimer = 8;
-    bool m_spaceActive = false;
+    bool m_spaceActive = false, m_trayRefreshPending = false;
     // DIP. Each item has the same padding around its visible content and the same gap between plates.
     static constexpr float kBarH = 28, kPlateTop = 3, kPlateH = 22, kSide = 8, kItemPad = 8, kMinPad = 3.5f,
                            kItemGap = 6, kClockGap = 2, kText = 13.0f;
@@ -578,7 +580,7 @@ private:
         if (t.executable.empty()) return {};
         return t.executable + L":" + std::to_wstring(t.uid);
     }
-    auto FindPin(TrayIcon const& t) const {
+    auto FindPin(TrayIcon const& t, std::vector<TrayIcon> const& icons) const {
         auto key = PinKey(t);
         auto pin = key.empty() ? m_pins.end() : std::find(m_pins.begin(), m_pins.end(), key);
         if (pin != m_pins.end() || t.executable.empty()) return pin;
@@ -587,11 +589,12 @@ private:
         auto prefix = t.executable + L":";
         auto sameAppPin = [&](auto const& name) { return name.starts_with(prefix); };
         if (std::count_if(m_pins.begin(), m_pins.end(), sameAppPin) != 1 ||
-            std::count_if(m_trayIcons.begin(), m_trayIcons.end(), [&](auto const& icon) {
+            std::count_if(icons.begin(), icons.end(), [&](auto const& icon) {
                 return icon.executable == t.executable;
             }) != 1) return m_pins.end();
         return std::find_if(m_pins.begin(), m_pins.end(), sameAppPin);
     }
+    auto FindPin(TrayIcon const& t) const { return FindPin(t, m_trayIcons); }
     bool Pinned(TrayIcon const& t) const { return FindPin(t) != m_pins.end(); }
     void LoadPins() {
         wchar_t buf[8192]{};
@@ -770,13 +773,46 @@ private:
         }
     }
 
+    enum class Refresh { All, Tray, Force };
+    bool BarHidden() const { return m_fullscreen || m_launcherOpen; }
+
+    std::vector<TrayIcon> ReadTrayIcons() const {
+        auto icons = m_tray ? m_tray->Icons(true) : std::vector<TrayIcon>{};
+        std::erase_if(icons, RedundantSystemTrayIcon);
+        // Windows' own extras (Explorer's: Safely Remove Hardware, microphone in use...) go last,
+        // so the bar shows the apps first and those wait behind "+N".
+        DWORD explorer = 0;
+        if (HWND real = ExplorerTaskbar()) GetWindowThreadProcessId(real, &explorer);
+        std::stable_partition(icons.begin(), icons.end(), [explorer](TrayIcon const& t) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(t.hwnd, &pid);
+            return pid != explorer;
+        });
+        std::vector<bool> show;
+        show.reserve(icons.size());
+        for (auto const& icon : icons) show.push_back(!icon.hidden || FindPin(icon, icons) != m_pins.end());
+        size_t position = 0;
+        std::erase_if(icons, [&](auto const&) { return !show[position++]; });
+        return icons;
+    }
+
     // Builds every item's visuals from the latest snapshot.
-    void Rebuild() {
+    void Rebuild(Refresh reason = Refresh::All) {
         if (m_draggingIcon) {
             m_draggingIcon = false;
             m_ghost->Hide();
             if (GetCapture() == m_hwnd) ReleaseCapture();
         }
+        if (reason != Refresh::Force && BarHidden()) {
+            // Keep the Dock's tray routing live. Do not change the indices of
+            // the old visuals until they and their snapshot can change together.
+            m_visualsDirty = true;
+            if (reason == Refresh::Tray && onTrayIcons) onTrayIcons(ReadTrayIcons());
+            return;
+        }
+        m_trayIcons = ReadTrayIcons();
+        if (onTrayIcons) onTrayIcons(m_trayIcons);
+        m_visualsDirty = false;
         m_pressed = -1;
         m_hot = -1;
         m_down = -1;
@@ -800,23 +836,6 @@ private:
         if (on(Kind::TaskManager)) add(Kind::TaskManager, Icon({BarIcon::TaskManager}), none);
         if (on(Kind::Folder)) add(Kind::Folder, Icon({BarIcon::Folder}), none);
         // Other apps' tray icons (tray_bridge.h), in the order they came; the rest behind "+N".
-        m_trayIcons = m_tray ? m_tray->Icons(true) : std::vector<TrayIcon>{};
-        std::erase_if(m_trayIcons, RedundantSystemTrayIcon);
-        // Windows' own extras (Explorer's: Safely Remove Hardware, microphone in use...) go last,
-        // so the bar shows the apps first and those wait behind "+N".
-        DWORD explorer = 0;
-        if (HWND real = ExplorerTaskbar()) GetWindowThreadProcessId(real, &explorer);
-        std::stable_partition(m_trayIcons.begin(), m_trayIcons.end(), [explorer](TrayIcon const& t) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(t.hwnd, &pid);
-            return pid != explorer;
-        });
-        std::vector<bool> show;
-        show.reserve(m_trayIcons.size());
-        for (auto const& icon : m_trayIcons) show.push_back(!icon.hidden || Pinned(icon));
-        size_t position = 0;
-        std::erase_if(m_trayIcons, [&](auto const&) { return !show[position++]; });
-        if (onTrayIcons) onTrayIcons(m_trayIcons);
         int px = static_cast<int>(std::lround(Px(16)));
         // Only the icons kept in the bar (in the order they were kept); the rest behind a small ▾,
         // in the tray grid (user 11:15: "状态栏不要显示应用，就做成一个小倒三角").
@@ -882,7 +901,7 @@ private:
         SetWindowPos(m_hwnd, HWND_TOPMOST, want.left, want.top, want.right - want.left, want.bottom - want.top,
                      SWP_NOACTIVATE | (m_fullscreen || m_launcherOpen ? 0 : SWP_SHOWWINDOW));
         m_root.Size({static_cast<float>(want.right - want.left), static_cast<float>(want.bottom - want.top)});
-        m_behind->Update(m_hwnd, want);
+        if (!BarHidden() && m_barGlass->Visual().IsVisible()) m_behind->Update(m_hwnd, want);
         Layout();
     }
 
@@ -989,7 +1008,8 @@ private:
         // One rectangle of glass across the whole bar, edge to edge, top to bottom.
         POINT origin{m_window.left, m_window.top};
         float barL = 0, barR = W, barH = Px(kBarH);
-        m_barGlass->Layout(barL, 0, barR - barL, barH, origin, W, 1.0f, m_window.left + barL, static_cast<float>(m_window.top));
+        if (m_barGlass->Visual().IsVisible())
+            m_barGlass->Layout(barL, 0, barR - barL, barH, origin, W, 1.0f, m_window.left + barL, static_cast<float>(m_window.top));
         // Where each tray icon is, for apps placing their menus (Shell_NotifyIconGetRect).
         if (m_tray) {
             std::vector<std::pair<TrayIcon, RECT>> places;
@@ -1331,7 +1351,11 @@ private:
             case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
             case kStatusMessage: {
                 auto part = static_cast<StatusPart>(wp);
-                if (part == StatusPart::Performance) { RefreshMetricLabels(); return 0; }
+                if (part == StatusPart::Performance) {
+                    if (BarHidden()) m_visualsDirty = true;
+                    else RefreshMetricLabels();
+                    return 0;
+                }
                 m_services->Handle(part);
                 m_centre->OnStatus(part);
                 m_calendar->OnStatus(part);
@@ -1340,7 +1364,9 @@ private:
                 return 0;
             }
             case kFrontMessage: m_services->ForegroundChanged(GetForegroundWindow()); return 0;
-            case kTrayMessage: SetTimer(m_hwnd, kTrayTimer, 120, nullptr); return 0;  // (a burst of icon changes: drawn once)
+            case kTrayMessage:
+                if (!m_trayRefreshPending) m_trayRefreshPending = SetTimer(m_hwnd, kTrayTimer, 120, nullptr) != 0;
+                return 0;
             case WM_LBUTTONDBLCLK: {
                 int i = ItemAt(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp)));
                 if (i >= 0 && m_items[i].kind == Kind::Tray) ActivateTrayIcon(m_trayIcons[m_items[i].tray], CentreOf(i), true);
@@ -1403,14 +1429,16 @@ private:
                 }
                 else if (wp == kTrayTimer) {
                     KillTimer(m_hwnd, kTrayTimer);
-                    Rebuild();
+                    m_trayRefreshPending = false;
+                    Rebuild(Refresh::Tray);
                     Redraw();
                 } else if (wp == kTrayRestoreTimer) {
                     KillTimer(m_hwnd, kTrayRestoreTimer);
+                    auto icons = TrayIcons();
                     std::vector<std::wstring> missingPrograms;
                     bool broadcast = false;
                     for (auto pin = m_pins.begin(); pin != m_pins.end(); ++pin) {
-                        if (std::any_of(m_trayIcons.begin(), m_trayIcons.end(), [&](auto const& icon) { return FindPin(icon) == pin; })) continue;
+                        if (std::any_of(icons.begin(), icons.end(), [&](auto const& icon) { return FindPin(icon, icons) == pin; })) continue;
                         const auto separator = pin->rfind(L':');
                         if (separator == std::wstring::npos) broadcast = true;  // GUID-only pin
                         else missingPrograms.push_back(pin->substr(0, separator));
@@ -1626,6 +1654,7 @@ private:
     std::unique_ptr<ToolkitGlass> m_toolkit;
     std::unique_ptr<TrayBridge> m_tray;
     std::vector<TrayIcon> m_trayIcons;
+    bool m_visualsDirty = false;
     std::vector<std::wstring> m_pins;  // the tray icons kept in the bar (PinKey)
     std::unique_ptr<DragGhost> m_ghost;
     std::unique_ptr<TrayMenuMirror> m_mirror;  // the apps' own tray menus on YDesk's glass

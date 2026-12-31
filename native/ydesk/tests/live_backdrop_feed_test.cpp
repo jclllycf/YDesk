@@ -7,6 +7,11 @@
 namespace ydesk {
 struct LiveBackdropFeedTest {
     static void Run(Gpu const& gpu) {
+        static_assert(LiveBackdropFeed::FreshRequest(1000, 1600));
+        static_assert(!LiveBackdropFeed::FreshRequest(1000, 1601));
+        static_assert(!LiveBackdropFeed::FreshRequest(36000000, 30000));
+        static_assert(LiveBackdropFeed::FreshRequest(0xfffffff0u, 584));
+        static_assert(!LiveBackdropFeed::FreshRequest(0xfffffff0u, 585));
         constexpr int size = 32;
         struct Buffer {
             BackdropSnapshot::LiveHead header{};
@@ -43,6 +48,22 @@ struct LiveBackdropFeedTest {
                 LiveBackdropFeed::OnTimer(nullptr, WM_TIMER, timer, 0);
                 assert(first.header.seq == 2 && second.header.seq == 2);
                 assert(first.pixels[500] == 0xff185786 && first.pixels == second.pixels);
+                RECT invalid = b.m_strip;
+                ++invalid.right;
+                b.m_source = [&](HWND& panel, RECT& strip) { panel = anchor; strip = invalid; return true; };
+                b.Tick();
+                assert(!b.m_open && b.m_closedAt && b.m_target);
+                b.m_closedAt = GetTickCount64() - 5000;
+                invalid = {LONG_MIN, 0, LONG_MAX, size};
+                b.Tick();
+                assert(!b.m_open && !b.m_closedAt && !b.m_target && !b.m_texture && !b.m_staging);
+                invalid = {0, 0, size, size + 1};
+                b.Tick();
+                assert(!b.m_open && !b.m_target && second.header.seq == 2);
+                b.m_source = source;
+                b.Tick();
+                assert(b.m_open && b.m_target && second.header.seq == 4);
+                puts("PASS request age and wrap, invalid bounds release and valid reopen");
             }
             a.m_lastPublish = GetTickCount64() - 501;
             a.Tick();

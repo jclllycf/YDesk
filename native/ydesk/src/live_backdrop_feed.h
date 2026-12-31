@@ -90,6 +90,12 @@ public:
 
 private:
     friend struct LiveBackdropFeedTest;
+    // Request files survive a reboot. Unsigned elapsed time handles tick
+    // wrap and rejects a previous boot's timestamp ahead of the current one.
+    static constexpr bool FreshRequest(uint32_t tick, uint32_t now) {
+        return now - tick <= 600u;
+    }
+
     static bool OnScreen(HWND h) {
         if (!h || !IsWindowVisible(h)) return false;
         DWORD cloaked = 0;
@@ -156,8 +162,10 @@ public:
         // A restarted input host makes its request file anew (the old one was deleted while still mapped here): this view then never
         // moves again and its panels got no picture (gray, late candidate bar after TextInputHost restarted, 2026-12-01). While the
         // request is idle, once a second, the file under the name is compared with the one mapped; a different one is mapped instead.
-        auto stale = [&] { return want->magic != 0x544E5744u || !want->active ||
-                                  static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - want->tick) > 600; };
+        auto stale = [&] {
+            auto tick = want->tick;
+            return want->magic != 0x544E5744u || !want->active || !FreshRequest(tick, GetTickCount());
+        };
         if (stale() && GetTickCount64() - checked >= 1000) {
             checked = GetTickCount64();
             HANDLE file = CreateFileW(path().c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -178,7 +186,7 @@ public:
             if (!(seq & 1) && seq == want->seq) break;
             copy.active = 0;
         }
-        if (!copy.active || static_cast<int32_t>(static_cast<uint32_t>(GetTickCount64()) - copy.tick) > 600) return false;  // (the host asks every frame it draws)
+        if (!copy.active || !FreshRequest(copy.tick, GetTickCount())) return false;
         card = {copy.left, copy.top, copy.right, copy.bottom};
         frame = copy.frame;
         return !IsRectEmpty(&card);
@@ -277,8 +285,11 @@ private:
         HWND panel = nullptr;
         RECT strip{};
         bool any = m_source && m_source(panel, strip);
+        auto width = static_cast<int64_t>(strip.right) - strip.left;
+        auto height = static_cast<int64_t>(strip.bottom) - strip.top;
         ULONGLONG now = GetTickCount64();
-        if (!any) {
+        // An unusable request must also age out the previous panel's captures.
+        if (!any || width <= 0 || height <= 0 || width > m_maxW || height > m_maxH) {
             if (m_open) {
                 auto firstDelay = m_firstAt ? m_firstAt - m_openedAt : 0;
                 if (m_logRoutine || !m_published || firstDelay >= kSlowFirstPictureMs)
@@ -298,6 +309,7 @@ private:
             }
             return;
         }
+        m_wallpaper.RequestLive();
         if (!m_open) {
             m_open = true;
             m_closedAt = 0;
@@ -308,8 +320,7 @@ private:
             m_waitSince = 0;
             m_dirty = true;
         }
-        int w = strip.right - strip.left, h = strip.bottom - strip.top;
-        if (w <= 0 || h <= 0 || w > m_maxW || h > m_maxH) return;
+        int w = static_cast<int>(width), h = static_cast<int>(height);
         if (panel != m_panel || !EqualRect(&strip, &m_strip)) {
             m_panel = panel;
             m_strip = strip;

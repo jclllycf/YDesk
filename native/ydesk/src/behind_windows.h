@@ -7,6 +7,7 @@
 #pragma once
 
 #include "gpu.h"
+#include "capture_retirement.h"
 #include "log.h"
 
 #include <dwmapi.h>
@@ -541,55 +542,12 @@ private:
         return !stack.empty() && IsWindow(anchor);
     }
 
-    // Closing a window capture can wait on the compositor for a long time (the
-    // log shows 0.6 to 3 s inside one Dock message, the whole UI thread, and
-    // with it every hook and animation, stopped meanwhile). The handler is
-    // detached here, on the UI thread, so no more frames reach us; the slow
-    // Close itself runs on the Windows worker pool. Each task owns only the
-    // retired session, never the capture owner or any UI-thread state.
-    struct RetiredSession {
-        winrt::Windows::Graphics::Capture::GraphicsCaptureSession session;
-        winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool;
-        bool freeThreaded;
-        winrt::event_token token;
-
-        void Finish() noexcept {
-            ULONGLONG began = GetTickCount64();
-            try { if (pool && freeThreaded) pool.FrameArrived(token); } catch (...) {}
-            try { if (session) session.Close(); } catch (...) {}
-            try { if (pool) pool.Close(); } catch (...) {}
-            if (auto took = GetTickCount64() - began; took >= 200)
-                Log(L"behind: closing a window capture took %llu ms", took);
-        }
-
-        static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) noexcept {
-            std::unique_ptr<RetiredSession> task(static_cast<RetiredSession*>(context));
-            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-            task->Finish();
-            task.reset();
-            if (SUCCEEDED(hr)) RoUninitialize();
-        }
-    };
-
     static void Close(Capture& c) {
         if (c.job) {
             c.job->canceled.store(true);
             c.job.reset();
         }
-        try {
-            if (c.pool && !c.freeThreaded) c.pool.FrameArrived(c.token);
-        } catch (winrt::hresult_error const&) {}
-        if (c.pool || c.session) {
-            RetiredSession task{std::move(c.session), std::move(c.pool), c.freeThreaded, c.token};
-            auto* queued = new (std::nothrow) RetiredSession(std::move(task));
-            if (!queued) task.Finish();
-            else if (!TrySubmitThreadpoolCallback(&RetiredSession::Run, queued, nullptr)) {
-                queued->Finish();
-                delete queued;
-            }
-        }
-        c.session = nullptr;
-        c.pool = nullptr;
+        RetireCapture(c.session, c.pool, c.token, c.freeThreaded);
         c.item = nullptr;
     }
 
